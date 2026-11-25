@@ -1,0 +1,672 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { Film, Image as ImageIcon, Pause, Play, Volume2 } from 'lucide-react';
+import type { LocalMediaFile, MediaAssetThumbMeta } from '@shared/types';
+import { buildHighlightSegments } from '@shared/media-search';
+import { clock, toMediaURL } from '@shared/theme';
+
+// ============================================================================
+// Shared Renderer Thumbnail & Metadata Cache (MediaLibrary + EffectsWorkbench)
+// ============================================================================
+
+const thumbCache = new Map<string, MediaAssetThumbMeta>();
+const thumbInFlight = new Map<string, Promise<MediaAssetThumbMeta | null>>();
+const playableProxyCache = new Map<string, string>();
+const cacheListeners = new Set<() => void>();
+
+export function mediaThumbCacheKey(
+  file: Pick<LocalMediaFile, 'path' | 'fileSizeBytes' | 'modifiedAt'>
+): string {
+  return `${file.path}|${file.fileSizeBytes}|${Math.round(file.modifiedAt)}`;
+}
+
+export function getCachedMediaThumbMeta(
+  file: Pick<LocalMediaFile, 'path' | 'fileSizeBytes' | 'modifiedAt'>
+): MediaAssetThumbMeta | undefined {
+  return thumbCache.get(mediaThumbCacheKey(file));
+}
+
+export function subscribeMediaThumbCache(listener: () => void): () => void {
+  cacheListeners.add(listener);
+  return () => {
+    cacheListeners.delete(listener);
+  };
+}
+
+function notifyThumbCache(): void {
+  for (const fn of cacheListeners) fn();
+}
+
+export async function loadMediaThumbMeta(
+  file: Pick<LocalMediaFile, 'path' | 'fileSizeBytes' | 'modifiedAt'>
+): Promise<MediaAssetThumbMeta | null> {
+  const key = mediaThumbCacheKey(file);
+  const existing = thumbCache.get(key);
+  if (existing) return existing;
+
+  const pending = thumbInFlight.get(key);
+  if (pending) return await pending;
+
+  const promise = window.dramacut
+    .getMediaAssetThumbMeta(file.path)
+    .then((meta) => {
+      if (meta) {
+        thumbCache.set(key, meta);
+        notifyThumbCache();
+      }
+      return meta;
+    })
+    .catch(() => null)
+    .finally(() => {
+      thumbInFlight.delete(key);
+    });
+
+  thumbInFlight.set(key, promise);
+  return await promise;
+}
+
+export async function preloadMediaThumbMetaBatch(files: LocalMediaFile[]): Promise<void> {
+  const missing = files.filter((f) => !thumbCache.has(mediaThumbCacheKey(f)));
+  if (missing.length === 0) return;
+
+  const chunkSize = 18;
+  for (let i = 0; i < missing.length; i += chunkSize) {
+    const slice = missing.slice(i, i + chunkSize);
+    try {
+      const batch = await window.dramacut.getMediaAssetThumbMetaBatch(slice.map((f) => f.path));
+      let updated = false;
+      for (const file of slice) {
+        const meta = batch[file.path];
+        if (meta) {
+          thumbCache.set(mediaThumbCacheKey(file), meta);
+          updated = true;
+        }
+      }
+      if (updated) notifyThumbCache();
+    } catch {
+      // non-fatal batch failure
+    }
+  }
+}
+
+export function useMediaThumbMeta(
+  file: LocalMediaFile,
+  enabled = true
+): MediaAssetThumbMeta | null {
+  const key = mediaThumbCacheKey(file);
+  const [meta, setMeta] = useState<MediaAssetThumbMeta | null>(() => thumbCache.get(key) ?? null);
+
+  useEffect(() => {
+    const hit = thumbCache.get(key) ?? null;
+    setMeta(hit);
+    if (!enabled || hit) return;
+
+    let cancelled = false;
+    void loadMediaThumbMeta(file).then((loaded) => {
+      if (!cancelled && loaded) setMeta(loaded);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [key, enabled, file]);
+
+  return meta;
+}
+
+// ============================================================================
+// Highlighted Text Helper
+// ============================================================================
+
+export const HighlightedText: React.FC<{ text: string; query: string }> = ({ text, query }) => {
+  if (!query.trim()) return <>{text}</>;
+  const segments = buildHighlightSegments(text, query);
+  return (
+    <>
+      {segments.map((seg, i) =>
+        seg.hit ? (
+          <mark key={i} className="dc-mark">
+            {seg.text}
+          </mark>
+        ) : (
+          <React.Fragment key={i}>{seg.text}</React.Fragment>
+        )
+      )}
+    </>
+  );
+};
+
+// ============================================================================
+// Reusable Media Cover Component (Lazy Cache + Alpha Checkerboard + Hover Play)
+// ============================================================================
+
+let sharedAuditionAudio: HTMLAudioElement | null = null;
+let sharedAuditionPath = '';
+const audioStateListeners = new Set<() => void>();
+
+function notifyAudioListeners(): void {
+  for (const fn of audioStateListeners) fn();
+}
+
+function toggleInlineAudioAudition(filePath: string): void {
+  if (sharedAuditionAudio && sharedAuditionPath === filePath && !sharedAuditionAudio.paused) {
+    sharedAuditionAudio.pause();
+    sharedAuditionAudio.currentTime = 0;
+    sharedAuditionPath = '';
+    notifyAudioListeners();
+    return;
+  }
+  if (sharedAuditionAudio) {
+    sharedAuditionAudio.pause();
+  }
+  const audio = new Audio(toMediaURL(filePath));
+  audio.volume = 0.85;
+  sharedAuditionAudio = audio;
+  sharedAuditionPath = filePath;
+  audio.onended = () => {
+    if (sharedAuditionPath === filePath) {
+      sharedAuditionPath = '';
+      notifyAudioListeners();
+    }
+  };
+  audio.onerror = () => {
+    if (sharedAuditionPath === filePath) {
+      sharedAuditionPath = '';
+      notifyAudioListeners();
+    }
+  };
+  notifyAudioListeners();
+  void audio.play().catch(() => {
+    if (sharedAuditionPath === filePath) {
+      sharedAuditionPath = '';
+      notifyAudioListeners();
+    }
+  });
+}
+
+function formatCompactDuration(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return '';
+  if (sec < 60) return `${sec.toFixed(sec < 10 ? 1 : 0)}s`;
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+export interface MediaCoverProps {
+  file: LocalMediaFile;
+  aspectRatio: '4 / 3' | '3 / 4' | '16 / 10';
+  fit: 'contain' | 'cover';
+  enableHoverPlay?: boolean;
+  compact?: boolean;
+  statusBadge?: { label: string; tone: 'success' | 'warning' } | null;
+  topLeftSlot?: React.ReactNode;
+  topRightSlot?: React.ReactNode;
+  bottomActionSlot?: React.ReactNode;
+}
+
+export const MediaCover: React.FC<MediaCoverProps> = ({
+  file,
+  aspectRatio,
+  fit,
+  enableHoverPlay = true,
+  compact = false,
+  statusBadge = null,
+  topLeftSlot,
+  topRightSlot,
+  bottomActionSlot
+}) => {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const hoverTimerRef = useRef<number | null>(null);
+
+  const [inView, setInView] = useState(() => Boolean(getCachedMediaThumbMeta(file)));
+  const [hoverPlaying, setHoverPlaying] = useState(false);
+  const [videoSrc, setVideoSrc] = useState<string>('');
+  const [videoReady, setVideoReady] = useState(false);
+  const [videoFailed, setVideoFailed] = useState(false);
+  const [playProgress, setPlayProgress] = useState(0);
+  const [scrubTime, setScrubTime] = useState<number | null>(null);
+  const [isAudioPlaying, setIsAudioPlaying] = useState(() => sharedAuditionPath === file.path);
+
+  // Lazy load thumbnail only when near viewport
+  useEffect(() => {
+    if (inView) return;
+    const el = containerRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      setInView(true);
+      return;
+    }
+    const obs = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setInView(true);
+          obs.disconnect();
+        }
+      },
+      { rootMargin: '240px' }
+    );
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, [inView]);
+
+  // Sync audio audition indicator across cards
+  useEffect(() => {
+    if (file.kind !== 'audio') return;
+    const sync = () => setIsAudioPlaying(sharedAuditionPath === file.path);
+    audioStateListeners.add(sync);
+    return () => {
+      audioStateListeners.delete(sync);
+    };
+  }, [file.kind, file.path]);
+
+  const meta = useMediaThumbMeta(file, inView);
+
+  useEffect(() => {
+    return () => {
+      if (hoverTimerRef.current !== null) {
+        window.clearTimeout(hoverTimerRef.current);
+      }
+    };
+  }, []);
+
+  const isAlpha = Boolean(
+    meta?.hasAlpha ||
+      (file.kind === 'image' &&
+        (file.fileExtension === 'png' ||
+          file.fileExtension === 'webp' ||
+          file.fileExtension === 'gif'))
+  );
+
+  const handleMouseEnter = () => {
+    if (!enableHoverPlay || file.kind !== 'video') return;
+    if (hoverTimerRef.current !== null) window.clearTimeout(hoverTimerRef.current);
+
+    hoverTimerRef.current = window.setTimeout(async () => {
+      setVideoFailed(false);
+      setVideoReady(false);
+      let src = toMediaURL(file.path);
+      const codec = (meta?.codecName ?? '').toLowerCase();
+      const needsAlphaProxy =
+        Boolean(meta?.hasAlpha) &&
+        (file.fileExtension === 'mov' ||
+          codec.includes('prores') ||
+          codec.includes('qtrle') ||
+          codec.includes('hevc'));
+
+      if (needsAlphaProxy) {
+        const cachedProxy = playableProxyCache.get(file.path);
+        if (cachedProxy) {
+          src = toMediaURL(cachedProxy);
+        } else {
+          try {
+            const proxyPath = await window.dramacut.resolvePlayableOverlayProxy(file.path, true);
+            if (proxyPath) {
+              playableProxyCache.set(file.path, proxyPath);
+              src = toMediaURL(proxyPath);
+            }
+          } catch {
+            // fallback to direct url
+          }
+        }
+      }
+      setVideoSrc(src);
+      setHoverPlaying(true);
+    }, 300);
+  };
+
+  const handleMouseLeave = () => {
+    if (hoverTimerRef.current !== null) {
+      window.clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+    setHoverPlaying(false);
+    setVideoReady(false);
+    setScrubTime(null);
+    setPlayProgress(0);
+  };
+
+  const handleScrubMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    const v = videoRef.current;
+    const dur = (v && Number.isFinite(v.duration) && v.duration > 0 ? v.duration : meta?.duration) ?? 0;
+    if (!v || dur <= 0) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    const nextTime = ratio * dur;
+    try {
+      v.currentTime = nextTime;
+    } catch {
+      // ignore seek error before metadata
+    }
+    setPlayProgress(ratio);
+    setScrubTime(nextTime);
+  };
+
+  const thumbUrl = meta?.thumbPath
+    ? toMediaURL(meta.thumbPath)
+    : file.kind === 'image' && file.fileExtension !== 'heic'
+      ? toMediaURL(file.path)
+      : '';
+
+  const durationLabel =
+    file.kind === 'image'
+      ? meta && meta.width > 0
+        ? `${meta.width}×${meta.height}`
+        : file.fileExtension.toUpperCase()
+      : meta && meta.duration > 0
+        ? formatCompactDuration(meta.duration)
+        : file.fileExtension.toUpperCase();
+
+  return (
+    <div
+      ref={containerRef}
+      onMouseEnter={handleMouseEnter}
+      onMouseLeave={handleMouseLeave}
+      className={isAlpha ? 'dc-checkerboard' : undefined}
+      style={{
+        position: 'relative',
+        width: '100%',
+        aspectRatio,
+        overflow: 'hidden',
+        backgroundColor: isAlpha ? undefined : 'var(--stage-bg)',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        userSelect: 'none'
+      }}
+    >
+      {/* AUDIO WAVEFORM COVER */}
+      {file.kind === 'audio' ? (
+        <div
+          style={{
+            width: '100%',
+            height: '100%',
+            background:
+              'linear-gradient(135deg, rgba(236, 72, 153, 0.16) 0%, rgba(139, 92, 246, 0.14) 100%)',
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: compact ? 4 : 8,
+            padding: compact ? '6px 8px' : '12px 14px'
+          }}
+        >
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'flex-end',
+              justifyContent: 'center',
+              gap: compact ? 2 : 3,
+              height: compact ? 30 : 48,
+              width: '100%'
+            }}
+          >
+            {(meta?.waveformPeaks ?? [0.25, 0.55, 0.85, 0.45, 0.92, 0.6, 0.35, 0.78, 0.5, 0.3, 0.7, 0.42, 0.65, 0.38, 0.52, 0.28]).slice(0, compact ? 18 : 30).map((pk, idx) => (
+              <span
+                key={idx}
+                style={{
+                  flex: 1,
+                  maxWidth: compact ? 3 : 4,
+                  height: `${Math.round(Math.max(0.14, pk) * 100)}%`,
+                  borderRadius: 999,
+                  background: isAudioPlaying ? 'var(--accent)' : '#F472B6',
+                  opacity: isAudioPlaying ? 0.95 : 0.75,
+                  transition: 'background 0.15s ease'
+                }}
+              />
+            ))}
+          </div>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              toggleInlineAudioAudition(file.path);
+            }}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 4,
+              padding: compact ? '2px 7px' : '3px 10px',
+              borderRadius: 999,
+              background: isAudioPlaying
+                ? 'var(--accent)'
+                : 'rgba(15, 23, 42, 0.72)',
+              color: isAudioPlaying ? 'var(--accent-contrast)' : '#FFFFFF',
+              fontSize: compact ? 9.5 : 10.5,
+              fontWeight: 600,
+              border: '1px solid rgba(255,255,255,0.16)'
+            }}
+          >
+            {isAudioPlaying ? <Pause size={compact ? 9 : 10} /> : <Play size={compact ? 9 : 10} fill="currentColor" />}
+            {isAudioPlaying ? '停止试听' : '试听音效'}
+          </button>
+        </div>
+      ) : (
+        <>
+          {/* STATIC COVER IMAGE */}
+          {thumbUrl ? (
+            <img
+              src={thumbUrl}
+              alt={file.fileName}
+              draggable={false}
+              style={{
+                width: '100%',
+                height: '100%',
+                objectFit: fit,
+                display: 'block',
+                opacity: hoverPlaying && videoReady && !videoFailed ? 0 : 1,
+                transition: 'opacity 0.12s ease'
+              }}
+            />
+          ) : (
+            <div
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                gap: 5,
+                color: 'var(--text-tertiary)'
+              }}
+            >
+              {file.kind === 'video' ? <Film size={compact ? 18 : 24} /> : <ImageIcon size={compact ? 18 : 24} />}
+              <span style={{ fontSize: 10 }}>{inView ? '生成封面中…' : file.fileExtension.toUpperCase()}</span>
+            </div>
+          )}
+
+          {/* HOVER VIDEO PREVIEW */}
+          {hoverPlaying && !videoFailed && videoSrc && (
+            <video
+              ref={videoRef}
+              src={videoSrc}
+              muted
+              loop
+              autoPlay
+              playsInline
+              onLoadedData={() => setVideoReady(true)}
+              onError={() => setVideoFailed(true)}
+              onTimeUpdate={(e) => {
+                const v = e.currentTarget;
+                if (v.duration > 0 && scrubTime === null) {
+                  setPlayProgress(v.currentTime / v.duration);
+                }
+              }}
+              style={{
+                position: 'absolute',
+                inset: 0,
+                width: '100%',
+                height: '100%',
+                objectFit: fit,
+                opacity: videoReady ? 1 : 0,
+                transition: 'opacity 0.14s ease',
+                pointerEvents: 'none'
+              }}
+            />
+          )}
+        </>
+      )}
+
+      {/* TOP-LEFT PERSISTENT BADGES (Alpha / Status) */}
+      <div
+        style={{
+          position: 'absolute',
+          top: 5,
+          left: topLeftSlot ? 28 : 6,
+          display: 'flex',
+          alignItems: 'center',
+          gap: 4,
+          pointerEvents: 'none',
+          zIndex: 2
+        }}
+      >
+        {isAlpha && file.kind !== 'audio' && (
+          <span
+            style={{
+              fontSize: 9.5,
+              fontWeight: 600,
+              padding: '1px 5px',
+              borderRadius: 4,
+              background: 'rgba(13, 148, 136, 0.88)',
+              color: '#FFFFFF'
+            }}
+          >
+            透明
+          </span>
+        )}
+        {statusBadge && (
+          <span
+            style={{
+              fontSize: 9.5,
+              fontWeight: 600,
+              padding: '1px 5px',
+              borderRadius: 4,
+              background:
+                statusBadge.tone === 'success'
+                  ? 'rgba(18, 158, 89, 0.88)'
+                  : 'rgba(217, 119, 6, 0.9)',
+              color: '#FFFFFF'
+            }}
+          >
+            {statusBadge.label}
+          </span>
+        )}
+      </div>
+
+      {/* BOTTOM-RIGHT DURATION / RESOLUTION BADGE */}
+      {durationLabel && (
+        <div
+          className="mono"
+          style={{
+            position: 'absolute',
+            bottom: hoverPlaying && videoReady ? 16 : 5,
+            right: 6,
+            fontSize: 10,
+            padding: '1px 5px',
+            borderRadius: 4,
+            background: 'rgba(6, 8, 12, 0.76)',
+            color: '#FFFFFF',
+            pointerEvents: 'none',
+            zIndex: 2,
+            transition: 'bottom 0.12s ease'
+          }}
+        >
+          {scrubTime !== null ? clock(scrubTime) : durationLabel}
+        </div>
+      )}
+
+      {/* HOVER OVERLAY SLOTS (Checkbox, Big Preview, Quick Action) */}
+      {(topLeftSlot || topRightSlot || bottomActionSlot) && (
+        <div
+          className="dc-card-hover-layer"
+          style={{
+            position: 'absolute',
+            inset: 0,
+            zIndex: 3,
+            pointerEvents: 'none',
+            display: 'flex',
+            flexDirection: 'column',
+            justifyContent: 'space-between',
+            padding: 5,
+            background:
+              'linear-gradient(180deg, rgba(0,0,0,0.42) 0%, transparent 38%, transparent 62%, rgba(0,0,0,0.68) 100%)'
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 4 }}>
+            <div style={{ pointerEvents: 'auto' }}>{topLeftSlot}</div>
+            <div style={{ pointerEvents: 'auto' }}>{topRightSlot}</div>
+          </div>
+          {bottomActionSlot && (
+            <div
+              style={{
+                pointerEvents: 'auto',
+                marginBottom: hoverPlaying && videoReady ? 10 : 0
+              }}
+            >
+              {bottomActionSlot}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* HOVER SCRUB PROGRESS BAR (Video only) */}
+      {hoverPlaying && videoReady && !videoFailed && file.kind === 'video' && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          onMouseMove={handleScrubMove}
+          onMouseLeave={() => setScrubTime(null)}
+          title="左右划动预览进度"
+          style={{
+            position: 'absolute',
+            left: 0,
+            right: 0,
+            bottom: 0,
+            height: 14,
+            padding: '7px 6px 3px',
+            cursor: 'ew-resize',
+            zIndex: 4,
+            background: 'linear-gradient(180deg, transparent, rgba(0,0,0,0.65))'
+          }}
+        >
+          <div
+            style={{
+              width: '100%',
+              height: 3.5,
+              borderRadius: 999,
+              background: 'rgba(255, 255, 255, 0.28)',
+              overflow: 'hidden'
+            }}
+          >
+            <div
+              style={{
+                width: `${Math.max(2, Math.min(100, playProgress * 100))}%`,
+                height: '100%',
+                borderRadius: 999,
+                background: 'var(--accent)'
+              }}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Audio top-left subtle indicator when playing */}
+      {file.kind === 'audio' && isAudioPlaying && (
+        <span
+          style={{
+            position: 'absolute',
+            top: 5,
+            right: 6,
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 3,
+            fontSize: 9.5,
+            padding: '1px 5px',
+            borderRadius: 4,
+            background: 'var(--accent)',
+            color: 'var(--accent-contrast)',
+            fontWeight: 600,
+            zIndex: 2
+          }}
+        >
+          <Volume2 size={9} />
+          播放中
+        </span>
+      )}
+    </div>
+  );
+};

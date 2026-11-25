@@ -1,0 +1,1649 @@
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type {
+  EffectsFontItem,
+  EffectsLayer,
+  EffectsLayerOverride,
+  EffectsVideoItem,
+  StitchAspectFitMode
+} from '@shared/types';
+import { toMediaURL } from '@shared/theme';
+import {
+  EFFECTS_DRAG_MIME,
+  type EffectsDragPayload,
+  drawDynamicBannerOnCanvas,
+  drawTextLayerOnCanvas,
+  evaluateLayerTransformAtTime,
+  getEffectiveLayerForVideo,
+  getEffectiveVideoDuration,
+  getEffectiveVideoSegments,
+  isLayerVisibleOnVideo,
+  measureTextLayerLayout,
+  normalizePlaybackRate,
+  resolveLayerFadeAlpha,
+  resolveLayerPixelRect,
+  resolveLayerTimeRange,
+  resolveTextFontStack,
+  segmentEffectiveDuration,
+  timelineToSourceTime,
+  upsertLayerKeyframe
+} from '@shared/effects-v2';
+import { subscribeEffectsFontsLoaded } from '../utils/effectsFontLoader';
+
+export interface EffectsStageProps {
+  baseItem: EffectsVideoItem | null;
+  layers: EffectsLayer[];
+  availableFonts?: EffectsFontItem[];
+  selectedLayerID: string | null;
+  aspectFit: StitchAspectFitMode;
+  originalVolume: number;
+  smartDucking: boolean;
+  duckingFloorRatio: number;
+  playhead: number;
+  isPlaying: boolean;
+  compareOriginal: boolean;
+  showSafeZone: boolean;
+  drawMaskMode: boolean;
+  draggingEffect: EffectsDragPayload | null;
+  seekSignal: number;
+  onPlayheadUpdate: (t: number) => void;
+  onPausePlayback?: () => void;
+  onEnded: () => void;
+  onSelectLayer: (layerID: string | null) => void;
+  onCommitLayerPatch: (layerID: string, patch: EffectsLayerOverride) => void;
+  onCreateMaskBox: (box: { x: number; y: number; width: number; height: number }) => void;
+  onDropEffectOnStage: (payload: EffectsDragPayload, coords: { x: number; y: number }) => void;
+}
+
+const CANVAS_W = 540;
+const CANVAS_H = 960;
+
+export const EffectsStage: React.FC<EffectsStageProps> = ({
+  baseItem,
+  layers,
+  availableFonts = [],
+  selectedLayerID,
+  aspectFit,
+  originalVolume,
+  smartDucking,
+  duckingFloorRatio,
+  playhead,
+  isPlaying,
+  compareOriginal,
+  showSafeZone,
+  drawMaskMode,
+  draggingEffect,
+  seekSignal,
+  onPlayheadUpdate,
+  onPausePlayback,
+  onEnded,
+  onSelectLayer,
+  onCommitLayerPatch,
+  onCreateMaskBox,
+  onDropEffectOnStage
+}) => {
+  const stageBoxRef = useRef<HTMLDivElement>(null);
+  const baseVideoRef = useRef<HTMLVideoElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  // Persistent offscreen frame cache prevents ANY black flash while seeking or updating layers
+  const baseFrameCacheRef = useRef<HTMLCanvasElement | null>(null);
+  const cachedVideoIDRef = useRef<string | null>(null);
+  const scratchCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const videoElementsRef = useRef<Map<string, HTMLVideoElement>>(new Map());
+  const imageCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
+  const audioTriggersPlayedRef = useRef<Set<string>>(new Set());
+  const activeAudiosRef = useRef<HTMLAudioElement[]>([]);
+
+  const [proxyMap, setProxyMap] = useState<Record<string, string>>({});
+  const [preparingCount, setPreparingCount] = useState(0);
+  const [mediaTick, setMediaTick] = useState(0);
+  const [fontTick, setFontTick] = useState(0);
+  const [editingTextLayerID, setEditingTextLayerID] = useState<string | null>(null);
+  const [editingTextDraft, setEditingTextDraft] = useState('');
+  const inlineTextInputRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => subscribeEffectsFontsLoaded(() => setFontTick((n) => n + 1)), []);
+
+  // Close inline text edit if layer disappears, switches video, or starts playing
+  useEffect(() => {
+    if (!editingTextLayerID) return;
+    if (isPlaying || compareOriginal || drawMaskMode) {
+      setEditingTextLayerID(null);
+      return;
+    }
+    const stillExists = layers.some((l) => l.id === editingTextLayerID && l.kind === 'text');
+    if (!stillExists) {
+      setEditingTextLayerID(null);
+    }
+  }, [editingTextLayerID, isPlaying, compareOriginal, drawMaskMode, layers, baseItem?.id]);
+
+  useEffect(() => {
+    if (editingTextLayerID) {
+      const el = inlineTextInputRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(el.value.length, el.value.length);
+      }
+    }
+  }, [editingTextLayerID]);
+
+  const [livePatch, setLivePatch] = useState<{
+    layerID: string;
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    snappedCenterX: boolean;
+  } | null>(null);
+  const [drawBox, setDrawBox] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
+  const [stageDropHover, setStageDropHover] = useState<{
+    x: number;
+    y: number;
+    snappedCenterX: boolean;
+  } | null>(null);
+
+  // Value-stable segment signature prevents spurious re-seeks on unrelated layer/snapshot updates!
+  const rawSegmentsKey = baseItem?.segments
+    ? baseItem.segments
+        .map((s) => `${s.start}:${s.end}:${s.muted ? 1 : 0}:${normalizePlaybackRate(s.playbackRate)}`)
+        .join('|')
+    : `FULL:${baseItem?.duration ?? 0}`;
+
+  const segments = useMemo(
+    () => (baseItem ? getEffectiveVideoSegments(baseItem) : []),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [baseItem?.id, baseItem?.duration, rawSegmentsKey]
+  );
+
+  const totalDuration = useMemo(
+    () => (baseItem ? getEffectiveVideoDuration(baseItem) : 1),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [baseItem?.id, baseItem?.duration, rawSegmentsKey]
+  );
+
+  const effectiveLayers = useMemo(() => {
+    return layers
+      .filter((l) => isLayerVisibleOnVideo(l, baseItem))
+      .map((l) => {
+        const eff = getEffectiveLayerForVideo(l, baseItem);
+        if (livePatch && livePatch.layerID === l.id) {
+          return {
+            ...eff,
+            x: livePatch.x,
+            y: livePatch.y,
+            width: livePatch.width,
+            height: livePatch.height
+          };
+        }
+        return eff;
+      });
+  }, [layers, baseItem, livePatch]);
+
+  const visualLayersSorted = useMemo(
+    () =>
+      effectiveLayers
+        .filter((l) => l.kind !== 'audio')
+        .sort((a, b) => a.zIndex - b.zIndex),
+    [effectiveLayers]
+  );
+
+  const audioLayers = useMemo(
+    () => effectiveLayers.filter((l) => l.kind === 'audio' && l.visible),
+    [effectiveLayers]
+  );
+
+  // Invalidate frame cache ONLY when switching to a different video
+  useEffect(() => {
+    if (cachedVideoIDRef.current !== (baseItem?.id ?? null)) {
+      cachedVideoIDRef.current = null;
+    }
+  }, [baseItem?.id]);
+
+  // Resolve playable proxies for all media video layers
+  const videoLayerSignature = visualLayersSorted
+    .filter((l) => l.kind === 'media' && l.mediaKind === 'video' && l.mediaPath)
+    .map((l) => `${l.id}:${l.mediaPath}:${l.mediaHasAlpha ? '1' : '0'}`)
+    .join('|');
+
+  useEffect(() => {
+    let cancelled = false;
+    const videoLayers = visualLayersSorted.filter(
+      (l) => l.kind === 'media' && l.mediaKind === 'video' && l.mediaPath
+    );
+    const missing = videoLayers.filter((l) => l.mediaPath && !proxyMap[l.mediaPath]);
+    if (missing.length === 0) return;
+
+    setPreparingCount((c) => c + missing.length);
+    for (const layer of missing) {
+      const p = layer.mediaPath!;
+      void window.dramacut
+        .resolvePlayableOverlayProxy(p, Boolean(layer.mediaHasAlpha))
+        .then((resolved) => {
+          if (!cancelled) {
+            setProxyMap((prev) => ({ ...prev, [p]: resolved }));
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setProxyMap((prev) => ({ ...prev, [p]: toMediaURL(p) }));
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setPreparingCount((c) => Math.max(0, c - 1));
+        });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [videoLayerSignature]);
+
+  // Preload image media layers
+  const imageLayerSignature = visualLayersSorted
+    .filter((l) => l.kind === 'media' && l.mediaKind === 'image' && l.mediaPath)
+    .map((l) => l.mediaPath!)
+    .join('|');
+
+  useEffect(() => {
+    const imgLayers = visualLayersSorted.filter(
+      (l) => l.kind === 'media' && l.mediaKind === 'image' && l.mediaPath
+    );
+    for (const l of imgLayers) {
+      const p = l.mediaPath!;
+      if (!imageCacheRef.current.has(p)) {
+        const img = new Image();
+        img.onload = () => setMediaTick((n) => n + 1);
+        img.src = toMediaURL(p);
+        imageCacheRef.current.set(p, img);
+      }
+    }
+  }, [imageLayerSignature]);
+
+  const stopAllActiveAudio = useCallback(() => {
+    for (const a of activeAudiosRef.current) {
+      try {
+        a.pause();
+      } catch {
+        // ignore
+      }
+    }
+    activeAudiosRef.current = [];
+    audioTriggersPlayedRef.current.clear();
+  }, []);
+
+  useEffect(() => {
+    if (!isPlaying) {
+      stopAllActiveAudio();
+    }
+    return () => stopAllActiveAudio();
+  }, [isPlaying, baseItem?.id, stopAllActiveAudio]);
+
+  const activeSegIdxRef = useRef(0);
+  const lastSeekVideoIDRef = useRef<string | null>(null);
+
+  // Sync seek ONLY when seekSignal / video ID / segment boundaries genuinely change!
+  useEffect(() => {
+    const v = baseVideoRef.current;
+    if (!v || !baseItem || segments.length === 0) return;
+    const mapped = timelineToSourceTime(segments, playhead);
+    activeSegIdxRef.current = mapped.segmentIndex;
+    const switchedVideo = lastSeekVideoIDRef.current !== baseItem.id;
+    lastSeekVideoIDRef.current = baseItem.id;
+    // Skip redundant seeks when already at target timestamp (e.g., splitting right at playhead -> ZERO flicker!)
+    if (switchedVideo || Math.abs(v.currentTime - mapped.sourceTime) > 0.045) {
+      try {
+        v.currentTime = mapped.sourceTime;
+      } catch {
+        // ignore
+      }
+    }
+    stopAllActiveAudio();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [seekSignal, baseItem?.id, rawSegmentsKey]);
+
+  // Sync play/pause on base <video>
+  useEffect(() => {
+    const v = baseVideoRef.current;
+    if (!v || !baseItem || segments.length === 0) return;
+    if (isPlaying) {
+      const mapped = timelineToSourceTime(segments, playhead);
+      activeSegIdxRef.current = mapped.segmentIndex;
+      try {
+        if (Math.abs(v.playbackRate - mapped.playbackRate) > 0.005) {
+          v.playbackRate = mapped.playbackRate;
+        }
+      } catch {
+        // ignore
+      }
+      if (Math.abs(v.currentTime - mapped.sourceTime) > 0.12) {
+        try {
+          v.currentTime = mapped.sourceTime;
+        } catch {
+          // ignore
+        }
+      }
+      void v.play().catch(() => undefined);
+    } else {
+      v.pause();
+      for (const ov of videoElementsRef.current.values()) {
+        ov.pause();
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isPlaying, baseItem?.id]);
+
+  const triggerAudioLayerPreview = useCallback(async (layer: EffectsLayer) => {
+    try {
+      let srcUrl = '';
+      if (layer.audioPath) {
+        srcUrl = toMediaURL(layer.audioPath);
+      } else {
+        const fakeCfg = {
+          soundPack: layer.builtinSoundPack ?? '清脆金币收银风',
+          customSFXPaths: {}
+        } as Parameters<typeof window.dramacut.auditionEffectsSFX>[1];
+        const filePath = await window.dramacut.auditionEffectsSFX(
+          layer.builtinSFXSlot ?? '到账提示音',
+          fakeCfg
+        );
+        srcUrl = toMediaURL(filePath);
+      }
+      if (!srcUrl) return;
+      const audio = new Audio(srcUrl);
+      audio.volume = Math.max(0, Math.min(1, layer.audioVolume ?? 0.9));
+      try {
+        audio.playbackRate = normalizePlaybackRate(layer.playbackRate);
+      } catch {
+        // ignore playbackRate bounds
+      }
+      activeAudiosRef.current.push(audio);
+      audio.onended = () => {
+        activeAudiosRef.current = activeAudiosRef.current.filter((a) => a !== audio);
+      };
+      await audio.play();
+    } catch {
+      // ignore audio preview error
+    }
+  }, []);
+
+  // Keep latest render parameters in a ref so the RAF loop NEVER restarts on slider/layer edits!
+  const renderStateRef = useRef({
+    baseItem,
+    segments,
+    totalDuration,
+    visualLayersSorted,
+    audioLayers,
+    availableFonts,
+    editingTextLayerID,
+    aspectFit,
+    originalVolume,
+    smartDucking,
+    duckingFloorRatio,
+    playhead,
+    isPlaying,
+    compareOriginal,
+    livePatch,
+    onPlayheadUpdate,
+    onEnded
+  });
+  renderStateRef.current = {
+    baseItem,
+    segments,
+    totalDuration,
+    visualLayersSorted,
+    audioLayers,
+    availableFonts,
+    editingTextLayerID,
+    aspectFit,
+    originalVolume,
+    smartDucking,
+    duckingFloorRatio,
+    playhead,
+    isPlaying,
+    compareOriginal,
+    livePatch,
+    onPlayheadUpdate,
+    onEnded
+  };
+
+  const drawFrameNow = useCallback((): boolean => {
+    const st = renderStateRef.current;
+    const baseV = baseVideoRef.current;
+    const canvas = canvasRef.current;
+    let currentT = st.playhead;
+
+    // 1. Advance playhead across cut & speed-adjusted segments when playing
+    if (baseV && st.baseItem && st.segments.length > 0 && st.isPlaying) {
+      const segIdx = Math.max(0, Math.min(st.segments.length - 1, activeSegIdxRef.current));
+      const curSeg = st.segments[segIdx];
+      const curSegRate = normalizePlaybackRate(curSeg.playbackRate);
+      try {
+        if (Math.abs(baseV.playbackRate - curSegRate) > 0.005) {
+          baseV.playbackRate = curSegRate;
+        }
+      } catch {
+        // ignore playbackRate error
+      }
+      let segStartOnTL = 0;
+      for (let i = 0; i < segIdx; i++) segStartOnTL += segmentEffectiveDuration(st.segments[i]);
+      const curSegEffDur = segmentEffectiveDuration(curSeg);
+
+      if (baseV.currentTime >= curSeg.end - Math.max(0.03, 0.03 * curSegRate) || baseV.ended) {
+        if (segIdx + 1 < st.segments.length) {
+          activeSegIdxRef.current = segIdx + 1;
+          const nextSeg = st.segments[segIdx + 1];
+          try {
+            baseV.currentTime = nextSeg.start;
+            baseV.playbackRate = normalizePlaybackRate(nextSeg.playbackRate);
+          } catch {
+            // ignore
+          }
+          currentT = segStartOnTL + curSegEffDur;
+          st.onPlayheadUpdate(currentT);
+        } else {
+          baseV.pause();
+          for (const ov of videoElementsRef.current.values()) ov.pause();
+          st.onPlayheadUpdate(st.totalDuration);
+          st.onEnded();
+          return false;
+        }
+      } else {
+        const local = Math.max(0, (baseV.currentTime - curSeg.start) / curSegRate);
+        currentT = Math.min(st.totalDuration, segStartOnTL + local);
+        st.onPlayheadUpdate(currentT);
+      }
+    }
+
+    // 2. Compute ducking & trigger SFX layers
+    let duckingActive = false;
+    if (st.baseItem && !st.compareOriginal) {
+      for (const aLayer of st.audioLayers) {
+        const rng = resolveLayerTimeRange(aLayer, st.baseItem);
+        if (rng.outOfBounds) continue;
+        if (currentT >= rng.start && currentT <= rng.end) {
+          duckingActive = true;
+          if (st.isPlaying && !audioTriggersPlayedRef.current.has(aLayer.id)) {
+            audioTriggersPlayedRef.current.add(aLayer.id);
+            void triggerAudioLayerPreview(aLayer);
+          }
+        }
+      }
+    }
+
+    // 3. Render onto Display Canvas using persistent Base Frame Cache (zero black flash!)
+    if (canvas) {
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (ctx) {
+        if (!st.baseItem) {
+          ctx.clearRect(0, 0, CANVAS_W, CANVAS_H);
+          return true;
+        }
+
+        if (!baseFrameCacheRef.current) {
+          const off = document.createElement('canvas');
+          off.width = CANVAS_W;
+          off.height = CANVAS_H;
+          baseFrameCacheRef.current = off;
+        }
+        const cacheCanvas = baseFrameCacheRef.current;
+        const cacheCtx = cacheCanvas.getContext('2d');
+
+        // Update cached base video frame whenever decoder has a valid decoded frame (not mid-seek!)
+        if (cacheCtx && baseV && baseV.readyState >= 2 && !baseV.seeking && baseV.videoWidth > 0) {
+          const vw = Math.max(2, baseV.videoWidth || st.baseItem.width);
+          const vh = Math.max(2, baseV.videoHeight || st.baseItem.height);
+          const vRatio = vw / vh;
+          const cRatio = CANVAS_W / CANVAS_H;
+
+          if (st.aspectFit === '模糊填充' && Math.abs(vRatio - cRatio) > 0.02) {
+            cacheCtx.save();
+            cacheCtx.filter = 'blur(18px)';
+            const coverScale = Math.max(CANVAS_W / vw, CANVAS_H / vh);
+            const bw = vw * coverScale;
+            const bh = vh * coverScale;
+            cacheCtx.drawImage(baseV, (CANVAS_W - bw) / 2, (CANVAS_H - bh) / 2, bw, bh);
+            cacheCtx.restore();
+          } else {
+            cacheCtx.fillStyle = '#05070B';
+            cacheCtx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+          }
+
+          const fitScale = Math.min(CANVAS_W / vw, CANVAS_H / vh);
+          const fw = vw * fitScale;
+          const fh = vh * fitScale;
+          cacheCtx.drawImage(baseV, (CANVAS_W - fw) / 2, (CANVAS_H - fh) / 2, fw, fh);
+          cachedVideoIDRef.current = st.baseItem.id;
+        }
+
+        // Paint opaque cached frame first (never clears to transparent black while seeking!)
+        if (cachedVideoIDRef.current === st.baseItem.id) {
+          ctx.drawImage(cacheCanvas, 0, 0);
+        } else {
+          ctx.clearRect(0, 0, CANVAS_W, CANVAS_H);
+        }
+
+        // 4. Composite all active visual layers in ascending zIndex order
+        if (!st.compareOriginal) {
+          for (const layer of st.visualLayersSorted) {
+            if (!layer.visible) continue;
+            const rng = resolveLayerTimeRange(layer, st.baseItem);
+            const isActive = !rng.outOfBounds && currentT >= rng.start && currentT <= rng.end;
+            const animTransform = isActive ? evaluateLayerTransformAtTime(layer, rng, currentT) : null;
+            const drawLayer: EffectsLayer =
+              animTransform == null
+                ? layer
+                : st.livePatch && st.livePatch.layerID === layer.id
+                  ? {
+                      ...layer,
+                      ...animTransform,
+                      x: st.livePatch.x,
+                      y: st.livePatch.y,
+                      width: st.livePatch.width,
+                      height: st.livePatch.height
+                    }
+                  : { ...layer, ...animTransform };
+
+            if (layer.kind === 'media' && layer.mediaKind === 'video') {
+              const ovV = videoElementsRef.current.get(layer.id);
+              if (!isActive || !ovV) {
+                if (ovV && !ovV.paused) ovV.pause();
+                continue;
+              }
+              if (ovV.readyState < 2) continue;
+              const trimStart = Math.max(0, layer.mediaTrimStart ?? 0);
+              const rawDur = Math.max(0.1, layer.mediaDuration ?? rng.duration);
+              const trimEnd = layer.mediaTrimEnd != null ? Math.min(rawDur, layer.mediaTrimEnd) : rawDur;
+              const clipLen = Math.max(0.1, trimEnd - trimStart);
+              const elapsed = Math.max(0, currentT - rng.start);
+              const rate = normalizePlaybackRate(layer.playbackRate);
+              const scaledElapsed = elapsed * rate;
+              const isLoop = layer.playbackMode === '循环铺满（跟随高光）';
+              if (!isLoop && scaledElapsed > clipLen + 0.04) {
+                if (!ovV.paused) ovV.pause();
+                continue;
+              }
+              const desiredLocal = isLoop
+                ? trimStart + (scaledElapsed % clipLen)
+                : Math.min(trimEnd, trimStart + scaledElapsed);
+
+              try {
+                if (Math.abs(ovV.playbackRate - rate) > 0.005) {
+                  ovV.playbackRate = rate;
+                }
+              } catch {
+                // ignore playbackRate error
+              }
+              const tol = st.isPlaying ? Math.max(0.16, 0.16 * rate) : 0.05;
+              if (Math.abs(ovV.currentTime - desiredLocal) > tol) {
+                try {
+                  ovV.currentTime = desiredLocal;
+                } catch {
+                  // ignore
+                }
+              }
+              ovV.muted = Boolean(layer.muteMediaAudio) || !st.isPlaying;
+              ovV.volume = Math.max(0, Math.min(1, layer.mediaVolume ?? 1));
+              if (
+                !layer.muteMediaAudio &&
+                layer.mediaAudioTrack != null &&
+                (layer.mediaVolume ?? 1) > 0.01
+              ) {
+                duckingActive = true;
+              }
+              if (st.isPlaying && ovV.paused) {
+                void ovV.play().catch(() => undefined);
+              } else if (!st.isPlaying && !ovV.paused) {
+                ovV.pause();
+              }
+
+              const rect = resolveLayerPixelRect(drawLayer, CANVAS_W, CANVAS_H);
+              const mw = Math.max(2, layer.mediaWidth || ovV.videoWidth || rect.width);
+              const mh = Math.max(2, layer.mediaHeight || ovV.videoHeight || rect.height);
+              const mRatio = mw / mh;
+              const rRatio = rect.width / Math.max(1, rect.height);
+              const drawW = mRatio > rRatio ? rect.width : rect.height * mRatio;
+              const drawH = mRatio > rRatio ? rect.width / mRatio : rect.height;
+              const dx = rect.x + (rect.width - drawW) / 2;
+              const dy = rect.y + (rect.height - drawH) / 2;
+
+              ctx.save();
+              ctx.globalAlpha = Math.max(0, Math.min(1, drawLayer.opacity ?? 1));
+              if (layer.blendMode === '黑底去黑（滤色）') {
+                ctx.globalCompositeOperation = 'screen';
+                ctx.drawImage(ovV, dx, dy, drawW, drawH);
+              } else if (layer.blendMode === '绿幕抠像') {
+                if (!scratchCanvasRef.current) {
+                  scratchCanvasRef.current = document.createElement('canvas');
+                }
+                const sc = scratchCanvasRef.current;
+                const sw = Math.max(64, Math.min(320, Math.round(drawW)));
+                const sh = Math.max(64, Math.min(560, Math.round(drawH)));
+                if (sc.width !== sw || sc.height !== sh) {
+                  sc.width = sw;
+                  sc.height = sh;
+                }
+                const sctx = sc.getContext('2d', { willReadFrequently: true });
+                if (sctx) {
+                  sctx.clearRect(0, 0, sw, sh);
+                  sctx.drawImage(ovV, 0, 0, sw, sh);
+                  const imgData = sctx.getImageData(0, 0, sw, sh);
+                  const data = imgData.data;
+                  const sim = (layer.chromaSimilarity ?? 0.3) * 255;
+                  const blend = Math.max(1, (layer.chromaBlend ?? 0.1) * 255);
+                  for (let i = 0; i < data.length; i += 4) {
+                    const r = data[i];
+                    const g = data[i + 1];
+                    const b = data[i + 2];
+                    const greenDom = g - Math.max(r, b);
+                    const dist = Math.hypot(r, 255 - g, b) * 0.58;
+                    if (greenDom > 24 && dist < sim + blend) {
+                      const factor = dist <= sim ? 0 : (dist - sim) / blend;
+                      data[i + 3] = Math.round(data[i + 3] * Math.max(0, Math.min(1, factor)));
+                    }
+                  }
+                  sctx.putImageData(imgData, 0, 0);
+                  ctx.drawImage(sc, dx, dy, drawW, drawH);
+                }
+              } else {
+                ctx.drawImage(ovV, dx, dy, drawW, drawH);
+              }
+              ctx.restore();
+              continue;
+            }
+
+            if (!isActive) continue;
+
+            if (layer.kind === 'media' && layer.mediaKind === 'image' && layer.mediaPath) {
+              const img = imageCacheRef.current.get(layer.mediaPath);
+              if (img && img.complete && img.naturalWidth > 0) {
+                const rect = resolveLayerPixelRect(drawLayer, CANVAS_W, CANVAS_H);
+                const mRatio = img.naturalWidth / img.naturalHeight;
+                const rRatio = rect.width / Math.max(1, rect.height);
+                const drawW = mRatio > rRatio ? rect.width : rect.height * mRatio;
+                const drawH = mRatio > rRatio ? rect.width / mRatio : rect.height;
+                const dx = rect.x + (rect.width - drawW) / 2;
+                const dy = rect.y + (rect.height - drawH) / 2;
+                ctx.save();
+                ctx.globalAlpha = Math.max(0, Math.min(1, drawLayer.opacity ?? 1));
+                ctx.drawImage(img, dx, dy, drawW, drawH);
+                ctx.restore();
+              }
+              continue;
+            }
+
+            if (layer.kind === 'mosaicMask') {
+              const rect = resolveLayerPixelRect(drawLayer, CANVAS_W, CANVAS_H);
+              const bx = Math.max(0, Math.min(CANVAS_W - 4, Math.round(rect.x)));
+              const by = Math.max(0, Math.min(CANVAS_H - 4, Math.round(rect.y)));
+              const x1 = Math.max(bx + 4, Math.min(CANVAS_W, Math.round(rect.x + rect.width)));
+              const y1 = Math.max(by + 4, Math.min(CANVAS_H, Math.round(rect.y + rect.height)));
+              const bw = Math.max(4, x1 - bx);
+              const bh = Math.max(4, y1 - by);
+              const style = layer.maskStyle ?? 'mosaic';
+              const intensity = Math.max(4, Math.min(36, Math.round(layer.maskIntensity ?? 14)));
+
+              ctx.save();
+              ctx.globalAlpha = Math.max(0, Math.min(1, drawLayer.opacity ?? 1));
+              if (style === 'solid') {
+                ctx.fillStyle = layer.maskColor || '#0F172A';
+                ctx.fillRect(bx, by, bw, bh);
+              } else {
+                if (!scratchCanvasRef.current) {
+                  scratchCanvasRef.current = document.createElement('canvas');
+                }
+                const sc = scratchCanvasRef.current;
+                if (style === 'mosaic') {
+                  const sw = Math.max(2, Math.round(bw / Math.max(3, intensity * 0.65)));
+                  const sh = Math.max(2, Math.round(bh / Math.max(3, intensity * 0.65)));
+                  sc.width = sw;
+                  sc.height = sh;
+                  const sctx = sc.getContext('2d');
+                  if (sctx) {
+                    sctx.imageSmoothingEnabled = true;
+                    sctx.drawImage(canvas, bx, by, bw, bh, 0, 0, sw, sh);
+                    ctx.imageSmoothingEnabled = false;
+                    ctx.drawImage(sc, 0, 0, sw, sh, bx, by, bw, bh);
+                    ctx.imageSmoothingEnabled = true;
+                  }
+                } else {
+                  sc.width = bw;
+                  sc.height = bh;
+                  const sctx = sc.getContext('2d');
+                  if (sctx) {
+                    sctx.drawImage(canvas, bx, by, bw, bh, 0, 0, bw, bh);
+                    ctx.beginPath();
+                    ctx.rect(bx, by, bw, bh);
+                    ctx.clip();
+                    ctx.filter = `blur(${Math.max(3, Math.round(intensity * 0.6))}px)`;
+                    ctx.drawImage(sc, bx, by, bw, bh);
+                    ctx.filter = 'none';
+                  }
+                }
+              }
+              ctx.restore();
+              continue;
+            }
+
+            if (layer.kind === 'dynamicBanner') {
+              drawDynamicBannerOnCanvas(ctx, CANVAS_W, CANVAS_H, drawLayer);
+              continue;
+            }
+
+            if (layer.kind === 'text') {
+              if (st.editingTextLayerID === layer.id) continue;
+              const fadeAlpha = resolveLayerFadeAlpha(
+                layer,
+                Math.max(0, currentT - rng.start),
+                rng.duration
+              );
+              drawTextLayerOnCanvas(ctx, CANVAS_W, CANVAS_H, drawLayer, {
+                fadeAlpha,
+                availableFonts: st.availableFonts
+              });
+            }
+          }
+        } else {
+          for (const ov of videoElementsRef.current.values()) ov.pause();
+        }
+      }
+    }
+
+    // 5. Base video volume, segment mute & smart ducking
+    if (baseV && st.baseItem && st.segments.length > 0) {
+      const curSeg = st.segments[Math.max(0, Math.min(st.segments.length - 1, activeSegIdxRef.current))];
+      if (curSeg?.muted) {
+        baseV.volume = 0;
+      } else {
+        const baseVol = st.compareOriginal ? 1.0 : st.originalVolume;
+        const duckMult =
+          !st.compareOriginal && st.smartDucking && duckingActive ? st.duckingFloorRatio : 1.0;
+        baseV.volume = Math.max(0, Math.min(1, baseVol * duckMult));
+      }
+    }
+
+    return true;
+  }, [triggerAudioLayerPreview]);
+
+  // Uninterrupted 60fps RAF loop while playing
+  useEffect(() => {
+    if (!isPlaying) return;
+    let raf = 0;
+    const loop = () => {
+      const keepGoing = drawFrameNow();
+      if (keepGoing && renderStateRef.current.isPlaying) {
+        raf = requestAnimationFrame(loop);
+      }
+    };
+    raf = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(raf);
+  }, [isPlaying, drawFrameNow]);
+
+  // Synchronous repaint on every visual prop change while paused -> ZERO flicker!
+  useLayoutEffect(() => {
+    if (!isPlaying) {
+      drawFrameNow();
+    }
+  }, [
+    isPlaying,
+    drawFrameNow,
+    baseItem,
+    visualLayersSorted,
+    aspectFit,
+    compareOriginal,
+    playhead,
+    mediaTick,
+    fontTick,
+    availableFonts,
+    editingTextLayerID,
+    proxyMap
+  ]);
+
+  const resolveVisualLayerRect = useCallback(
+    (l: EffectsLayer): { x: number; y: number; width: number; height: number } => {
+      const baseRect = resolveLayerPixelRect(l, CANVAS_W, CANVAS_H);
+      if (l.kind !== 'text') return baseRect;
+      const ctx = canvasRef.current?.getContext('2d');
+      if (!ctx) return baseRect;
+      const layout = measureTextLayerLayout(ctx, CANVAS_W, CANVAS_H, l, { availableFonts });
+      const bg = layout.bgRect;
+      const minX = Math.min(baseRect.x, bg.x);
+      const minY = Math.min(baseRect.y, bg.y);
+      const maxX = Math.max(baseRect.x + baseRect.width, bg.x + bg.width);
+      const maxY = Math.max(baseRect.y + baseRect.height, bg.y + bg.height);
+      return {
+        x: minX,
+        y: minY,
+        width: Math.max(12, maxX - minX),
+        height: Math.max(12, maxY - minY)
+      };
+    },
+    [availableFonts]
+  );
+
+  const hitTestVisualLayerAtClientPoint = (
+    clientX: number,
+    clientY: number
+  ): (EffectsLayer & { hasOverride: boolean }) | null => {
+    const stageEl = stageBoxRef.current;
+    if (!stageEl || !baseItem) return null;
+    const rect = stageEl.getBoundingClientRect();
+    const px = ((clientX - rect.left) / rect.width) * CANVAS_W;
+    const py = ((clientY - rect.top) / rect.height) * CANVAS_H;
+
+    for (let i = visualLayersSorted.length - 1; i >= 0; i--) {
+      const l = visualLayersSorted[i];
+      if (!l.visible) continue;
+      const rng = resolveLayerTimeRange(l, baseItem);
+      if (rng.outOfBounds || playhead < rng.start || playhead > rng.end) continue;
+      const anim = evaluateLayerTransformAtTime(l, rng, playhead);
+      const lRect = resolveVisualLayerRect({ ...l, ...anim });
+      if (px >= lRect.x && px <= lRect.x + lRect.width && py >= lRect.y && py <= lRect.y + lRect.height) {
+        return l;
+      }
+    }
+    return null;
+  };
+
+  const commitInlineTextEdit = () => {
+    if (!editingTextLayerID) return;
+    const targetID = editingTextLayerID;
+    const draft = editingTextDraft;
+    setEditingTextLayerID(null);
+    const currentLayer = visualLayersSorted.find((l) => l.id === targetID);
+    if (currentLayer && (currentLayer.text ?? '') !== draft) {
+      onCommitLayerPatch(targetID, { text: draft });
+    }
+  };
+
+  const handleStageDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!baseItem || compareOriginal || drawMaskMode) return;
+    const hit = hitTestVisualLayerAtClientPoint(e.clientX, e.clientY);
+    if (!hit || hit.kind !== 'text' || hit.locked) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (isPlaying) onPausePlayback?.();
+    onSelectLayer(hit.id);
+    setEditingTextDraft(hit.text ?? '');
+    setEditingTextLayerID(hit.id);
+  };
+
+  const handleStageMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (editingTextLayerID) return;
+    const stageEl = stageBoxRef.current;
+    if (!stageEl || !baseItem || compareOriginal) return;
+    const rect = stageEl.getBoundingClientRect();
+
+    if (drawMaskMode) {
+      e.preventDefault();
+      const startX = ((e.clientX - rect.left) / rect.width) * 100;
+      const startY = ((e.clientY - rect.top) / rect.height) * 100;
+      let endX = startX;
+      let endY = startY;
+
+      const onMove = (ev: MouseEvent) => {
+        endX = Math.max(0, Math.min(100, ((ev.clientX - rect.left) / rect.width) * 100));
+        endY = Math.max(0, Math.min(100, ((ev.clientY - rect.top) / rect.height) * 100));
+        setDrawBox({
+          left: Math.min(startX, endX),
+          top: Math.min(startY, endY),
+          width: Math.max(3, Math.abs(endX - startX)),
+          height: Math.max(2, Math.abs(endY - startY))
+        });
+      };
+
+      const onUp = () => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        setDrawBox(null);
+        const w = Math.max(12, Math.abs(endX - startX));
+        const h = Math.max(5, Math.abs(endY - startY));
+        const cx = Math.min(startX, endX) + w / 2;
+        const cy = Math.min(startY, endY) + h / 2;
+        onCreateMaskBox({
+          x: Number(cx.toFixed(1)),
+          y: Number(cy.toFixed(1)),
+          width: Number(Math.min(96, w).toFixed(1)),
+          height: Number(Math.min(80, h).toFixed(1))
+        });
+      };
+
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+      return;
+    }
+
+    const hit = hitTestVisualLayerAtClientPoint(e.clientX, e.clientY);
+
+    if (!hit) {
+      onSelectLayer(null);
+      return;
+    }
+
+    onSelectLayer(hit.id);
+    if (hit.locked) return;
+
+    e.preventDefault();
+    const startClientX = e.clientX;
+    const startClientY = e.clientY;
+    const hitRng = resolveLayerTimeRange(hit, baseItem);
+    const hasKfs = Boolean(hit.keyframes && hit.keyframes.length > 0);
+    const evalStart = hasKfs
+      ? evaluateLayerTransformAtTime({ ...hit, enterAnim: 'none', exitAnim: 'none' }, hitRng, playhead)
+      : { x: hit.x, y: hit.y, width: hit.width, height: hit.height, scale: hit.scale, opacity: hit.opacity };
+    const origX = evalStart.x;
+    const origY = evalStart.y;
+    const origW = evalStart.width;
+    const origH = evalStart.height;
+    let latest = { x: origX, y: origY, width: origW, height: origH, snapped: false };
+
+    const onMove = (ev: MouseEvent) => {
+      const dxPct = ((ev.clientX - startClientX) / rect.width) * 100;
+      const dyPct = ((ev.clientY - startClientY) / rect.height) * 100;
+      let nx = Math.max(4, Math.min(96, origX + dxPct));
+      const ny = Math.max(4, Math.min(96, origY + dyPct));
+      const snapped = Math.abs(nx - 50) < 2.2;
+      if (snapped) nx = 50;
+      latest = {
+        x: Number(nx.toFixed(1)),
+        y: Number(ny.toFixed(1)),
+        width: origW,
+        height: origH,
+        snapped
+      };
+      setLivePatch({
+        layerID: hit!.id,
+        x: latest.x,
+        y: latest.y,
+        width: latest.width,
+        height: latest.height,
+        snappedCenterX: snapped
+      });
+    };
+
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      setLivePatch(null);
+      if (Math.abs(latest.x - origX) > 0.2 || Math.abs(latest.y - origY) > 0.2) {
+        if (hasKfs) {
+          const localT = Math.max(0, playhead - hitRng.start);
+          const nextKfs = upsertLayerKeyframe(hit!.keyframes, {
+            time: localT,
+            x: latest.x,
+            y: latest.y,
+            width: latest.width,
+            height: latest.height,
+            scale: evalStart.scale,
+            opacity: evalStart.opacity
+          });
+          onCommitLayerPatch(hit!.id, {
+            anchor: 'custom',
+            x: latest.x,
+            y: latest.y,
+            keyframes: nextKfs
+          });
+        } else {
+          onCommitLayerPatch(hit!.id, {
+            anchor: 'custom',
+            x: latest.x,
+            y: latest.y
+          });
+        }
+      }
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  const startResizeSelected = (
+    e: React.MouseEvent,
+    layer: EffectsLayer,
+    corner: 'nw' | 'ne' | 'sw' | 'se'
+  ) => {
+    e.stopPropagation();
+    e.preventDefault();
+    const stageEl = stageBoxRef.current;
+    if (!stageEl || layer.locked) return;
+    const rect = stageEl.getBoundingClientRect();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const origW = layer.width;
+    const origH = layer.height;
+    let latestW = origW;
+    let latestH = origH;
+
+    const onMove = (ev: MouseEvent) => {
+      const dx = ((ev.clientX - startX) / rect.width) * 100;
+      const dy = ((ev.clientY - startY) / rect.height) * 100;
+      const sx = corner === 'ne' || corner === 'se' ? 1 : -1;
+      const sy = corner === 'sw' || corner === 'se' ? 1 : -1;
+      latestW = Number(Math.max(8, Math.min(100, origW + dx * sx * 2)).toFixed(1));
+      latestH = Number(Math.max(4, Math.min(100, origH + dy * sy * 2)).toFixed(1));
+      setLivePatch({
+        layerID: layer.id,
+        x: layer.x,
+        y: layer.y,
+        width: latestW,
+        height: latestH,
+        snappedCenterX: false
+      });
+    };
+
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      setLivePatch(null);
+      if (Math.abs(latestW - origW) > 0.3 || Math.abs(latestH - origH) > 0.3) {
+        onCommitLayerPatch(layer.id, { width: latestW, height: latestH });
+      }
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  const selectedLayerOverlay = useMemo(() => {
+    if (!baseItem || !selectedLayerID || compareOriginal) return null;
+    const l = visualLayersSorted.find((x) => x.id === selectedLayerID);
+    if (!l || !l.visible) return null;
+    const rng = resolveLayerTimeRange(l, baseItem);
+    if (rng.outOfBounds || playhead < rng.start || playhead > rng.end) return null;
+    const anim = evaluateLayerTransformAtTime(l, rng, playhead);
+    const evaluatedLayer =
+      livePatch && livePatch.layerID === l.id
+        ? { ...l, ...anim, x: livePatch.x, y: livePatch.y, width: livePatch.width, height: livePatch.height }
+        : { ...l, ...anim };
+    const pxRect = resolveVisualLayerRect(evaluatedLayer);
+    return {
+      layer: evaluatedLayer,
+      leftPct: (pxRect.x / CANVAS_W) * 100,
+      topPct: (pxRect.y / CANVAS_H) * 100,
+      widthPct: (pxRect.width / CANVAS_W) * 100,
+      heightPct: (pxRect.height / CANVAS_H) * 100
+    };
+  }, [baseItem, selectedLayerID, compareOriginal, visualLayersSorted, playhead, livePatch, resolveVisualLayerRect, fontTick]);
+
+  const activeSlotLabel = useMemo(() => {
+    if (!baseItem?.slotSpans || baseItem.slotSpans.length === 0) return null;
+    const hit = baseItem.slotSpans.find((s) => playhead >= s.start && playhead <= s.end);
+    return hit?.name ?? null;
+  }, [baseItem, playhead]);
+
+  const videoLayersToMount = visualLayersSorted.filter(
+    (l) => l.kind === 'media' && l.mediaKind === 'video' && l.mediaPath && proxyMap[l.mediaPath]
+  );
+
+  const parseStageDropPayload = (e: React.DragEvent): EffectsDragPayload | null => {
+    if (draggingEffect) return draggingEffect;
+    const raw = e.dataTransfer.getData(EFFECTS_DRAG_MIME);
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw) as EffectsDragPayload;
+    } catch {
+      return null;
+    }
+  };
+
+  const handleStageDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    const isEffectDrag =
+      Boolean(draggingEffect) || e.dataTransfer.types.includes(EFFECTS_DRAG_MIME);
+    if (!isEffectDrag) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = 'copy';
+    const stageEl = stageBoxRef.current;
+    if (!stageEl) return;
+    const rect = stageEl.getBoundingClientRect();
+    let x = Math.max(4, Math.min(96, ((e.clientX - rect.left) / Math.max(1, rect.width)) * 100));
+    const y = Math.max(4, Math.min(96, ((e.clientY - rect.top) / Math.max(1, rect.height)) * 100));
+    const snappedCenterX = Math.abs(x - 50) < 2.8;
+    if (snappedCenterX) x = 50;
+    setStageDropHover({
+      x: Number(x.toFixed(1)),
+      y: Number(y.toFixed(1)),
+      snappedCenterX
+    });
+  };
+
+  const handleStageDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+    setStageDropHover(null);
+  };
+
+  const handleStageDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    const payload = parseStageDropPayload(e);
+    if (!payload) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const stageEl = stageBoxRef.current;
+    let x = 50;
+    let y = 50;
+    if (stageEl) {
+      const rect = stageEl.getBoundingClientRect();
+      x = Math.max(4, Math.min(96, ((e.clientX - rect.left) / Math.max(1, rect.width)) * 100));
+      y = Math.max(4, Math.min(96, ((e.clientY - rect.top) / Math.max(1, rect.height)) * 100));
+      if (Math.abs(x - 50) < 2.8) x = 50;
+    }
+    setStageDropHover(null);
+    onDropEffectOnStage(payload, { x: Number(x.toFixed(1)), y: Number(y.toFixed(1)) });
+  };
+
+  const isDraggingAudio =
+    draggingEffect != null &&
+    ((draggingEffect.kind === 'builtin' && draggingEffect.builtinKind === 'audio') ||
+      (draggingEffect.kind === 'mediaFile' && draggingEffect.file.kind === 'audio'));
+
+  const editingTextOverlay = useMemo(() => {
+    if (!baseItem || !editingTextLayerID || compareOriginal) return null;
+    const l = visualLayersSorted.find((x) => x.id === editingTextLayerID && x.kind === 'text');
+    if (!l) return null;
+    const pxRect = resolveLayerPixelRect(l, CANVAS_W, CANVAS_H);
+    const { cssStack } = resolveTextFontStack(l, availableFonts);
+    return {
+      layer: l,
+      cssStack,
+      leftPct: Math.max(2, Math.min(92, (pxRect.x / CANVAS_W) * 100)),
+      topPct: Math.max(2, Math.min(86, (pxRect.y / CANVAS_H) * 100)),
+      widthPct: Math.max(22, Math.min(96, (pxRect.width / CANVAS_W) * 100)),
+      heightPct: Math.max(10, Math.min(80, (pxRect.height / CANVAS_H) * 100))
+    };
+  }, [baseItem, editingTextLayerID, compareOriginal, visualLayersSorted, availableFonts]);
+
+  return (
+    <div
+      ref={stageBoxRef}
+      onMouseDown={handleStageMouseDown}
+      onDoubleClick={handleStageDoubleClick}
+      onDragOver={handleStageDragOver}
+      onDragLeave={handleStageDragLeave}
+      onDrop={handleStageDrop}
+      style={{
+        position: 'relative',
+        height: '100%',
+        maxHeight: '100%',
+        aspectRatio: '9 / 16',
+        maxWidth: '100%',
+        background: '#05070B',
+        borderRadius: 10,
+        overflow: 'hidden',
+        border: stageDropHover
+          ? '2px dashed var(--accent)'
+          : draggingEffect
+            ? '1.5px dashed color-mix(in srgb, var(--accent) 55%, transparent)'
+            : '1px solid var(--border)',
+        cursor: drawMaskMode ? 'crosshair' : 'default',
+        userSelect: 'none'
+      }}
+    >
+      {/* Full-size warm hardware-decoded base video sits directly behind opaque composited canvas */}
+      {baseItem ? (
+        <video
+          ref={baseVideoRef}
+          src={toMediaURL(baseItem.path)}
+          playsInline
+          preload="auto"
+          onLoadedData={() => setMediaTick((n) => n + 1)}
+          onCanPlay={() => setMediaTick((n) => n + 1)}
+          onSeeked={() => setMediaTick((n) => n + 1)}
+          style={{
+            position: 'absolute',
+            inset: 0,
+            width: '100%',
+            height: '100%',
+            objectFit: 'contain',
+            pointerEvents: 'none',
+            zIndex: 1
+          }}
+        />
+      ) : (
+        <div
+          style={{
+            width: '100%',
+            height: '100%',
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+            color: 'var(--text-tertiary)',
+            fontSize: 12,
+            textAlign: 'center',
+            padding: 18,
+            gap: 8
+          }}
+        >
+          <div>从左侧「视频」导入 1 条或多条视频、从混剪台发送，或拖入本地 MP4</div>
+          <div style={{ fontSize: 11, opacity: 0.75 }}>
+            支持单条/多条统一套用特效模板、拖拽定位、拉框打码与底部多轨轻剪辑
+          </div>
+        </div>
+      )}
+
+      {/* Warm overlay video decoders */}
+      {videoLayersToMount.map((l) => (
+        <video
+          key={l.id}
+          ref={(el) => {
+            if (el) videoElementsRef.current.set(l.id, el);
+            else videoElementsRef.current.delete(l.id);
+          }}
+          src={proxyMap[l.mediaPath!]}
+          playsInline
+          preload="auto"
+          onLoadedData={() => setMediaTick((n) => n + 1)}
+          onSeeked={() => setMediaTick((n) => n + 1)}
+          style={{
+            position: 'absolute',
+            width: 16,
+            height: 16,
+            opacity: 0.001,
+            pointerEvents: 'none',
+            zIndex: 0
+          }}
+        />
+      ))}
+
+      {/* Live 9:16 Composited Canvas */}
+      <canvas
+        ref={canvasRef}
+        width={CANVAS_W}
+        height={CANVAS_H}
+        style={{
+          position: 'absolute',
+          inset: 0,
+          width: '100%',
+          height: '100%',
+          pointerEvents: 'none',
+          zIndex: 2
+        }}
+      />
+
+      {/* Platform Safe Zone & Subtitle Guides */}
+      {showSafeZone && baseItem && (
+        <div style={{ position: 'absolute', inset: 0, pointerEvents: 'none', zIndex: 4 }}>
+          <div
+            style={{
+              position: 'absolute',
+              top: 0,
+              left: 0,
+              right: 0,
+              height: '8%',
+              borderBottom: '1px dashed rgba(56, 222, 194, 0.5)',
+              background: 'rgba(56, 222, 194, 0.06)',
+              display: 'flex',
+              alignItems: 'flex-end',
+              justifyContent: 'center',
+              fontSize: 9.5,
+              color: 'rgba(56, 222, 194, 0.85)',
+              paddingBottom: 2
+            }}
+          >
+            顶部安全区
+          </div>
+          <div
+            style={{
+              position: 'absolute',
+              right: 4,
+              top: '44%',
+              bottom: '22%',
+              width: '13%',
+              border: '1px dashed rgba(56, 222, 194, 0.45)',
+              borderRadius: 6,
+              background: 'rgba(56, 222, 194, 0.05)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              writingMode: 'vertical-rl',
+              fontSize: 9,
+              color: 'rgba(56, 222, 194, 0.8)'
+            }}
+          >
+            互动图标区
+          </div>
+          <div
+            style={{
+              position: 'absolute',
+              bottom: 0,
+              left: 0,
+              right: 0,
+              height: '16%',
+              borderTop: '1px dashed rgba(247, 99, 112, 0.55)',
+              background: 'rgba(247, 99, 112, 0.07)',
+              display: 'flex',
+              alignItems: 'flex-start',
+              justifyContent: 'center',
+              fontSize: 9.5,
+              color: 'rgba(247, 99, 112, 0.9)',
+              paddingTop: 2
+            }}
+          >
+            底部字幕/文案高频区
+          </div>
+        </div>
+      )}
+
+      {/* Center Snap Guide Line */}
+      {livePatch?.snappedCenterX && (
+        <div
+          style={{
+            position: 'absolute',
+            left: '50%',
+            top: 0,
+            bottom: 0,
+            width: 1,
+            background: 'var(--accent)',
+            zIndex: 6,
+            pointerEvents: 'none'
+          }}
+        />
+      )}
+
+      {/* Selected Layer Interactive Selection Box & Corner Resize Handles */}
+      {selectedLayerOverlay && !drawMaskMode && !editingTextOverlay && (
+        <div
+          style={{
+            position: 'absolute',
+            left: `${selectedLayerOverlay.leftPct}%`,
+            top: `${selectedLayerOverlay.topPct}%`,
+            width: `${selectedLayerOverlay.widthPct}%`,
+            height: `${selectedLayerOverlay.heightPct}%`,
+            border: '1.5px solid var(--accent)',
+            borderRadius: 4,
+            boxShadow: '0 0 0 1px rgba(0,0,0,0.45)',
+            zIndex: 5,
+            pointerEvents: 'none'
+          }}
+        >
+          <div
+            style={{
+              position: 'absolute',
+              top: -19,
+              left: 0,
+              background: 'var(--accent)',
+              color: 'var(--accent-contrast)',
+              fontSize: 10,
+              fontWeight: 600,
+              padding: '1px 6px',
+              borderRadius: 4,
+              whiteSpace: 'nowrap'
+            }}
+          >
+            {selectedLayerOverlay.layer.name} ({Math.round(selectedLayerOverlay.layer.x)}%,{' '}
+            {Math.round(selectedLayerOverlay.layer.y)}%)
+            {selectedLayerOverlay.layer.kind === 'text' && !selectedLayerOverlay.layer.locked
+              ? ' · 双击改字'
+              : ''}
+          </div>
+          {!selectedLayerOverlay.layer.locked &&
+            (['nw', 'ne', 'sw', 'se'] as const).map((corner) => (
+              <div
+                key={corner}
+                onMouseDown={(ev) => startResizeSelected(ev, selectedLayerOverlay.layer, corner)}
+                style={{
+                  position: 'absolute',
+                  width: 9,
+                  height: 9,
+                  borderRadius: 2,
+                  background: '#FFFFFF',
+                  border: '1.5px solid var(--accent)',
+                  pointerEvents: 'auto',
+                  cursor: corner === 'nw' || corner === 'se' ? 'nwse-resize' : 'nesw-resize',
+                  left: corner.includes('w') ? -5 : undefined,
+                  right: corner.includes('e') ? -5 : undefined,
+                  top: corner.includes('n') ? -5 : undefined,
+                  bottom: corner.includes('s') ? -5 : undefined
+                }}
+              />
+            ))}
+        </div>
+      )}
+
+      {/* Inline Double-Click Text Editor Overlay */}
+      {editingTextOverlay && (
+        <div
+          onMouseDown={(e) => e.stopPropagation()}
+          style={{
+            position: 'absolute',
+            left: `${editingTextOverlay.leftPct}%`,
+            top: `${editingTextOverlay.topPct}%`,
+            width: `${editingTextOverlay.widthPct}%`,
+            minHeight: `${editingTextOverlay.heightPct}%`,
+            zIndex: 10,
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 4
+          }}
+        >
+          <textarea
+            ref={inlineTextInputRef}
+            value={editingTextDraft}
+            onChange={(e) => setEditingTextDraft(e.target.value)}
+            onBlur={commitInlineTextEdit}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                setEditingTextLayerID(null);
+              } else if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                e.preventDefault();
+                commitInlineTextEdit();
+              }
+            }}
+            rows={Math.max(2, Math.min(5, editingTextDraft.split('\n').length + 1))}
+            style={{
+              width: '100%',
+              minHeight: 44,
+              padding: '6px 8px',
+              borderRadius: 6,
+              border: '2px solid var(--accent)',
+              background: 'rgba(11, 16, 26, 0.86)',
+              color: editingTextOverlay.layer.textColor || '#FFFFFF',
+              fontFamily: editingTextOverlay.cssStack,
+              fontWeight: editingTextOverlay.layer.fontBold ? 800 : 500,
+              fontStyle: editingTextOverlay.layer.fontItalic ? 'italic' : 'normal',
+              fontSize: Math.max(12, Math.min(26, Math.round((editingTextOverlay.layer.fontSize ?? 30) * 0.34))),
+              textAlign: editingTextOverlay.layer.textAlign ?? 'center',
+              lineHeight: editingTextOverlay.layer.lineHeight ?? 1.32,
+              resize: 'none',
+              outline: 'none',
+              boxShadow: '0 8px 24px rgba(0,0,0,0.55)'
+            }}
+          />
+          <div
+            style={{
+              alignSelf: 'center',
+              fontSize: 9.5,
+              padding: '1px 7px',
+              borderRadius: 999,
+              background: 'rgba(11, 16, 26, 0.88)',
+              color: 'var(--accent)',
+              border: '1px solid var(--border)',
+              pointerEvents: 'none'
+            }}
+          >
+            点击空白处或 ⌘/Ctrl+Enter 完成 · Esc 取消
+          </div>
+        </div>
+      )}
+
+      {/* Draw-to-Mask live box */}
+      {drawBox && (
+        <div
+          style={{
+            position: 'absolute',
+            left: `${drawBox.left}%`,
+            top: `${drawBox.top}%`,
+            width: `${drawBox.width}%`,
+            height: `${drawBox.height}%`,
+            border: '2px dashed #A855F7',
+            background: 'rgba(168, 85, 247, 0.25)',
+            zIndex: 7,
+            pointerEvents: 'none'
+          }}
+        />
+      )}
+
+      {/* Active Stitch Slot Badge */}
+      {activeSlotLabel && (
+        <div
+          style={{
+            position: 'absolute',
+            top: 8,
+            left: 8,
+            zIndex: 6,
+            background: 'rgba(14, 18, 24, 0.82)',
+            border: '1px solid var(--accent)',
+            color: 'var(--accent)',
+            fontSize: 10,
+            fontWeight: 600,
+            padding: '2px 8px',
+            borderRadius: 999,
+            pointerEvents: 'none'
+          }}
+        >
+          {activeSlotLabel}
+        </div>
+      )}
+
+      {drawMaskMode && (
+        <div
+          style={{
+            position: 'absolute',
+            top: 10,
+            left: '50%',
+            transform: 'translateX(-50%)',
+            zIndex: 8,
+            background: 'rgba(147, 51, 234, 0.92)',
+            color: '#fff',
+            fontSize: 11,
+            fontWeight: 600,
+            padding: '3px 10px',
+            borderRadius: 999,
+            pointerEvents: 'none'
+          }}
+        >
+          在画面上拖拽拉框打码（按 Esc 退出）
+        </div>
+      )}
+
+      {compareOriginal && (
+        <div
+          style={{
+            position: 'absolute',
+            top: 10,
+            left: '50%',
+            transform: 'translateX(-50%)',
+            zIndex: 8,
+            background: 'rgba(0,0,0,0.72)',
+            color: '#fff',
+            fontSize: 11,
+            fontWeight: 600,
+            padding: '3px 10px',
+            borderRadius: 999,
+            pointerEvents: 'none'
+          }}
+        >
+          原片对比（未叠加特效）
+        </div>
+      )}
+
+      {/* Drag-and-Drop Placement Reticle Overlay */}
+      {stageDropHover && (
+        <div style={{ position: 'absolute', inset: 0, pointerEvents: 'none', zIndex: 9 }}>
+          {stageDropHover.snappedCenterX && !isDraggingAudio && (
+            <div
+              style={{
+                position: 'absolute',
+                left: '50%',
+                top: 0,
+                bottom: 0,
+                width: 1,
+                background: 'var(--accent)'
+              }}
+            />
+          )}
+          {isDraggingAudio ? (
+            <div
+              style={{
+                position: 'absolute',
+                top: '50%',
+                left: '50%',
+                transform: 'translate(-50%, -50%)',
+                background: 'rgba(14, 18, 24, 0.88)',
+                border: '1px solid #EC4899',
+                color: '#F472B6',
+                fontSize: 11.5,
+                fontWeight: 600,
+                padding: '6px 12px',
+                borderRadius: 999,
+                whiteSpace: 'nowrap'
+              }}
+            >
+              松手添加到独立音效轨（当前时刻）
+            </div>
+          ) : (
+            <div
+              style={{
+                position: 'absolute',
+                left: `${stageDropHover.x}%`,
+                top: `${stageDropHover.y}%`,
+                transform: 'translate(-50%, -50%)',
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                gap: 4
+              }}
+            >
+              <div
+                style={{
+                  width: 34,
+                  height: 34,
+                  borderRadius: '50%',
+                  border: '2px solid var(--accent)',
+                  background: 'color-mix(in srgb, var(--accent) 20%, transparent)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center'
+                }}
+              >
+                <div style={{ width: 6, height: 6, borderRadius: '50%', background: 'var(--accent)' }} />
+              </div>
+              <div
+                style={{
+                  background: 'var(--accent)',
+                  color: 'var(--accent-contrast)',
+                  fontSize: 10,
+                  fontWeight: 700,
+                  padding: '2px 7px',
+                  borderRadius: 999,
+                  whiteSpace: 'nowrap',
+                  boxShadow: '0 4px 12px rgba(0,0,0,0.4)'
+                }}
+              >
+                松手落位：{draggingEffect?.label ?? '特效'} ({Math.round(stageDropHover.x)}%,{' '}
+                {Math.round(stageDropHover.y)}%)
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {preparingCount > 0 && (
+        <div
+          style={{
+            position: 'absolute',
+            bottom: 10,
+            left: '50%',
+            transform: 'translateX(-50%)',
+            zIndex: 8,
+            background: 'rgba(14,18,24,0.85)',
+            color: 'var(--accent)',
+            fontSize: 10.5,
+            padding: '3px 10px',
+            borderRadius: 999,
+            border: '1px solid var(--border)'
+          }}
+        >
+          正在转码透明通道预览代理…
+        </div>
+      )}
+    </div>
+  );
+};

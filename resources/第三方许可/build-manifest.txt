@@ -1,0 +1,21 @@
+OpenChatCut Pro — runtime versions captured by pack.sh at 2026-11-08T04:13:51Z
+product commit: 2c74ca48e2c11622fbc87d95a0678ecec872da61
+bun: 1.4.4
+ffmpeg: ffmpeg version 9.0.2 Copyright (c) 2000-2026 the FFmpeg developers
+ffmpeg configuration: configuration: --prefix=/opt/homebrew/Cellar/ffmpeg/9.0.2_1 --enable-shared --enable-pthreads --enable-version3 --cc=clang --host-cflags= --host-ldflags= --enable-ffplay --enable-gpl --enable-libsvtav1 --enable-libopus --enable-libx264 --enable-libmp3lame --enable-libdav1d --enable-libvmaf --enable-libvpx --enable-libx265 --enable-openssl --enable-videotoolbox --enable-audiotoolbox --enable-neon
+ffmpeg origin: /opt/homebrew/Cellar/ffmpeg/9.0.2_1/bin/ffmpeg
+homebrew dav1d: 1.5.4
+homebrew ffmpeg: 9.0.2_1
+homebrew lame: 4.0
+homebrew libvmaf: 3.2.1
+homebrew libvpx: 1.17.0
+homebrew mpg123: 1.33.7
+homebrew openssl@4: 4.1.0
+homebrew opus: 1.6.1
+homebrew svt-av1: 4.3.0
+homebrew x264: r3222
+homebrew x265: 4.3
+homebrew xz: 5.8.4
+sherpa-onnx: v2.0.0
+llama.cpp: version: 0.4.0-dev (build 10809, commit 5266f24da)
+openchatcut-media: 2c74ca48e2c11622fbc87d95a0678ecec872da61

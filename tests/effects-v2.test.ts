@@ -1,0 +1,1369 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  buildFFmpegAtempoFilter,
+  buildLayerFFmpegMotionSpec,
+  cloneEffectsLayerForPaste,
+  computeLayerDurationForSpeedChange,
+  createAudioSFXLayer,
+  createDynamicBannerLayer,
+  createMediaEffectLayer,
+  createMosaicMaskLayer,
+  createTextDisclaimerLayer,
+  deleteVideoSegmentAt,
+  deriveAutoTagsForMediaFile,
+  evaluateLayerTransformAtTime,
+  formatPlaybackRate,
+  getAnchorPositionPatch,
+  getEffectiveLayerForVideo,
+  getEffectiveVideoDuration,
+  getEffectiveVideoSegments,
+  isLayerVisibleOnVideo,
+  nextDuplicateLayerName,
+  normalizePlaybackRate,
+  removeLayerKeyframeNear,
+  resolveLayerTimeRange,
+  resolvePresetForTags,
+  setVideoSegmentPlaybackRate,
+  splitEffectsLayerAt,
+  splitVideoSegmentsAt,
+  timelineToSourceTime,
+  trimEffectsLayerLeftEdge,
+  upsertLayerKeyframe
+} from '@shared/effects-v2';
+import type { EffectsVideoItem } from '@shared/types';
+import { exportEffectsV2MultiLayer } from '@main/effects-v2-export';
+import { loadPreferences, savePreferences } from '@main/disk-and-secrets';
+import {
+  inspectEffectOverlay,
+  inspectVideo,
+  renderStitchBatch,
+  resolveValidAudioStreamIndex,
+  runFFmpeg
+} from '@main/media-engine';
+import { resolveStitchItemSlices } from '@shared/stitch-combiner';
+import { StudioController } from '@main/studio-controller';
+
+function makeIsolatedController(baseTmpDir: string, name: string) {
+  const storageRoot = path.join(baseTmpDir, `${name}-storage`);
+  const exportDir = path.join(baseTmpDir, `${name}-exports`);
+  const mediaLibDir = path.join(baseTmpDir, `${name}-medialib`);
+  fs.mkdirSync(storageRoot, { recursive: true });
+  fs.mkdirSync(exportDir, { recursive: true });
+  fs.mkdirSync(mediaLibDir, { recursive: true });
+  const prefs = loadPreferences(storageRoot);
+  savePreferences(
+    {
+      ...prefs,
+      displaySettings: {
+        ...prefs.displaySettings,
+        exportFolderPath: exportDir,
+        mediaLibraryFolderPath: mediaLibDir
+      }
+    },
+    storageRoot
+  );
+  const ctrl = new StudioController({ storageRoot });
+  return { ctrl, storageRoot, exportDir, mediaLibDir };
+}
+
+describe('Effects Studio 2.0 pure domain logic', () => {
+  it('resolves default placement presets from folder categories and custom tags', () => {
+    const bankTags = deriveAutoTagsForMediaFile({
+      folderRelativePath: '到账动画',
+      folderLabel: '到账动画',
+      fileName: 'paypal_pop.mov',
+      kind: 'video'
+    });
+    expect(bankTags).toContain('到账动画');
+    expect(bankTags).toContain('银行到账');
+    expect(resolvePresetForTags(bankTags).anchor).toBe('top');
+
+    const coinPreset = resolvePresetForTags(['金币雨']);
+    expect(coinPreset.anchor).toBe('center');
+
+    const discPreset = resolvePresetForTags(['免责声明']);
+    expect(discPreset.anchor).toBe('bottom');
+    expect(discPreset.timingMode).toBe('fullDuration');
+
+    const topPatch = getAnchorPositionPatch('top');
+    expect(topPatch.x).toBe(50);
+    expect(topPatch.y).toBeLessThan(20);
+  });
+
+  it('computes all 4 timing strategies and Stitch slot-bound start timing accurately', () => {
+    const videoWithSlots: Pick<EffectsVideoItem, 'duration' | 'segments' | 'slotSpans'> = {
+      duration: 20,
+      segments: null,
+      slotSpans: [
+        { id: 's1', name: '槽位1·口播', start: 0, end: 6 },
+        { id: 's2', name: '槽位2·到账展示', start: 6, end: 14 },
+        { id: 's3', name: '槽位3·引导', start: 14, end: 20 }
+      ]
+    };
+
+    const baseLayer = createDynamicBannerLayer({ existingLayers: [], startTime: 1.5 });
+    baseLayer.duration = 4.0;
+
+    expect(resolveLayerTimeRange(baseLayer, videoWithSlots)).toMatchObject({
+      start: 1.5,
+      end: 5.5,
+      outOfBounds: false
+    });
+
+    const slotBound = { ...baseLayer, slotBinding: '槽位2·到账展示' };
+    expect(resolveLayerTimeRange(slotBound, videoWithSlots)).toMatchObject({
+      start: 7.5,
+      end: 11.5,
+      boundSlotName: '槽位2·到账展示',
+      outOfBounds: false
+    });
+
+    const disc = createTextDisclaimerLayer({ existingLayers: [] });
+    expect(resolveLayerTimeRange(disc, videoWithSlots)).toMatchObject({
+      start: 0,
+      end: 20,
+      duration: 20
+    });
+
+    const tailLayer = { ...baseLayer, timingMode: 'fromEnd' as const, startOffset: 1.0, duration: 3.0 };
+    expect(resolveLayerTimeRange(tailLayer, videoWithSlots)).toMatchObject({
+      start: 16,
+      end: 19,
+      duration: 3
+    });
+
+    const pctLayer = { ...baseLayer, timingMode: 'percent' as const, startOffset: 50, duration: 4.0 };
+    expect(resolveLayerTimeRange(pctLayer, videoWithSlots)).toMatchObject({
+      start: 10,
+      end: 14,
+      duration: 4
+    });
+
+    const shortVideo = { duration: 4, segments: null, slotSpans: null };
+    const lateLayer = { ...baseLayer, startOffset: 8.0 };
+    expect(resolveLayerTimeRange(lateLayer, shortVideo).outOfBounds).toBe(true);
+  });
+
+  it('supports main video track splitting, segment deletion, source time mapping, and per-video overrides', () => {
+    const video: EffectsVideoItem = {
+      id: 'V1',
+      name: 'clip1',
+      path: '/tmp/clip1.mp4',
+      width: 720,
+      height: 1280,
+      duration: 12.0,
+      sourceBadge: '本地',
+      selectedForBatch: true,
+      segments: null,
+      layerOverrides: {}
+    };
+
+    const initial = getEffectiveVideoSegments(video);
+    expect(initial).toHaveLength(1);
+    expect(getEffectiveVideoDuration(video)).toBe(12);
+
+    const split1 = splitVideoSegmentsAt(initial, 4.0);
+    expect(split1.didSplit).toBe(true);
+    const split2 = splitVideoSegmentsAt(split1.segments, 8.0);
+    expect(split2.didSplit).toBe(true);
+    expect(split2.segments).toHaveLength(3);
+
+    const del = deleteVideoSegmentAt(split2.segments, 1);
+    expect(del.deleted).toBe(true);
+    video.segments = del.segments;
+    expect(getEffectiveVideoDuration(video)).toBe(8);
+
+    const mapped = timelineToSourceTime(video.segments, 5.5);
+    expect(mapped.segmentIndex).toBe(1);
+    expect(mapped.sourceTime).toBeCloseTo(9.5, 2);
+
+    const tplLayer = createTextDisclaimerLayer({ existingLayers: [] });
+    video.layerOverrides = { [tplLayer.id]: { y: 84, anchor: 'custom' } };
+    const eff = getEffectiveLayerForVideo(tplLayer, video);
+    expect(eff.y).toBe(84);
+    expect(eff.hasOverride).toBe(true);
+    expect(tplLayer.y).toBe(91);
+
+    const mask = createMosaicMaskLayer({
+      existingLayers: [tplLayer],
+      ownerVideoID: 'V1',
+      scope: 'videoOnly'
+    });
+    expect(isLayerVisibleOnVideo(mask, video)).toBe(true);
+    expect(isLayerVisibleOnVideo(mask, { ...video, id: 'V2' })).toBe(false);
+  });
+});
+
+describe('Effects Studio 2.0 real FFmpeg export, Undo/Redo, Persistence & Acceptance Tests', () => {
+  let tmpDir = '';
+  let sampleVideoA = '';
+  let sampleVideoB = '';
+  let sampleOverlayVideo = '';
+  let sampleImagePNG = '';
+
+  beforeAll(async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dramacut-fxv2-qa-'));
+    sampleVideoA = path.join(tmpDir, 'base_drama_A.mp4');
+    sampleVideoB = path.join(tmpDir, 'base_drama_B.mp4');
+    sampleOverlayVideo = path.join(tmpDir, 'overlay_coin_green.mp4');
+    sampleImagePNG = path.join(tmpDir, 'sticker_badge.png');
+
+    await runFFmpeg([
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'testsrc2=size=720x1280:rate=30:duration=4',
+      '-f',
+      'lavfi',
+      '-i',
+      'sine=frequency=440:sample_rate=48000:duration=4',
+      '-c:v',
+      'libx264',
+      '-preset',
+      'ultrafast',
+      '-pix_fmt',
+      'yuv420p',
+      '-c:a',
+      'aac',
+      '-shortest',
+      sampleVideoA
+    ]);
+
+    await runFFmpeg([
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'testsrc2=size=720x1280:rate=30:duration=3',
+      '-f',
+      'lavfi',
+      '-i',
+      'sine=frequency=520:sample_rate=48000:duration=3',
+      '-c:v',
+      'libx264',
+      '-preset',
+      'ultrafast',
+      '-pix_fmt',
+      'yuv420p',
+      '-c:a',
+      'aac',
+      '-shortest',
+      sampleVideoB
+    ]);
+
+    // Green screen overlay video (1.5s) for testing trimmed loop & chromakey
+    await runFFmpeg([
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=c=0x00FF00:s=360x360:r=30:d=1.5',
+      '-vf',
+      'drawbox=x=80:y=80:w=200:h=200:color=0xFFD700:t=fill',
+      '-c:v',
+      'libx264',
+      '-preset',
+      'ultrafast',
+      '-pix_fmt',
+      'yuv420p',
+      sampleOverlayVideo
+    ]);
+
+    // Sample PNG sticker image
+    await runFFmpeg([
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=c=0x38DEC2:s=200x100:d=1',
+      '-frames:v',
+      '1',
+      sampleImagePNG
+    ]);
+  }, 45000);
+
+  afterAll(() => {
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('supports full Undo / Redo across mosaic masks, layers, main-track cuts, overrides, templates & slider coalescing', async () => {
+    const { ctrl } = makeIsolatedController(tmpDir, 'undo-test');
+    try {
+      await ctrl.importPathsToEffects([sampleVideoA, sampleVideoB]);
+      const itemA = ctrl.project.effects.items.find((i) => i.name === 'base_drama_A')!;
+      expect(itemA).toBeDefined();
+      ctrl.selectEffectsItem(itemA.id);
+
+      // 1. Add mosaic mask -> Undo removes it immediately -> Redo brings it back!
+      let snap = ctrl.addEffectsBuiltinLayer('mosaicMask', {
+        scope: 'videoOnly',
+        startTime: 0.2,
+        duration: 2.0,
+        x: 45,
+        y: 30,
+        width: 35,
+        height: 10
+      });
+      expect(snap.canUndoEffects).toBe(true);
+      expect(snap.canRedoEffects).toBe(false);
+      expect(ctrl.project.effects.layers).toHaveLength(1);
+      expect(ctrl.project.effects.layers[0].kind).toBe('mosaicMask');
+
+      snap = ctrl.undoEffects();
+      expect(ctrl.project.effects.layers).toHaveLength(0);
+      expect(snap.canRedoEffects).toBe(true);
+      expect(snap.message).toContain('撤销');
+
+      snap = ctrl.redoEffects();
+      expect(ctrl.project.effects.layers).toHaveLength(1);
+      expect(ctrl.project.effects.layers[0].kind).toBe('mosaicMask');
+      expect(snap.canUndoEffects).toBe(true);
+      expect(snap.canRedoEffects).toBe(false);
+
+      // 2. Effects Undo/Redo stack stays 100% isolated from Montage & Stitch
+      expect(snap.canUndo).toBe(false);
+      expect(snap.canUndoStitch).toBe(false);
+
+      // 3. Continuous slider edits coalesce into 1 single undo step
+      const maskID = ctrl.project.effects.layers[0].id;
+      ctrl.updateEffectsLayer(maskID, { x: 52 });
+      ctrl.updateEffectsLayer(maskID, { x: 58 });
+      ctrl.updateEffectsLayer(maskID, { x: 64 });
+      expect(ctrl.project.effects.layers[0].x).toBe(64);
+      ctrl.undoEffects();
+      expect(ctrl.project.effects.layers[0].x).toBe(45);
+
+      // 4. Main track split + delete + mute + trim -> all cleanly undoable!
+      ctrl.splitEffectsVideoAt(itemA.id, 2.0);
+      expect(ctrl.project.effects.items.find((i) => i.id === itemA.id)!.segments?.length).toBe(2);
+      ctrl.deleteEffectsVideoSegment(itemA.id, 1);
+      expect(ctrl.project.effects.items.find((i) => i.id === itemA.id)!.segments?.length).toBe(1);
+      ctrl.undoEffects(); // restores deleted segment -> 2 segments
+      expect(ctrl.project.effects.items.find((i) => i.id === itemA.id)!.segments?.length).toBe(2);
+      ctrl.undoEffects(); // restores unsplit -> null / 1 full segment
+      expect(ctrl.project.effects.items.find((i) => i.id === itemA.id)!.segments ?? null).toBeNull();
+
+      // 5. Per-video override WYSIWYG: global edit clears conflicting key on active preview video
+      ctrl.addEffectsBuiltinLayer('text');
+      const textLayer = ctrl.project.effects.layers.find((l) => l.kind === 'text')!;
+      ctrl.updateEffectsLayerForVideo(itemA.id, textLayer.id, { y: 82, anchor: 'custom' });
+      expect(
+        getEffectiveLayerForVideo(
+          textLayer,
+          ctrl.project.effects.items.find((i) => i.id === itemA.id)!
+        ).y
+      ).toBe(82);
+
+      // Global update to y=88 should immediately reflect on active video itemA too
+      ctrl.updateEffectsLayer(textLayer.id, { y: 88, anchor: 'bottom' });
+      const activeAfterGlobal = ctrl.project.effects.items.find((i) => i.id === itemA.id)!;
+      expect(
+        getEffectiveLayerForVideo(
+          ctrl.project.effects.layers.find((l) => l.id === textLayer.id)!,
+          activeAfterGlobal
+        ).y
+      ).toBe(88);
+
+      // Undo global edit restores the per-video override (y=82)
+      ctrl.undoEffects();
+      const activeAfterUndo = ctrl.project.effects.items.find((i) => i.id === itemA.id)!;
+      expect(
+        getEffectiveLayerForVideo(
+          ctrl.project.effects.layers.find((l) => l.id === textLayer.id)!,
+          activeAfterUndo
+        ).y
+      ).toBe(82);
+
+      // 6. Delete layer & remove video -> both cleanly undoable!
+      const countBeforeDel = ctrl.project.effects.layers.length;
+      ctrl.deleteEffectsLayer(textLayer.id);
+      expect(ctrl.project.effects.layers.length).toBe(countBeforeDel - 1);
+      ctrl.undoEffects();
+      expect(ctrl.project.effects.layers.length).toBe(countBeforeDel);
+
+      const vidCount = ctrl.project.effects.items.length;
+      ctrl.removeEffectsItem(itemA.id);
+      expect(ctrl.project.effects.items.length).toBe(vidCount - 1);
+      ctrl.undoEffects();
+      expect(ctrl.project.effects.items.length).toBe(vidCount);
+    } finally {
+      ctrl.dispose();
+    }
+  });
+
+  it('exports edge-clipped mosaic/blur/solid masks + chromakey trimmed-loop video + PNG image + banner + text + SFX via FFmpeg', async () => {
+    const info = await inspectEffectOverlay(sampleVideoA);
+    const ovInfo = await inspectEffectOverlay(sampleOverlayVideo);
+
+    const videoItem: EffectsVideoItem = {
+      id: 'BASE_EDGE',
+      name: 'base_drama_A',
+      path: sampleVideoA,
+      width: info.width,
+      height: info.height,
+      duration: info.duration,
+      audioTrack: info.audioTrackOrdinal,
+      sourceBadge: '本地',
+      selectedForBatch: true,
+      segments: [
+        { id: 'S1', start: 0, end: 1.5, muted: false },
+        { id: 'S2', start: 2.5, end: 4.0, muted: true }
+      ]
+    };
+
+    const banner = createDynamicBannerLayer({ existingLayers: [], startTime: 0.2 });
+    banner.duration = 2.0;
+
+    const text = createTextDisclaimerLayer({ existingLayers: [banner] });
+
+    // Edge-clipped mosaic mask (partially off left & top edges!)
+    const edgeMosaic = createMosaicMaskLayer({
+      existingLayers: [banner, text],
+      scope: 'template',
+      startTime: 0.1,
+      duration: 1.2,
+      maskStyle: 'mosaic',
+      x: 5,
+      y: 4,
+      width: 36,
+      height: 12
+    });
+
+    const blurMask = createMosaicMaskLayer({
+      existingLayers: [banner, text, edgeMosaic],
+      scope: 'template',
+      startTime: 1.0,
+      duration: 1.2,
+      maskStyle: 'blur',
+      x: 50,
+      y: 50,
+      width: 34,
+      height: 10
+    });
+
+    const solidMask = createMosaicMaskLayer({
+      existingLayers: [banner, text, edgeMosaic, blurMask],
+      scope: 'template',
+      startTime: 1.8,
+      duration: 1.0,
+      maskStyle: 'solid',
+      x: 80,
+      y: 70,
+      width: 30,
+      height: 10
+    });
+
+    // Green screen overlay video with trim + loop mode
+    const greenOverlay = createMediaEffectLayer({
+      name: '绿幕金币',
+      mediaPath: sampleOverlayVideo,
+      mediaKind: 'video',
+      width: ovInfo.width,
+      height: ovInfo.height,
+      duration: ovInfo.duration,
+      hasAlpha: false,
+      tags: ['金币雨'],
+      existingLayers: [banner, text, edgeMosaic, blurMask, solidMask],
+      startTime: 0.2
+    });
+    greenOverlay.blendMode = '绿幕抠像';
+    greenOverlay.playbackMode = '循环铺满（跟随高光）';
+    greenOverlay.mediaTrimStart = 0.2;
+    greenOverlay.mediaTrimEnd = 1.1;
+    greenOverlay.duration = 2.4;
+
+    // PNG sticker image overlay
+    const imgSticker = createMediaEffectLayer({
+      name: '角标贴纸',
+      mediaPath: sampleImagePNG,
+      mediaKind: 'image',
+      width: 200,
+      height: 100,
+      duration: 2.0,
+      hasAlpha: true,
+      tags: ['倒计时'],
+      existingLayers: [banner, text, edgeMosaic, blurMask, solidMask, greenOverlay],
+      startTime: 0.4
+    });
+
+    const sfx = createAudioSFXLayer({
+      existingLayers: [banner, text, edgeMosaic, blurMask, solidMask, greenOverlay, imgSticker],
+      name: '到账叮咚',
+      startTime: 0.3,
+      duration: 1.5,
+      builtinSoundPack: '清脆金币收银风',
+      builtinSFXSlot: '到账提示音'
+    });
+
+    const outPath = path.join(tmpDir, 'out_full_qa.mp4');
+    await exportEffectsV2MultiLayer({
+      videoItem,
+      layers: [banner, text, edgeMosaic, blurMask, solidMask, greenOverlay, imgSticker, sfx],
+      originalVolume: 0.9,
+      smartDucking: true,
+      duckingFloorRatio: 0.65,
+      aspectFit: '模糊填充',
+      resolution: '720×1280 标准竖屏',
+      destination: outPath
+    });
+
+    expect(fs.existsSync(outPath)).toBe(true);
+    const outInfo = await inspectEffectOverlay(outPath);
+    expect(outInfo.width).toBe(720);
+    expect(outInfo.height).toBe(1280);
+    expect(outInfo.duration).toBeGreaterThan(2.6);
+    expect(outInfo.duration).toBeLessThan(3.4);
+    expect(outInfo.audioTrackOrdinal).not.toBeNull();
+  }, 40000);
+
+  it('persists templates, tags, cuts, overrides across restart & runs multi-video batch export + auto-send to Stitch slot', async () => {
+    const { ctrl, storageRoot, mediaLibDir } = makeIsolatedController(tmpDir, 'batch-persist');
+    try {
+      // Seed Media Library effects folder and refresh
+      const coinDir = path.join(mediaLibDir, '特效素材', '金币雨');
+      fs.mkdirSync(coinDir, { recursive: true });
+      fs.copyFileSync(sampleOverlayVideo, path.join(coinDir, 'coin_rain_1.mp4'));
+      fs.copyFileSync(sampleImagePNG, path.join(coinDir, 'coin_badge.png'));
+      ctrl.refreshMediaLibrary(false);
+
+      const libFiles = ctrl.mediaLibrarySnapshot.effects.files;
+      expect(libFiles.length).toBeGreaterThanOrEqual(2);
+      const coinVideoFile = libFiles.find((f) => f.fileName === 'coin_rain_1.mp4')!;
+      expect(coinVideoFile).toBeDefined();
+
+      // Import 2 videos for batch processing
+      await ctrl.importPathsToEffects([sampleVideoA, sampleVideoB]);
+      expect(ctrl.project.effects.items).toHaveLength(2);
+
+      // Add layer straight from Media Library pool (should auto-place at center for 金币雨!)
+      await ctrl.addEffectsLayerFromMediaFile(coinVideoFile, 0.2);
+      const addedMediaLayer = ctrl.project.effects.layers[0];
+      expect(addedMediaLayer.anchor).toBe('center');
+
+      // Add banner, text disclaimer, and per-video mosaic mask
+      ctrl.addEffectsBuiltinLayer('dynamicBanner', { startTime: 0.2 });
+      ctrl.addEffectsBuiltinLayer('text');
+      ctrl.addEffectsBuiltinLayer('mosaicMask', { scope: 'videoOnly', startTime: 0.1, duration: 1.5 });
+
+      // Tag & verify library asset + customize tag preset
+      ctrl.setEffectsPoolAssetTags('金币雨/coin_rain_1.mp4', ['金币雨', '美区', '爆款']);
+      ctrl.toggleEffectsPoolAssetVerified('金币雨/coin_rain_1.mp4');
+      ctrl.updateEffectsTagDefaultPreset('爆款', {
+        ...resolvePresetForTags(['银行到账']),
+        anchor: 'top'
+      });
+
+      // Save multi-layer template (saves global template layers = 3, excludes videoOnly mask)
+      ctrl.saveEffectsMultiLayerTemplate('QA标准三件套');
+      expect(ctrl.library.sharedEffectsTemplates).toHaveLength(1);
+      expect(ctrl.library.sharedEffectsTemplates[0].layers).toHaveLength(3);
+
+      // Batch export BOTH videos with tag-pool rotation & auto-send into Stitch slot 0
+      const targetSlot = ctrl.project.stitch.slots[0];
+      await ctrl.enqueueEffectsV2Batch({
+        itemIDs: ctrl.project.effects.items.map((i) => i.id),
+        autoSendToStitchSlotID: targetSlot.id,
+        tagRotationByLayerID: { [addedMediaLayer.id]: '金币雨' }
+      });
+
+      const deadline = Date.now() + 35000;
+      while (ctrl.taskQueue.length > 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 150));
+      }
+
+      expect(ctrl.issue).toBe('');
+      expect(ctrl.project.exports.length).toBe(2);
+      expect(targetSlot.items.length).toBe(2);
+      for (const exp of ctrl.project.exports) {
+        expect(fs.existsSync(exp.path)).toBe(true);
+      }
+
+      // Auto-sent Stitch items must store absolute FFmpeg audio stream index (e.g. 1), not audioTrackOrdinal (0),
+      // and must render cleanly through renderStitchBatch without "Stream specifier ':0' matches no streams".
+      for (const stItem of targetSlot.items) {
+        expect(stItem.payload.kind).toBe('videoFile');
+        if (stItem.payload.kind === 'videoFile') {
+          const probed = await inspectVideo(stItem.payload.path);
+          expect(stItem.payload.audioTrack).toBe(probed.audio);
+          expect(stItem.payload.audioTrack).toBe(1);
+        }
+      }
+      const stitchAutoOut = path.join(tmpDir, 'auto_sent_stitch_out.mp4');
+      await renderStitchBatch({
+        tasks: [
+          {
+            destination: stitchAutoOut,
+            slices: resolveStitchItemSlices(targetSlot.items[0], ctrl.project.sources, (fp) =>
+              fs.existsSync(fp)
+            )
+          }
+        ],
+        resolution: '720×1280 标准竖屏',
+        aspectFit: '模糊填充',
+        normalizeAudio: true
+      });
+      const stitchedAutoInfo = await inspectVideo(stitchAutoOut);
+      expect(stitchedAutoInfo.audio).not.toBeNull();
+      expect(stitchedAutoInfo.duration).toBeGreaterThan(1.5);
+
+      ctrl.dispose();
+
+      // Reload from disk into a fresh StudioController -> verify full persistence roundtrip
+      const reloaded = new StudioController({ storageRoot });
+      try {
+        expect(reloaded.project.effects.items).toHaveLength(2);
+        expect(reloaded.project.effects.layers).toHaveLength(4);
+        expect(reloaded.library.sharedEffectsTemplates).toHaveLength(1);
+        expect(reloaded.library.effectsPoolMeta.assetTags['金币雨/coin_rain_1.mp4']).toEqual([
+          '金币雨',
+          '美区',
+          '爆款'
+        ]);
+        expect(reloaded.library.effectsPoolMeta.verifiedAssets['金币雨/coin_rain_1.mp4']).toBe(true);
+        expect(reloaded.library.effectsPoolMeta.tagPresets['爆款']?.anchor).toBe('top');
+        expect(reloaded.project.stitch.slots[0].items.length).toBe(2);
+      } finally {
+        reloaded.dispose();
+      }
+    } finally {
+      ctrl.dispose();
+    }
+  }, 45000);
+
+  it('enforces UI layout order (视频 before 特效池), Effects undo routing, and anti-flicker guards', () => {
+    const wbSrc = fs.readFileSync(
+      path.resolve('src/renderer/components/EffectsWorkbench.tsx'),
+      'utf8'
+    );
+    // 1. Default left tab is 'videos', and 视频 tab renders before 特效池 tab
+    expect(wbSrc).toContain("useState<LeftTab>('videos')");
+    const idxVideosBtn = wbSrc.indexOf("onClick={() => setLeftTab('videos')}");
+    const idxPoolBtn = wbSrc.indexOf("onClick={() => setLeftTab('pool')}");
+    expect(idxVideosBtn).toBeGreaterThan(-1);
+    expect(idxPoolBtn).toBeGreaterThan(idxVideosBtn);
+
+    // 2. App.tsx & TopBar.tsx both wire activeModule === 'effects' -> undoEffects / redoEffects
+    const appSrc = fs.readFileSync(path.resolve('src/renderer/App.tsx'), 'utf8');
+    expect(appSrc).toContain("active === 'effects'");
+    expect(appSrc).toContain('window.dramacut.undoEffects()');
+    expect(appSrc).toContain('window.dramacut.redoEffects()');
+
+    const topBarSrc = fs.readFileSync(path.resolve('src/renderer/components/TopBar.tsx'), 'utf8');
+    expect(topBarSrc).toContain("activeModule === 'effects'");
+    expect(topBarSrc).toContain('snapshot?.canUndoEffects');
+    expect(topBarSrc).toContain('window.dramacut.undoEffects()');
+
+    // 3. EffectsStage.tsx uses persistent baseFrameCacheRef and value-keyed rawSegmentsKey (anti-flicker)
+    const stageSrc = fs.readFileSync(
+      path.resolve('src/renderer/components/EffectsStage.tsx'),
+      'utf8'
+    );
+    expect(stageSrc).toContain('baseFrameCacheRef');
+    expect(stageSrc).toContain('[seekSignal, baseItem?.id, rawSegmentsKey]');
+    expect(stageSrc).toContain('useLayoutEffect');
+
+    // 4. Drag-and-drop adding effects is wired across EffectsWorkbench -> EffectsStage & EffectsTimeline
+    expect(wbSrc).toContain('EFFECTS_DRAG_MIME');
+    expect(wbSrc).toContain('onDropEffectOnStage={handleDropEffectOnStage}');
+    expect(wbSrc).toContain('onDropEffectOnTimeline={handleDropEffectOnTimeline}');
+    expect(stageSrc).toContain('onDrop={handleStageDrop}');
+    expect(stageSrc).toContain('stageDropHover');
+
+    const timelineSrc = fs.readFileSync(
+      path.resolve('src/renderer/components/EffectsTimeline.tsx'),
+      'utf8'
+    );
+    expect(timelineSrc).toContain('onDropEffectOnTimeline');
+    expect(timelineSrc).toContain('timelineDropTime');
+  });
+
+  it('places dragged media & builtin effects at exact canvas drop coords or timeline drop time in 1 atomic undoable step', async () => {
+    const { ctrl, mediaLibDir } = makeIsolatedController(tmpDir, 'drag-drop-effects');
+    try {
+      const coinDir = path.join(mediaLibDir, '特效素材', '金币雨');
+      fs.mkdirSync(coinDir, { recursive: true });
+      fs.copyFileSync(sampleOverlayVideo, path.join(coinDir, 'drag_coin.mp4'));
+      ctrl.refreshMediaLibrary(false);
+
+      const coinFile = ctrl.mediaLibrarySnapshot.effects.files.find(
+        (f) => f.fileName === 'drag_coin.mp4'
+      )!;
+      expect(coinFile).toBeDefined();
+
+      // 1) Simulate dropping media effect onto 9:16 canvas at custom coords (32.5%, 68.0%) at playhead 1.2s
+      await ctrl.addEffectsLayerFromMediaFile(coinFile, 1.2, {
+        x: 32.5,
+        y: 68.0,
+        anchor: 'custom'
+      });
+      expect(ctrl.project.effects.layers).toHaveLength(1);
+      expect(ctrl.project.effects.layers[0]).toMatchObject({
+        anchor: 'custom',
+        x: 32.5,
+        y: 68.0,
+        startOffset: 1.2
+      });
+      // Single atomic undo removes it completely
+      ctrl.undoEffects();
+      expect(ctrl.project.effects.layers).toHaveLength(0);
+
+      // 2) Simulate dropping builtin dynamic banner onto canvas at (50%, 28%)
+      ctrl.addEffectsBuiltinLayer('dynamicBanner', {
+        startTime: 2.4,
+        x: 50,
+        y: 28,
+        anchor: 'custom'
+      });
+      expect(ctrl.project.effects.layers[0]).toMatchObject({
+        kind: 'dynamicBanner',
+        anchor: 'custom',
+        x: 50,
+        y: 28,
+        startOffset: 2.4
+      });
+
+      // 3) Simulate dropping disclaimer text onto timeline at dropTime = 4.6s (uses bottom preset + fromStart at 4.6s)
+      ctrl.addEffectsBuiltinLayer('text', {
+        startTime: 4.6,
+        timingMode: 'fromStart'
+      });
+      const txtLayer = ctrl.project.effects.layers[1];
+      expect(txtLayer).toMatchObject({
+        kind: 'text',
+        anchor: 'bottom',
+        timingMode: 'fromStart',
+        startOffset: 4.6
+      });
+    } finally {
+      ctrl.dispose();
+    }
+  });
+
+  it('self-heals legacy audioTrack=0 and silent video streams in renderStitchBatch', async () => {
+    // sampleVideoA has stream 0 = video, stream 1 = audio
+    const metaA = await inspectVideo(sampleVideoA);
+    expect(metaA.audio).toBe(1);
+    expect(await resolveValidAudioStreamIndex(sampleVideoA, 0)).toBe(1);
+    expect(await resolveValidAudioStreamIndex(sampleVideoA, 1)).toBe(1);
+    expect(await resolveValidAudioStreamIndex(sampleVideoA, null)).toBeNull();
+
+    // Generate a silent (video-only) MP4
+    const silentMp4 = path.join(tmpDir, 'silent_only.mp4');
+    await runFFmpeg([
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=c=0x223344:s=360x640:r=30:d=1.2',
+      '-c:v',
+      'libx264',
+      '-pix_fmt',
+      'yuv420p',
+      '-an',
+      silentMp4
+    ]);
+    expect(await resolveValidAudioStreamIndex(silentMp4, 0)).toBeNull();
+
+    // Stitch with legacy/corrupted audioTrack: 0 on both video+audio and video-only files
+    const outPath = path.join(tmpDir, 'stitch_healed.mp4');
+    await renderStitchBatch({
+      tasks: [
+        {
+          destination: outPath,
+          slices: [
+            {
+              path: sampleVideoA,
+              start: 0,
+              duration: 1.0,
+              width: metaA.width,
+              height: metaA.height,
+              audioTrack: 0, // legacy ordinal bug (stream 0 is video!)
+              muted: false
+            },
+            {
+              path: silentMp4,
+              start: 0,
+              duration: 1.0,
+              width: 360,
+              height: 640,
+              audioTrack: 0, // stale index on silent video
+              muted: false
+            }
+          ]
+        }
+      ],
+      resolution: '720×1280 标准竖屏',
+      aspectFit: '模糊填充',
+      normalizeAudio: true
+    });
+
+    const outMeta = await inspectVideo(outPath);
+    expect(outMeta.width).toBe(720);
+    expect(outMeta.height).toBe(1280);
+    expect(outMeta.audio).not.toBeNull();
+    expect(outMeta.duration).toBeGreaterThan(1.8);
+  }, 30000);
+
+  it('computes effect playback speed (0.25x..4x), atempo chains, duration scaling, and track copy/paste math accurately', () => {
+    // 1. Playback rate clamping & formatting
+    expect(normalizePlaybackRate(undefined)).toBe(1);
+    expect(normalizePlaybackRate(0.1)).toBe(0.25);
+    expect(normalizePlaybackRate(8)).toBe(4);
+    expect(normalizePlaybackRate(1.5)).toBe(1.5);
+    expect(formatPlaybackRate(2)).toBe('2x');
+    expect(formatPlaybackRate(1.25)).toBe('1.25x');
+
+    // 2. FFmpeg atempo chaining across [0.25, 4.0]
+    expect(buildFFmpegAtempoFilter(1.0)).toBeNull();
+    expect(buildFFmpegAtempoFilter(1.5)).toBe('atempo=1.5000');
+    expect(buildFFmpegAtempoFilter(3.0)).toBe('atempo=2.0,atempo=1.5000');
+    expect(buildFFmpegAtempoFilter(4.0)).toBe('atempo=2.0,atempo=2.0000');
+    expect(buildFFmpegAtempoFilter(0.25)).toBe('atempo=0.5,atempo=0.5000');
+
+    // 3. Duration scaling on speed change (single play vs loop vs fullDuration vs audio)
+    const vidLayer = createMediaEffectLayer({
+      name: '金币雨',
+      mediaPath: '/tmp/coin.mov',
+      mediaKind: 'video',
+      width: 720,
+      height: 1280,
+      duration: 4.0,
+      hasAlpha: true,
+      tags: ['金币雨'],
+      existingLayers: [],
+      startTime: 1.0
+    });
+    expect(computeLayerDurationForSpeedChange(vidLayer, 2.0)).toBe(2.0);
+    expect(computeLayerDurationForSpeedChange({ ...vidLayer, playbackRate: 2.0, duration: 2.0 }, 0.5)).toBe(8.0);
+    expect(
+      computeLayerDurationForSpeedChange(
+        { ...vidLayer, playbackMode: '循环铺满（跟随高光）' },
+        2.0
+      )
+    ).toBeUndefined();
+    expect(
+      computeLayerDurationForSpeedChange({ ...vidLayer, timingMode: 'fullDuration' }, 2.0)
+    ).toBeUndefined();
+
+    const sfxLayer = createAudioSFXLayer({
+      existingLayers: [vidLayer],
+      name: '叮咚',
+      startTime: 0.5,
+      duration: 2.0
+    });
+    expect(computeLayerDurationForSpeedChange(sfxLayer, 2.0)).toBe(1.0);
+    expect(computeLayerDurationForSpeedChange(sfxLayer, 0.5)).toBe(4.0);
+
+    // 4. Duplicate naming avoids "副本 副本" chains
+    expect(nextDuplicateLayerName('金币雨', [{ name: '金币雨' }])).toBe('金币雨 副本');
+    expect(
+      nextDuplicateLayerName('金币雨 副本', [{ name: '金币雨' }, { name: '金币雨 副本' }])
+    ).toBe('金币雨 副本 2');
+
+    // 5. Cloning & pasting at playhead across timing modes & videoOnly owner rebinding
+    const videoB: Pick<EffectsVideoItem, 'id' | 'duration' | 'segments' | 'slotSpans'> = {
+      id: 'VID_B',
+      duration: 20,
+      segments: null,
+      slotSpans: [
+        { id: 's1', name: '槽位1', start: 0, end: 8 },
+        { id: 's2', name: '槽位2', start: 8, end: 20 }
+      ]
+    };
+
+    const lockedSpedUp = {
+      ...vidLayer,
+      locked: true,
+      playbackRate: 2.0,
+      duration: 2.0,
+      slotBinding: '槽位2'
+    };
+    const pasted = cloneEffectsLayerForPaste({
+      existingLayers: [lockedSpedUp],
+      sourceLayer: lockedSpedUp,
+      pasteAtTime: 11.5,
+      targetVideo: videoB
+    });
+    expect(pasted.id).not.toBe(lockedSpedUp.id);
+    expect(pasted.name).toBe('金币雨 副本');
+    expect(pasted.locked).toBe(false);
+    expect(pasted.zIndex).toBeGreaterThan(lockedSpedUp.zIndex);
+    expect(pasted.playbackRate).toBe(2.0);
+    // Relative to slot 2 (starts at 8s): 11.5 - 8 = 3.5s
+    expect(pasted.startOffset).toBe(3.5);
+
+    const videoOnlyMask = createMosaicMaskLayer({
+      existingLayers: [lockedSpedUp, pasted],
+      ownerVideoID: 'VID_A',
+      scope: 'videoOnly',
+      startTime: 1.0
+    });
+    const pastedMaskOnB = cloneEffectsLayerForPaste({
+      existingLayers: [lockedSpedUp, pasted, videoOnlyMask],
+      sourceLayer: videoOnlyMask,
+      pasteAtTime: 4.2,
+      targetVideo: videoB
+    });
+    expect(pastedMaskOnB.scope).toBe('videoOnly');
+    expect(pastedMaskOnB.ownerVideoID).toBe('VID_B');
+    expect(pastedMaskOnB.startOffset).toBe(4.2);
+
+    const fullDisc = createTextDisclaimerLayer({ existingLayers: [] });
+    const pastedFull = cloneEffectsLayerForPaste({
+      existingLayers: [fullDisc],
+      sourceLayer: fullDisc,
+      pasteAtTime: 7.0,
+      targetVideo: videoB
+    });
+    expect(pastedFull.timingMode).toBe('fullDuration');
+    expect(pastedFull.startOffset).toBe(0);
+  });
+
+  it('supports controller track copy/paste, duplicate, speed Undo/Redo, persistence, and real FFmpeg sped-up/slow-mo export', async () => {
+    const { ctrl, storageRoot } = makeIsolatedController(tmpDir, 'copy-paste-speed');
+    try {
+      // Create a 2s overlay video WITH an audio stream to exercise both setpts video speed & atempo audio speed
+      const overlayWithAudio = path.join(tmpDir, 'overlay_speed_audio.mp4');
+      await runFFmpeg([
+        '-y',
+        '-f',
+        'lavfi',
+        '-i',
+        'color=c=0x00FF00:s=360x360:r=30:d=2.0',
+        '-f',
+        'lavfi',
+        '-i',
+        'sine=frequency=660:sample_rate=48000:duration=2.0',
+        '-vf',
+        'drawbox=x=60:y=60:w=240:h=240:color=0x38DEC2:t=fill',
+        '-c:v',
+        'libx264',
+        '-preset',
+        'ultrafast',
+        '-pix_fmt',
+        'yuv420p',
+        '-c:a',
+        'aac',
+        '-shortest',
+        overlayWithAudio
+      ]);
+
+      await ctrl.importPathsToEffects([sampleVideoA, sampleVideoB]);
+      const itemA = ctrl.project.effects.items.find((i) => i.name === 'base_drama_A')!;
+      const itemB = ctrl.project.effects.items.find((i) => i.name === 'base_drama_B')!;
+      ctrl.selectEffectsItem(itemA.id);
+
+      // 1. Add video overlay layer and adjust speed (slider coalescing + clamping)
+      await ctrl.addEffectsLayerFromLocalPaths([overlayWithAudio], 0.2);
+      const ovLayer = ctrl.project.effects.layers[0];
+      expect(ovLayer.playbackRate).toBe(1.0);
+
+      ctrl.updateEffectsLayer(ovLayer.id, { playbackRate: 1.5, duration: 1.33 });
+      ctrl.updateEffectsLayer(ovLayer.id, { playbackRate: 2.0, duration: 1.0 });
+      expect(ctrl.project.effects.layers[0].playbackRate).toBe(2.0);
+      expect(ctrl.project.effects.layers[0].duration).toBe(1.0);
+
+      // Undo coalesced slider drag reverts straight back to 1.0x
+      ctrl.undoEffects();
+      expect(ctrl.project.effects.layers[0].playbackRate).toBe(1.0);
+      ctrl.redoEffects();
+      expect(ctrl.project.effects.layers[0].playbackRate).toBe(2.0);
+
+      // 2. Copy & paste at new playhead (1.8s) -> atomic undoable step
+      const copiedSnap = structuredClone(ctrl.project.effects.layers[0]);
+      ctrl.pasteEffectsLayer(copiedSnap, { pasteAtTime: 1.8 });
+      expect(ctrl.project.effects.layers).toHaveLength(2);
+      const pasted = ctrl.project.effects.layers[1];
+      expect(pasted.name).toBe('overlay_speed_audio 副本');
+      expect(pasted.startOffset).toBe(1.8);
+      expect(pasted.playbackRate).toBe(2.0);
+      expect(ctrl.project.effects.selectedLayerID).toBe(pasted.id);
+
+      // Undo removes pasted track cleanly; Redo restores it
+      ctrl.undoEffects();
+      expect(ctrl.project.effects.layers).toHaveLength(1);
+      ctrl.redoEffects();
+      expect(ctrl.project.effects.layers).toHaveLength(2);
+
+      // 3. Duplicate preserves original timing + per-video override WYSIWYG
+      ctrl.updateEffectsLayerForVideo(itemA.id, ovLayer.id, { x: 30, playbackRate: 0.5 });
+      ctrl.duplicateEffectsLayer(ovLayer.id);
+      expect(ctrl.project.effects.layers).toHaveLength(3);
+      const dup = ctrl.project.effects.layers[2];
+      expect(dup.x).toBe(30);
+      expect(dup.playbackRate).toBe(0.5);
+      expect(dup.startOffset).toBe(ovLayer.startOffset);
+
+      // Switch to itemB & paste a videoOnly mask -> binds ownerVideoID to itemB
+      ctrl.addEffectsBuiltinLayer('mosaicMask', { scope: 'videoOnly', startTime: 0.3 });
+      const maskA = ctrl.project.effects.layers[ctrl.project.effects.layers.length - 1];
+      ctrl.selectEffectsItem(itemB.id);
+      ctrl.pasteEffectsLayer(maskA, { pasteAtTime: 1.1 });
+      const maskB = ctrl.project.effects.layers[ctrl.project.effects.layers.length - 1];
+      expect(maskB.ownerVideoID).toBe(itemB.id);
+      expect(maskB.startOffset).toBe(1.1);
+
+      // 4. Add sped-up (3x) and slow-mo (0.25x) SFX layers & export via real FFmpeg!
+      ctrl.selectEffectsItem(itemA.id);
+      ctrl.addEffectsBuiltinLayer('audio', { startTime: 0.2, duration: 0.8, name: '快放音效' });
+      const fastSfx = ctrl.project.effects.layers[ctrl.project.effects.layers.length - 1];
+      ctrl.updateEffectsLayer(fastSfx.id, { playbackRate: 3.0 });
+
+      ctrl.addEffectsBuiltinLayer('audio', { startTime: 1.2, duration: 2.2, name: '慢放音效' });
+      const slowSfx = ctrl.project.effects.layers[ctrl.project.effects.layers.length - 1];
+      ctrl.updateEffectsLayer(slowSfx.id, { playbackRate: 0.25 });
+
+      // Configure looped slow-mo on the pasted overlay video as well
+      ctrl.updateEffectsLayer(pasted.id, {
+        blendMode: '绿幕抠像',
+        playbackMode: '循环铺满（跟随高光）',
+        playbackRate: 0.5,
+        mediaTrimStart: 0.2,
+        mediaTrimEnd: 1.2,
+        duration: 2.0
+      });
+
+      const outSpeedPath = path.join(tmpDir, 'out_speed_copy_qa.mp4');
+      await exportEffectsV2MultiLayer({
+        videoItem: ctrl.project.effects.items.find((i) => i.id === itemA.id)!,
+        layers: ctrl.project.effects.layers,
+        originalVolume: 0.85,
+        smartDucking: true,
+        duckingFloorRatio: 0.65,
+        aspectFit: '居中黑边',
+        resolution: '720×1280 标准竖屏',
+        destination: outSpeedPath
+      });
+      expect(fs.existsSync(outSpeedPath)).toBe(true);
+      const speedOutInfo = await inspectEffectOverlay(outSpeedPath);
+      expect(speedOutInfo.width).toBe(720);
+      expect(speedOutInfo.height).toBe(1280);
+      expect(speedOutInfo.duration).toBeGreaterThan(3.5);
+      expect(speedOutInfo.audioTrackOrdinal).not.toBeNull();
+
+      ctrl.dispose();
+
+      // 5. Persistence roundtrip preserves playbackRate & pasted layers
+      const reloaded = new StudioController({ storageRoot });
+      try {
+        const reloadedFast = reloaded.project.effects.layers.find((l) => l.name === '快放音效');
+        const reloadedSlow = reloaded.project.effects.layers.find((l) => l.name === '慢放音效');
+        const reloadedPasted = reloaded.project.effects.layers.find(
+          (l) => l.name === 'overlay_speed_audio 副本'
+        );
+        expect(reloadedFast?.playbackRate).toBe(3.0);
+        expect(reloadedSlow?.playbackRate).toBe(0.25);
+        expect(reloadedPasted?.playbackRate).toBe(0.5);
+      } finally {
+        reloaded.dispose();
+      }
+
+      // 6. UI wiring checks for track copy/paste & speed controls
+      const wbSrc = fs.readFileSync(
+        path.resolve('src/renderer/components/EffectsWorkbench.tsx'),
+        'utf8'
+      );
+      const tlSrc = fs.readFileSync(
+        path.resolve('src/renderer/components/EffectsTimeline.tsx'),
+        'utf8'
+      );
+      const stageSrc = fs.readFileSync(
+        path.resolve('src/renderer/components/EffectsStage.tsx'),
+        'utf8'
+      );
+      expect(wbSrc).toContain('effectsLayerClipboard');
+      expect(wbSrc).toContain('pasteEffectsLayer');
+      expect(wbSrc).toContain('duplicateEffectsLayer');
+      expect(wbSrc).toContain('特效倍速');
+      expect(wbSrc).toContain('音效倍速');
+      expect(wbSrc).toContain("window.addEventListener('copy'");
+      expect(wbSrc).toContain("window.addEventListener('paste'");
+      expect(tlSrc).toContain('onCopyLayer');
+      expect(tlSrc).toContain('onPasteLayer');
+      expect(tlSrc).toContain('onDuplicateLayer');
+      expect(tlSrc).toContain('formatPlaybackRate');
+      expect(stageSrc).toContain('ovV.playbackRate');
+      expect(stageSrc).toContain('audio.playbackRate');
+    } finally {
+      ctrl.dispose();
+    }
+  }, 45000);
+
+  it('computes main-track segment speed, left-edge layer trim, layer splitting, motion presets, and keyframes accurately', () => {
+    const video: EffectsVideoItem = {
+      id: 'V_SPEED',
+      name: 'speed_base',
+      path: '/tmp/speed_base.mp4',
+      width: 720,
+      height: 1280,
+      duration: 8.0,
+      sourceBadge: '本地',
+      selectedForBatch: true,
+      segments: [
+        { id: 'S1', start: 0, end: 4, muted: false, playbackRate: 2.0 }, // 2.0s on timeline
+        { id: 'S2', start: 4, end: 8, muted: false, playbackRate: 0.5 } // 8.0s on timeline
+      ]
+    };
+
+    // 1. Main segment effective duration & timelineToSourceTime
+    expect(getEffectiveVideoDuration(video)).toBe(10.0);
+    const m1 = timelineToSourceTime(video.segments!, 1.0);
+    expect(m1.segmentIndex).toBe(0);
+    expect(m1.sourceTime).toBeCloseTo(2.0, 2);
+    expect(m1.playbackRate).toBe(2.0);
+
+    const m2 = timelineToSourceTime(video.segments!, 6.0); // 4s into S2 at 0.5x => +2s source => 6.0s
+    expect(m2.segmentIndex).toBe(1);
+    expect(m2.sourceTime).toBeCloseTo(6.0, 2);
+    expect(m2.playbackRate).toBe(0.5);
+
+    // Splitting S2 at timeline 6.0s splits at source 6.0s and preserves 0.5x on both halves
+    const splitRes = splitVideoSegmentsAt(video.segments!, 6.0);
+    expect(splitRes.didSplit).toBe(true);
+    expect(splitRes.segments).toHaveLength(3);
+    expect(splitRes.segments[1]).toMatchObject({ start: 4, end: 6, playbackRate: 0.5 });
+    expect(splitRes.segments[2]).toMatchObject({ start: 6, end: 8, playbackRate: 0.5 });
+
+    const spedSegs = setVideoSegmentPlaybackRate(splitRes.segments, 0, 1.25);
+    expect(spedSegs[0].playbackRate).toBe(1.25);
+
+    // 2. Effect layer left-edge trim advances mediaTrimStart by delta * playbackRate and shifts keyframes
+    const ovLayer = createMediaEffectLayer({
+      name: '特效视频',
+      mediaPath: '/tmp/fx.mp4',
+      mediaKind: 'video',
+      width: 360,
+      height: 360,
+      duration: 6.0,
+      hasAlpha: true,
+      tags: ['金币雨'],
+      existingLayers: [],
+      startTime: 1.0
+    });
+    ovLayer.playbackRate = 2.0;
+    ovLayer.duration = 3.0;
+    ovLayer.keyframes = upsertLayerKeyframe(
+      upsertLayerKeyframe([], { time: 0.5, x: 30, y: 30, width: 40, height: 20, scale: 1, opacity: 1 }),
+      { time: 2.5, x: 70, y: 60, width: 40, height: 20, scale: 1.2, opacity: 0.8 }
+    );
+
+    const leftTrimPatch = trimEffectsLayerLeftEdge(ovLayer, video, 1.5); // delta = +0.5s
+    expect(leftTrimPatch).not.toBeNull();
+    expect(leftTrimPatch!.startOffset).toBe(1.5);
+    expect(leftTrimPatch!.duration).toBe(2.5);
+    expect(leftTrimPatch!.mediaTrimStart).toBeCloseTo(1.0, 2); // 0.5s * 2.0x = 1.0s
+    expect(leftTrimPatch!.keyframes![0].time).toBeCloseTo(0, 2);
+    expect(leftTrimPatch!.keyframes![1].time).toBeCloseTo(2.0, 2);
+
+    // 3. Playhead split on keyframed single-play video layer
+    const splitLayer = splitEffectsLayerAt(ovLayer, video, 2.5, [ovLayer]); // 1.5s into layer
+    expect(splitLayer.didSplit).toBe(true);
+    expect(splitLayer.leftPatch!.duration).toBe(1.5);
+    expect(splitLayer.rightLayer!.startOffset).toBe(2.5);
+    expect(splitLayer.rightLayer!.duration).toBe(1.5);
+    expect(splitLayer.rightLayer!.mediaTrimStart).toBeCloseTo(3.0, 2); // 1.5s * 2.0x
+    expect(splitLayer.rightLayer!.keyframes![0].time).toBe(0);
+    // Midpoint between (0.5s: x=30) and (2.5s: x=70) at localT=1.5s => x=50!
+    expect(splitLayer.rightLayer!.keyframes![0].x).toBeCloseTo(50, 1);
+
+    // 4. Entry/exit motion & keyframe evaluation + FFmpeg motion spec
+    const banner = createDynamicBannerLayer({ existingLayers: [], startTime: 1.0 });
+    banner.duration = 4.0;
+    banner.enterAnim = 'slideTop';
+    banner.exitAnim = 'fade';
+    banner.animDuration = 0.5;
+    const bRng = resolveLayerTimeRange(banner, video);
+    const atEntryStart = evaluateLayerTransformAtTime(banner, bRng, 1.0);
+    const atSteady = evaluateLayerTransformAtTime(banner, bRng, 2.5);
+    const atExitMid = evaluateLayerTransformAtTime(banner, bRng, 4.75);
+    expect(atEntryStart.y).toBeLessThan(atSteady.y - 10);
+    expect(atEntryStart.opacity).toBeLessThan(0.1);
+    expect(atSteady.y).toBeCloseTo(banner.y, 1);
+    expect(atExitMid.opacity).toBeGreaterThan(0.1);
+    expect(atExitMid.opacity).toBeLessThan(0.95);
+
+    const kfsRemoved = removeLayerKeyframeNear(ovLayer.keyframes, 0.5);
+    expect(kfsRemoved).toHaveLength(1);
+
+    const motionSpec = buildLayerFFmpegMotionSpec(ovLayer, resolveLayerTimeRange(ovLayer, video), 720, 1280);
+    expect(motionSpec.animated).toBe(true);
+    expect(motionSpec.needsDynamicScale).toBe(true);
+    expect(motionSpec.cxExpr).toContain('if(lte(t');
+  });
+
+  it('supports controller main-segment speed, layer splitting, waveform extraction, and real FFmpeg export of animated/keyframed layers + sped-up main segments', async () => {
+    const { ctrl } = makeIsolatedController(tmpDir, 'p0-batch2-full');
+    try {
+      await ctrl.importPathsToEffects([sampleVideoA]);
+      const itemA = ctrl.project.effects.items[0];
+      expect(itemA).toBeDefined();
+      ctrl.selectEffectsItem(itemA.id);
+
+      // 1. Timeline audio waveform extraction & cache hit
+      const wf1 = await ctrl.getTimelineWaveform(sampleVideoA, 64);
+      expect(wf1.length).toBe(64);
+      expect(wf1.every((v) => v >= 0.06 && v <= 1)).toBe(true);
+      const wf2 = await ctrl.getTimelineWaveform(sampleVideoA, 64);
+      expect(wf2).toEqual(wf1);
+
+      // Silent video yields empty waveform cleanly
+      const silentVid = path.join(tmpDir, 'silent_wf_test.mp4');
+      await runFFmpeg([
+        '-y',
+        '-f',
+        'lavfi',
+        '-i',
+        'color=c=0x111111:s=360x640:r=30:d=1',
+        '-c:v',
+        'libx264',
+        '-preset',
+        'ultrafast',
+        '-an',
+        silentVid
+      ]);
+      expect(await ctrl.getTimelineWaveform(silentVid, 32)).toEqual([]);
+
+      // 2. Main video split + per-segment speed: seg0 (0..2s @ 2x -> 1s) + seg1 (2..4s @ 0.5x -> 4s) = 5s
+      ctrl.splitEffectsVideoAt(itemA.id, 2.0);
+      ctrl.setEffectsVideoSegmentSpeed(itemA.id, 0, 2.0);
+      ctrl.setEffectsVideoSegmentSpeed(itemA.id, 1, 0.5);
+      const updatedItem = ctrl.project.effects.items.find((i) => i.id === itemA.id)!;
+      expect(getEffectiveVideoDuration(updatedItem)).toBeCloseTo(5.0, 1);
+
+      // Undo reverts seg1 speed cleanly
+      ctrl.undoEffects();
+      expect(
+        getEffectiveVideoDuration(ctrl.project.effects.items.find((i) => i.id === itemA.id)!)
+      ).toBeCloseTo(3.0, 1);
+      ctrl.redoEffects();
+      expect(
+        getEffectiveVideoDuration(ctrl.project.effects.items.find((i) => i.id === itemA.id)!)
+      ).toBeCloseTo(5.0, 1);
+
+      // 3. Add moving keyframed mosaic mask, blur mask, solid mask, animated banner, animated text, animated PNG, animated video
+      ctrl.addEffectsBuiltinLayer('mosaicMask', {
+        scope: 'template',
+        startTime: 0.2,
+        duration: 2.4,
+        maskStyle: 'mosaic',
+        x: 25,
+        y: 25,
+        width: 28,
+        height: 10
+      });
+      const mosaicId = ctrl.project.effects.layers[0].id;
+      ctrl.updateEffectsLayer(mosaicId, {
+        enterAnim: 'fade',
+        animDuration: 0.3,
+        keyframes: [
+          { id: 'K1', time: 0, x: 25, y: 25, width: 28, height: 10, scale: 1, opacity: 1 },
+          { id: 'K2', time: 2.0, x: 75, y: 65, width: 28, height: 10, scale: 1, opacity: 1 }
+        ]
+      });
+
+      // Split the keyframed mosaic mask at playhead 1.2s -> 2 layers, atomic undo/redo!
+      ctrl.splitEffectsLayerAt(mosaicId, 1.2);
+      expect(ctrl.project.effects.layers).toHaveLength(2);
+      ctrl.undoEffects();
+      expect(ctrl.project.effects.layers).toHaveLength(1);
+      ctrl.redoEffects();
+      expect(ctrl.project.effects.layers).toHaveLength(2);
+
+      // Add animated dynamic banner (slideTop enter + fade exit) & pop text
+      ctrl.addEffectsBuiltinLayer('dynamicBanner', { startTime: 0.4, duration: 2.6 });
+      const bannerId = ctrl.project.effects.layers[ctrl.project.effects.layers.length - 1].id;
+      ctrl.updateEffectsLayer(bannerId, { enterAnim: 'slideTop', exitAnim: 'fade', animDuration: 0.35 });
+
+      ctrl.addEffectsBuiltinLayer('text', { startTime: 0.5, timingMode: 'fromStart' });
+      const textId = ctrl.project.effects.layers[ctrl.project.effects.layers.length - 1].id;
+      ctrl.updateEffectsLayer(textId, {
+        duration: 2.5,
+        enterAnim: 'pop',
+        exitAnim: 'slideBottom',
+        animDuration: 0.3
+      });
+
+      // Animated solid mask + animated PNG + animated video overlay
+      ctrl.addEffectsBuiltinLayer('mosaicMask', {
+        scope: 'template',
+        startTime: 2.2,
+        duration: 1.5,
+        maskStyle: 'solid',
+        x: 50,
+        y: 45,
+        width: 30,
+        height: 8
+      });
+      const solidId = ctrl.project.effects.layers[ctrl.project.effects.layers.length - 1].id;
+      ctrl.updateEffectsLayer(solidId, { enterAnim: 'fade', exitAnim: 'fade', animDuration: 0.25 });
+
+      await ctrl.addEffectsLayerFromLocalPaths([sampleImagePNG, sampleOverlayVideo], 0.6);
+      const pngLayer = ctrl.project.effects.layers.find((l) => l.mediaPath === sampleImagePNG)!;
+      const vidLayer = ctrl.project.effects.layers.find((l) => l.mediaPath === sampleOverlayVideo)!;
+      ctrl.updateEffectsLayer(pngLayer.id, {
+        duration: 2.0,
+        enterAnim: 'pop',
+        exitAnim: 'fade',
+        animDuration: 0.3
+      });
+      ctrl.updateEffectsLayer(vidLayer.id, {
+        blendMode: '绿幕抠像',
+        duration: 1.4,
+        enterAnim: 'fade',
+        exitAnim: 'fade',
+        animDuration: 0.25
+      });
+
+      // 4. Real FFmpeg export combining sped-up/slowed-down main segments + moving keyframed masks + animated overlays
+      const outPath = path.join(tmpDir, 'out_p0_batch2_qa.mp4');
+      await exportEffectsV2MultiLayer({
+        videoItem: ctrl.project.effects.items.find((i) => i.id === itemA.id)!,
+        layers: ctrl.project.effects.layers,
+        originalVolume: 0.85,
+        smartDucking: true,
+        duckingFloorRatio: 0.65,
+        aspectFit: '居中黑边',
+        resolution: '720×1280 标准竖屏',
+        destination: outPath
+      });
+      expect(fs.existsSync(outPath)).toBe(true);
+      const outInfo = await inspectEffectOverlay(outPath);
+      expect(outInfo.width).toBe(720);
+      expect(outInfo.height).toBe(1280);
+      // 2s@2x (1s) + 2s@0.5x (4s) = ~5.0s!
+      expect(outInfo.duration).toBeGreaterThan(4.5);
+      expect(outInfo.duration).toBeLessThan(5.5);
+      expect(outInfo.audioTrackOrdinal).not.toBeNull();
+
+      // 5. UI wiring checks for P0 batch 2 features
+      const wbSrc = fs.readFileSync(
+        path.resolve('src/renderer/components/EffectsWorkbench.tsx'),
+        'utf8'
+      );
+      const tlSrc = fs.readFileSync(
+        path.resolve('src/renderer/components/EffectsTimeline.tsx'),
+        'utf8'
+      );
+      const stageSrc = fs.readFileSync(
+        path.resolve('src/renderer/components/EffectsStage.tsx'),
+        'utf8'
+      );
+      expect(wbSrc).toContain('出入场动效与关键帧');
+      expect(wbSrc).toContain('setEffectsVideoSegmentSpeed');
+      expect(wbSrc).toContain('splitEffectsLayerAt');
+      expect(tlSrc).toContain('resizeLeft');
+      expect(tlSrc).toContain('WaveformStrip');
+      expect(tlSrc).toContain('getTimelineWaveform');
+      expect(tlSrc).toContain('onSetMainSegmentSpeed');
+      expect(tlSrc).toContain('onSplitLayer');
+      expect(stageSrc).toContain('evaluateLayerTransformAtTime');
+      expect(stageSrc).toContain('baseV.playbackRate');
+    } finally {
+      ctrl.dispose();
+    }
+  }, 50000);
+});

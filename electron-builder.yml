@@ -1,0 +1,67 @@
+appId: studio.dramacut.crossplatform
+productName: 幕剪
+copyright: Copyright © 2026 DramaCut Studio
+directories:
+  output: release
+  buildResources: resources
+files:
+  - out/**
+  - package.json
+extraResources:
+  - from: resources/预置素材
+    to: 预置素材
+    filter:
+      - "**/*"
+      - "!*.txt"
+      - "!*.md"
+      - "!.*"
+  - from: resources/第三方许可
+    to: 第三方许可
+mac:
+  identity: "-"
+  category: public.app-category.video
+  icon: resources/icons/icon.icns
+  darkModeSupport: true
+  extraResources:
+    - from: resources/runtime/darwin-${arch}
+      to: runtime
+      filter:
+        - "**/*"
+        - "!.gitkeep"
+  target:
+    - dmg
+    - zip
+win:
+  icon: resources/icons/icon.ico
+  extraResources:
+    - from: resources/runtime/win32-${arch}
+      to: runtime
+      filter:
+        - "**/*"
+        - "!.gitkeep"
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+linux:
+  category: AudioVideo
+  icon: resources/icons/icon.png
+  extraResources:
+    - from: resources/runtime/linux-${arch}
+      to: runtime
+      filter:
+        - "**/*"
+        - "!.gitkeep"
+  target:
+    - target: AppImage
+      arch:
+        - x64
+    - target: deb
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true

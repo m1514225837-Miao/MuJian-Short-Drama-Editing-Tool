@@ -1,0 +1,534 @@
+import { create } from 'zustand';
+import type {
+  Clip,
+  EffectsLayer,
+  ExportRecord,
+  Project,
+  StudioStateSnapshot,
+  WorkspaceModule
+} from '@shared/types';
+import { clipLength } from '@shared/montage-engine';
+import {
+  resolveSettingsOpenState,
+  type SettingsMode,
+  type SettingsTab
+} from '@shared/theme';
+
+export type { SettingsTab, SettingsMode };
+
+export interface MontagePlaybackState {
+  mode: 'idle' | 'source' | 'pick' | 'timeline';
+  sourceID: string | null;
+  from: number;
+  to: number;
+  clipIndex: number;
+  isPlaying: boolean;
+  playhead: number;
+  playToken: number;
+}
+
+export interface StitchPlaybackState {
+  isPlaying: boolean;
+  playhead: number;
+  activeSegmentIndex: number;
+  playToken: number;
+}
+
+export interface EffectsRuntimeLocal {
+  playhead: number;
+  isPlaying: boolean;
+  compareOriginal: boolean;
+  isPreparingProxy: boolean;
+  activeItemID: string | null;
+  proxyBasePath: string | null;
+  proxyOverlayKey: string | null;
+  proxyOverlayPath: string | null;
+}
+
+export type TrimModalTarget =
+  | {
+      kind: 'timelineClip';
+      clipID: string;
+      sourceID: string;
+      start: number;
+      end: number;
+    }
+  | {
+      kind: 'appendFromSource';
+      sourceID: string;
+      start: number;
+      end: number;
+      initialPlayhead?: number;
+    }
+  | {
+      kind: 'pickEdit';
+      sourceID: string;
+      pickIndex: number;
+      start: number;
+      end: number;
+    };
+
+export type EffectsModalKind =
+  | null
+  | 'exportPicker'
+  | 'libraryOverlayPicker'
+  | 'multiVideoBatch'
+  | 'overlayBatch'
+  | 'regionFission'
+  | 'savePreset'
+  | 'quadCheck'
+  | 'batchExportV2'
+  | 'sendToStitch'
+  | 'importStitchCombo'
+  | 'saveTemplateV2'
+  | 'tagPresets'
+  | 'fontManager';
+
+export interface StudioUIState {
+  snapshot: StudioStateSnapshot | null;
+  activeModule: WorkspaceModule;
+  systemPrefersDark: boolean;
+
+  // Montage selection & player
+  focusSourceID: string | null;
+  checkedSourceMap: Record<string, boolean>;
+  activeTimelineClipID: string | null;
+  montagePlayback: MontagePlaybackState;
+
+  // Stitch selection & player
+  selectedStitchSlotID: string | null;
+  selectedStitchComboID: string | null;
+  stitchPlayback: StitchPlaybackState;
+
+  // Effects runtime
+  effectsRuntime: EffectsRuntimeLocal;
+  effectsLayerClipboard: EffectsLayer | null;
+
+  // Modals & sheets
+  showSettingsModal: boolean;
+  settingsTab: SettingsTab;
+  settingsMode: SettingsMode;
+  showNewProjectModal: boolean;
+  renameProjectTarget: { id: string; name: string } | null;
+  showAnalysisModal: boolean;
+  showBatchExportModal: boolean;
+  showQueuePopover: boolean;
+  trimTarget: TrimModalTarget | null;
+  editEpisodeSourceID: string | null;
+  exportPlayerRecord: ExportRecord | null;
+
+  stitchTrimTarget: { slotID: string; itemID: string } | null;
+  stitchMontagePickerSlotID: string | null;
+  stitchLibraryPickerSlotID: string | null;
+  stitchExportPickerSlotID: string | null;
+  stitchSaveToPoolTarget: { slotID: string; itemID: string } | null;
+  stitchSharedPoolImportOpen: boolean;
+
+  effectsModal: EffectsModalKind;
+
+  // Actions
+  setSnapshot: (snapshot: StudioStateSnapshot) => void;
+  setActiveModule: (module: WorkspaceModule) => void;
+  setSystemPrefersDark: (isDark: boolean) => void;
+
+  setFocusSourceID: (sourceID: string | null) => void;
+  setSourceChecked: (sourceID: string, checked: boolean) => void;
+  setAllSourcesChecked: (sourceIDs: string[], checked: boolean) => void;
+  clearCheckedSources: (sourceIDs: string[]) => void;
+  setActiveTimelineClipID: (clipID: string | null) => void;
+
+  playSourceRange: (sourceID: string, from: number, to: number, mode?: 'source' | 'pick') => void;
+  playTimelineFromIndex: (clips: Clip[], clipIndex: number, offsetInsideClip?: number) => void;
+  setMontagePlaying: (playing: boolean) => void;
+  setMontagePlayhead: (playhead: number, clipIndex?: number) => void;
+  stopMontagePlayback: () => void;
+
+  setSelectedStitchSlotID: (slotID: string | null) => void;
+  setSelectedStitchComboID: (comboID: string | null) => void;
+  setStitchPlaying: (playing: boolean) => void;
+  seekStitchPlayhead: (playhead: number, segmentIndex?: number) => void;
+  setStitchPlayheadTick: (playhead: number, segmentIndex: number) => void;
+
+  setEffectsRuntime: (patch: Partial<EffectsRuntimeLocal>) => void;
+  setEffectsLayerClipboard: (layer: EffectsLayer | null) => void;
+
+  openSettings: (tab?: SettingsTab, mode?: SettingsMode) => void;
+  closeSettings: () => void;
+  setShowNewProjectModal: (open: boolean) => void;
+  setRenameProjectTarget: (target: { id: string; name: string } | null) => void;
+  setShowAnalysisModal: (open: boolean) => void;
+  setShowBatchExportModal: (open: boolean) => void;
+  setShowQueuePopover: (open: boolean) => void;
+  setTrimTarget: (target: TrimModalTarget | null) => void;
+  setEditEpisodeSourceID: (sourceID: string | null) => void;
+  setExportPlayerRecord: (record: ExportRecord | null) => void;
+
+  setStitchTrimTarget: (target: { slotID: string; itemID: string } | null) => void;
+  setStitchMontagePickerSlotID: (slotID: string | null) => void;
+  setStitchLibraryPickerSlotID: (slotID: string | null) => void;
+  setStitchExportPickerSlotID: (slotID: string | null) => void;
+  setStitchSaveToPoolTarget: (target: { slotID: string; itemID: string } | null) => void;
+  setStitchSharedPoolImportOpen: (open: boolean) => void;
+
+  setEffectsModal: (modal: EffectsModalKind) => void;
+}
+
+export function getCurrentProject(snapshot: StudioStateSnapshot | null): Project | null {
+  if (!snapshot || snapshot.library.projects.length === 0) return null;
+  const idx = Math.max(0, Math.min(snapshot.library.projects.length - 1, snapshot.library.current));
+  return snapshot.library.projects[idx] ?? null;
+}
+
+export function getCheckedSourceIDs(project: Project | null, checkedMap: Record<string, boolean>): string[] {
+  if (!project) return [];
+  return project.sources
+    .filter((s) => checkedMap[s.id] !== false)
+    .map((s) => s.id);
+}
+
+export const useStudioStore = create<StudioUIState>((set) => ({
+  snapshot: null,
+  activeModule: 'montage',
+  systemPrefersDark:
+    typeof window !== 'undefined' && window.matchMedia
+      ? window.matchMedia('(prefers-color-scheme: dark)').matches
+      : true,
+
+  focusSourceID: null,
+  checkedSourceMap: {},
+  activeTimelineClipID: null,
+  montagePlayback: {
+    mode: 'idle',
+    sourceID: null,
+    from: 0,
+    to: 0,
+    clipIndex: 0,
+    isPlaying: false,
+    playhead: 0,
+    playToken: 0
+  },
+
+  selectedStitchSlotID: null,
+  selectedStitchComboID: null,
+  stitchPlayback: {
+    isPlaying: false,
+    playhead: 0,
+    activeSegmentIndex: 0,
+    playToken: 0
+  },
+
+  effectsRuntime: {
+    playhead: 0,
+    isPlaying: false,
+    compareOriginal: false,
+    isPreparingProxy: false,
+    activeItemID: null,
+    proxyBasePath: null,
+    proxyOverlayKey: null,
+    proxyOverlayPath: null
+  },
+  effectsLayerClipboard: null,
+
+  showSettingsModal: false,
+  settingsTab: 'storage',
+  settingsMode: 'center',
+  showNewProjectModal: false,
+  renameProjectTarget: null,
+  showAnalysisModal: false,
+  showBatchExportModal: false,
+  showQueuePopover: false,
+  trimTarget: null,
+  editEpisodeSourceID: null,
+  exportPlayerRecord: null,
+
+  stitchTrimTarget: null,
+  stitchMontagePickerSlotID: null,
+  stitchLibraryPickerSlotID: null,
+  stitchExportPickerSlotID: null,
+  stitchSaveToPoolTarget: null,
+  stitchSharedPoolImportOpen: false,
+
+  effectsModal: null,
+
+  setSnapshot: (snapshot) =>
+    set((state) => {
+      const proj = getCurrentProject(snapshot);
+      let nextFocus = state.focusSourceID;
+      if (proj) {
+        if (!nextFocus || !proj.sources.some((s) => s.id === nextFocus)) {
+          nextFocus = proj.sources[0]?.id ?? null;
+        }
+      } else {
+        nextFocus = null;
+      }
+
+      let nextClipID = state.activeTimelineClipID;
+      if (proj) {
+        if (!nextClipID || !proj.clips.some((c) => c.id === nextClipID)) {
+          nextClipID = proj.clips[0]?.id ?? null;
+        }
+      } else {
+        nextClipID = null;
+      }
+
+      let nextStitchSlotID = state.selectedStitchSlotID;
+      if (proj) {
+        if (!nextStitchSlotID || !proj.stitch.slots.some((sl) => sl.id === nextStitchSlotID)) {
+          nextStitchSlotID = proj.stitch.slots[0]?.id ?? null;
+        }
+      } else {
+        nextStitchSlotID = null;
+      }
+
+      let nextStitchComboID = state.selectedStitchComboID;
+      if (proj) {
+        if (!nextStitchComboID || !proj.stitch.combinations.some((c) => c.id === nextStitchComboID)) {
+          nextStitchComboID = proj.stitch.combinations[0]?.id ?? null;
+        }
+      } else {
+        nextStitchComboID = null;
+      }
+
+      // Keep montage playback & source-bound modals valid if referenced sources/clips were removed
+      let nextMontagePlayback = state.montagePlayback;
+      if (state.montagePlayback.mode === 'source' || state.montagePlayback.mode === 'pick') {
+        const stillExists =
+          Boolean(proj) &&
+          Boolean(state.montagePlayback.sourceID) &&
+          proj!.sources.some((s) => s.id === state.montagePlayback.sourceID);
+        if (!stillExists) {
+          nextMontagePlayback = {
+            mode: 'idle',
+            sourceID: null,
+            from: 0,
+            to: 0,
+            clipIndex: 0,
+            isPlaying: false,
+            playhead: 0,
+            playToken: state.montagePlayback.playToken + 1
+          };
+        }
+      } else if (state.montagePlayback.mode === 'timeline' && (!proj || proj.clips.length === 0)) {
+        nextMontagePlayback = {
+          mode: 'idle',
+          sourceID: null,
+          from: 0,
+          to: 0,
+          clipIndex: 0,
+          isPlaying: false,
+          playhead: 0,
+          playToken: state.montagePlayback.playToken + 1
+        };
+      }
+
+      const nextEditEpisodeSourceID =
+        state.editEpisodeSourceID && proj?.sources.some((s) => s.id === state.editEpisodeSourceID)
+          ? state.editEpisodeSourceID
+          : null;
+      const nextTrimTarget =
+        state.trimTarget && proj?.sources.some((s) => s.id === state.trimTarget!.sourceID)
+          ? state.trimTarget
+          : null;
+      const nextStitchTrimTarget =
+        state.stitchTrimTarget &&
+        proj?.stitch.slots
+          .find((sl) => sl.id === state.stitchTrimTarget!.slotID)
+          ?.items.some((it) => it.id === state.stitchTrimTarget!.itemID)
+          ? state.stitchTrimTarget
+          : null;
+      const nextStitchSaveToPoolTarget =
+        state.stitchSaveToPoolTarget &&
+        proj?.stitch.slots
+          .find((sl) => sl.id === state.stitchSaveToPoolTarget!.slotID)
+          ?.items.some((it) => it.id === state.stitchSaveToPoolTarget!.itemID)
+          ? state.stitchSaveToPoolTarget
+          : null;
+
+      // Sync active effects item tracking when switching project or selecting item
+      const selectedFxID = proj?.effects.selectedItemID ?? proj?.effects.items[0]?.id ?? null;
+      const fxChanged = selectedFxID !== state.effectsRuntime.activeItemID;
+
+      return {
+        snapshot,
+        focusSourceID: nextFocus,
+        activeTimelineClipID: nextClipID,
+        montagePlayback: nextMontagePlayback,
+        editEpisodeSourceID: nextEditEpisodeSourceID,
+        trimTarget: nextTrimTarget,
+        stitchTrimTarget: nextStitchTrimTarget,
+        stitchSaveToPoolTarget: nextStitchSaveToPoolTarget,
+        selectedStitchSlotID: nextStitchSlotID,
+        selectedStitchComboID: nextStitchComboID,
+        effectsRuntime: fxChanged
+          ? {
+              ...state.effectsRuntime,
+              activeItemID: selectedFxID,
+              playhead: 0,
+              isPlaying: false
+            }
+          : state.effectsRuntime
+      };
+    }),
+
+  setActiveModule: (activeModule) => set({ activeModule }),
+  setSystemPrefersDark: (systemPrefersDark) => set({ systemPrefersDark }),
+
+  setFocusSourceID: (focusSourceID) => set({ focusSourceID }),
+  setSourceChecked: (sourceID, checked) =>
+    set((state) => ({
+      checkedSourceMap: { ...state.checkedSourceMap, [sourceID]: checked }
+    })),
+  setAllSourcesChecked: (sourceIDs, checked) =>
+    set((state) => {
+      const next = { ...state.checkedSourceMap };
+      for (const id of sourceIDs) next[id] = checked;
+      return { checkedSourceMap: next };
+    }),
+  clearCheckedSources: (sourceIDs) =>
+    set((state) => {
+      if (sourceIDs.length === 0) return state;
+      const next = { ...state.checkedSourceMap };
+      for (const id of sourceIDs) delete next[id];
+      return { checkedSourceMap: next };
+    }),
+  setActiveTimelineClipID: (activeTimelineClipID) => set({ activeTimelineClipID }),
+
+  playSourceRange: (sourceID, from, to, mode = 'source') =>
+    set((state) => ({
+      focusSourceID: sourceID,
+      montagePlayback: {
+        mode,
+        sourceID,
+        from: Math.max(0, from),
+        to: Math.max(Math.max(0, from) + 0.1, to),
+        clipIndex: 0,
+        isPlaying: true,
+        playhead: Math.max(0, from),
+        playToken: state.montagePlayback.playToken + 1
+      }
+    })),
+
+  playTimelineFromIndex: (clips, clipIndex, offsetInsideClip = 0) =>
+    set((state) => {
+      if (clips.length === 0) return state;
+      const clampedIdx = Math.max(0, Math.min(clips.length - 1, clipIndex));
+      let acc = 0;
+      for (let i = 0; i < clampedIdx; i++) {
+        acc += clipLength(clips[i]);
+      }
+      const clip = clips[clampedIdx];
+      const len = clipLength(clip);
+      const localOff = Math.max(0, Math.min(Math.max(0, len - 0.05), offsetInsideClip));
+      return {
+        activeTimelineClipID: clip.id,
+        montagePlayback: {
+          mode: 'timeline',
+          sourceID: clip.source,
+          from: 0,
+          to: clips.reduce((s, c) => s + clipLength(c), 0),
+          clipIndex: clampedIdx,
+          isPlaying: true,
+          playhead: acc + localOff,
+          playToken: state.montagePlayback.playToken + 1
+        }
+      };
+    }),
+
+  setMontagePlaying: (playing) =>
+    set((state) => ({
+      montagePlayback: { ...state.montagePlayback, isPlaying: playing }
+    })),
+
+  setMontagePlayhead: (playhead, clipIndex) =>
+    set((state) => ({
+      montagePlayback: {
+        ...state.montagePlayback,
+        playhead,
+        clipIndex: clipIndex ?? state.montagePlayback.clipIndex
+      }
+    })),
+
+  stopMontagePlayback: () =>
+    set((state) => ({
+      montagePlayback: { ...state.montagePlayback, isPlaying: false }
+    })),
+
+  setSelectedStitchSlotID: (selectedStitchSlotID) => set({ selectedStitchSlotID }),
+  setSelectedStitchComboID: (selectedStitchComboID) =>
+    set((state) => ({
+      selectedStitchComboID,
+      stitchPlayback: {
+        isPlaying: false,
+        playhead: 0,
+        activeSegmentIndex: 0,
+        playToken: state.stitchPlayback.playToken + 1
+      }
+    })),
+  setStitchPlaying: (isPlaying) =>
+    set((state) => ({
+      stitchPlayback: { ...state.stitchPlayback, isPlaying }
+    })),
+  seekStitchPlayhead: (playhead, segmentIndex) =>
+    set((state) => ({
+      stitchPlayback: {
+        ...state.stitchPlayback,
+        playhead: Math.max(0, playhead),
+        activeSegmentIndex: segmentIndex ?? state.stitchPlayback.activeSegmentIndex,
+        playToken: state.stitchPlayback.playToken + 1
+      }
+    })),
+  setStitchPlayheadTick: (playhead, activeSegmentIndex) =>
+    set((state) => ({
+      stitchPlayback: {
+        ...state.stitchPlayback,
+        playhead: Math.max(0, playhead),
+        activeSegmentIndex
+      }
+    })),
+
+  setEffectsRuntime: (patch) =>
+    set((state) => ({
+      effectsRuntime: { ...state.effectsRuntime, ...patch }
+    })),
+  setEffectsLayerClipboard: (effectsLayerClipboard) => set({ effectsLayerClipboard }),
+
+  openSettings: (tab, mode) =>
+    set((state) => resolveSettingsOpenState(state.settingsTab, tab, mode)),
+  closeSettings: () => set({ showSettingsModal: false }),
+  setShowNewProjectModal: (showNewProjectModal) => set({ showNewProjectModal }),
+  setRenameProjectTarget: (renameProjectTarget) => set({ renameProjectTarget }),
+  setShowAnalysisModal: (showAnalysisModal) => set({ showAnalysisModal }),
+  setShowBatchExportModal: (showBatchExportModal) => set({ showBatchExportModal }),
+  setShowQueuePopover: (showQueuePopover) => set({ showQueuePopover }),
+  setTrimTarget: (trimTarget) => set({ trimTarget }),
+  setEditEpisodeSourceID: (editEpisodeSourceID) => set({ editEpisodeSourceID }),
+  setExportPlayerRecord: (exportPlayerRecord) => set({ exportPlayerRecord }),
+
+  setStitchTrimTarget: (stitchTrimTarget) => set({ stitchTrimTarget }),
+  setStitchMontagePickerSlotID: (stitchMontagePickerSlotID) => set({ stitchMontagePickerSlotID }),
+  setStitchLibraryPickerSlotID: (stitchLibraryPickerSlotID) => set({ stitchLibraryPickerSlotID }),
+  setStitchExportPickerSlotID: (stitchExportPickerSlotID) => set({ stitchExportPickerSlotID }),
+  setStitchSaveToPoolTarget: (stitchSaveToPoolTarget) => set({ stitchSaveToPoolTarget }),
+  setStitchSharedPoolImportOpen: (stitchSharedPoolImportOpen) => set({ stitchSharedPoolImportOpen }),
+
+  setEffectsModal: (effectsModal) => set({ effectsModal })
+}));
+
+export function formatIPCError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  return raw.replace(/^Error invoking remote method '[^']+':\s*(?:[A-Za-z]*Error:\s*)?/, '').trim();
+}
+
+export async function runStudioAction(
+  fn: () => Promise<StudioStateSnapshot>
+): Promise<StudioStateSnapshot | null> {
+  try {
+    const snap = await fn();
+    useStudioStore.getState().setSnapshot(snap);
+    return snap;
+  } catch (err) {
+    const msg = formatIPCError(err);
+    await window.dramacut.setStatusMessage(msg).catch(() => undefined);
+    return null;
+  }
+}

@@ -1,0 +1,3930 @@
+import type {
+  Clip,
+  Dialogue,
+  EffectsAnchorPreset,
+  EffectsFontItem,
+  EffectsLayer,
+  EffectsLayerKeyframe,
+  EffectsLayerOverride,
+  EffectsLayerScope,
+  EffectsMaskStyle,
+  EffectsMotionPreset,
+  EffectsOverlayBlendMode,
+  EffectsPoolMeta,
+  EffectsSFXSlot,
+  EffectsSoundPack,
+  EffectsSubtitleConfig,
+  EffectsTagDef,
+  EffectsTagDefaultPreset,
+  EffectsTagGroup,
+  EffectsTextStylePreset,
+  EffectsTextStyleSpec,
+  EffectsVideoItem,
+  EffectsVideoSegment,
+  EffectsWalletBadgeStyle,
+  LocalMediaFile,
+  Source,
+  SubtitleCoverBox,
+  SubtitleCue,
+  SubtitleDisplayMode,
+  SubtitleWorkMode
+} from './types';
+
+function makeID(): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID().toUpperCase();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16).toUpperCase();
+  });
+}
+
+// ============================================================================
+// Anchor Presets (Fixed Positions + 9-Grid)
+// ============================================================================
+
+export const ANCHOR_PRESET_SPECS: Record<
+  Exclude<EffectsAnchorPreset, 'custom'>,
+  { label: string; shortLabel: string; x: number; y: number }
+> = {
+  top: { label: '画面顶部', shortLabel: '顶部', x: 50, y: 13 },
+  center: { label: '画面居中', shortLabel: '居中', x: 50, y: 48 },
+  bottom: { label: '画面底部', shortLabel: '底部', x: 50, y: 90 },
+  tl: { label: '左上角', shortLabel: '左上', x: 24, y: 15 },
+  tc: { label: '上中', shortLabel: '上中', x: 50, y: 13 },
+  tr: { label: '右上角', shortLabel: '右上', x: 76, y: 15 },
+  ml: { label: '左中', shortLabel: '左中', x: 24, y: 48 },
+  mc: { label: '正中', shortLabel: '正中', x: 50, y: 48 },
+  mr: { label: '右中', shortLabel: '右中', x: 76, y: 48 },
+  bl: { label: '左下角', shortLabel: '左下', x: 24, y: 87 },
+  bc: { label: '下中', shortLabel: '下中', x: 50, y: 90 },
+  br: { label: '右下角', shortLabel: '右下', x: 76, y: 87 }
+};
+
+export function getAnchorPositionPatch(
+  anchor: EffectsAnchorPreset
+): { anchor: EffectsAnchorPreset; x: number; y: number } {
+  if (anchor === 'custom') {
+    return { anchor: 'custom', x: 50, y: 50 };
+  }
+  const spec = ANCHOR_PRESET_SPECS[anchor] ?? ANCHOR_PRESET_SPECS.center;
+  return { anchor, x: spec.x, y: spec.y };
+}
+
+export function anchorDisplayLabel(anchor: EffectsAnchorPreset): string {
+  if (anchor === 'custom') return '自定义位置';
+  return ANCHOR_PRESET_SPECS[anchor]?.label ?? '自定义位置';
+}
+
+// ============================================================================
+// Effects Pool Tags & Default Placement Presets
+// ============================================================================
+
+export const DEFAULT_EFFECTS_TAG_PRESETS: Record<string, EffectsTagDefaultPreset> = {
+  银行到账: {
+    anchor: 'top',
+    x: 50,
+    y: 13,
+    width: 88,
+    height: 13,
+    timingMode: 'fromStart',
+    defaultDuration: 4.5,
+    blendMode: '透明通道直叠',
+    zPriority: 30
+  },
+  到账动画: {
+    anchor: 'top',
+    x: 50,
+    y: 14,
+    width: 86,
+    height: 18,
+    timingMode: 'fromStart',
+    defaultDuration: 4.5,
+    blendMode: '透明通道直叠',
+    zPriority: 30
+  },
+  银行页面: {
+    anchor: 'center',
+    x: 50,
+    y: 48,
+    width: 78,
+    height: 56,
+    timingMode: 'fromStart',
+    defaultDuration: 4.0,
+    blendMode: '透明通道直叠',
+    zPriority: 22
+  },
+  金币雨: {
+    anchor: 'center',
+    x: 50,
+    y: 48,
+    width: 96,
+    height: 70,
+    timingMode: 'fromStart',
+    defaultDuration: 5.0,
+    blendMode: '透明通道直叠',
+    zPriority: 20
+  },
+  免责声明: {
+    anchor: 'bottom',
+    x: 50,
+    y: 91,
+    width: 92,
+    height: 7,
+    timingMode: 'fullDuration',
+    defaultDuration: 15.0,
+    blendMode: '透明通道直叠',
+    zPriority: 35
+  },
+  打码遮罩: {
+    anchor: 'center',
+    x: 50,
+    y: 26,
+    width: 44,
+    height: 8,
+    timingMode: 'fromStart',
+    defaultDuration: 5.0,
+    blendMode: '透明通道直叠',
+    zPriority: 40
+  },
+  倒计时: {
+    anchor: 'tr',
+    x: 78,
+    y: 16,
+    width: 34,
+    height: 16,
+    timingMode: 'fromStart',
+    defaultDuration: 5.0,
+    blendMode: '透明通道直叠',
+    zPriority: 28
+  },
+  钱包: {
+    anchor: 'bottom',
+    x: 50,
+    y: 80,
+    width: 68,
+    height: 22,
+    timingMode: 'fromStart',
+    defaultDuration: 4.0,
+    blendMode: '透明通道直叠',
+    zPriority: 25
+  }
+};
+
+export const EFFECTS_TAG_COLOR_SWATCHES: string[] = [
+  '#10B981',
+  '#14B8A6',
+  '#F59E0B',
+  '#3B82F6',
+  '#8B5CF6',
+  '#EF4444',
+  '#EC4899',
+  '#06B6D4',
+  '#22C55E',
+  '#F97316',
+  '#6366F1',
+  '#84CC16',
+  '#A855F7',
+  '#64748B'
+];
+
+export const DEFAULT_EFFECTS_TAG_CATALOG: EffectsTagDef[] = [
+  // 功能场景（绑定特效台默认画布落点）
+  { id: 'builtin:bank_arrival', name: '银行到账', defaultName: '银行到账', group: '功能场景', color: '#10B981', builtin: true },
+  { id: 'builtin:arrival_anim', name: '到账动画', defaultName: '到账动画', group: '功能场景', color: '#14B8A6', builtin: true },
+  { id: 'builtin:coin_rain', name: '金币雨', defaultName: '金币雨', group: '功能场景', color: '#F59E0B', builtin: true },
+  { id: 'builtin:bank_page', name: '银行页面', defaultName: '银行页面', group: '功能场景', color: '#3B82F6', builtin: true },
+  { id: 'builtin:wallet', name: '钱包', defaultName: '钱包', group: '功能场景', color: '#8B5CF6', builtin: true },
+  { id: 'builtin:countdown', name: '倒计时', defaultName: '倒计时', group: '功能场景', color: '#EF4444', builtin: true },
+  { id: 'builtin:disclaimer', name: '免责声明', defaultName: '免责声明', group: '功能场景', color: '#64748B', builtin: true },
+  { id: 'builtin:mosaic_mask', name: '打码遮罩', defaultName: '打码遮罩', group: '功能场景', color: '#A855F7', builtin: true },
+  // 投放地区
+  { id: 'builtin:region_us', name: '美区', defaultName: '美区', group: '投放地区', color: '#06B6D4', builtin: true },
+  { id: 'builtin:region_br', name: '巴西', defaultName: '巴西', group: '投放地区', color: '#22C55E', builtin: true },
+  { id: 'builtin:region_id', name: '印尼', defaultName: '印尼', group: '投放地区', color: '#F97316', builtin: true },
+  { id: 'builtin:region_eu', name: '欧洲', defaultName: '欧洲', group: '投放地区', color: '#6366F1', builtin: true },
+  { id: 'builtin:region_zh', name: '中文', defaultName: '中文', group: '投放地区', color: '#E11D48', builtin: true },
+  // 画面属性
+  { id: 'builtin:attr_alpha', name: '透明通道', defaultName: '透明通道', group: '画面属性', color: '#2DD4BF', builtin: true },
+  { id: 'builtin:attr_chroma', name: '绿幕', defaultName: '绿幕', group: '画面属性', color: '#84CC16', builtin: true },
+  { id: 'builtin:attr_screen', name: '黑底', defaultName: '黑底', group: '画面属性', color: '#94A3B8', builtin: true },
+  { id: 'builtin:attr_audio', name: '音效', defaultName: '音效', group: '画面属性', color: '#EC4899', builtin: true }
+];
+
+function validTagGroup(raw: unknown, fallback: EffectsTagGroup = '自定义'): EffectsTagGroup {
+  if (raw === '功能场景' || raw === '投放地区' || raw === '画面属性' || raw === '自定义') {
+    return raw;
+  }
+  return fallback;
+}
+
+function pickColorForName(name: string): string {
+  let hash = 0;
+  for (let i = 0; i < name.length; i++) {
+    hash = (hash * 31 + name.charCodeAt(i)) >>> 0;
+  }
+  return EFFECTS_TAG_COLOR_SWATCHES[hash % EFFECTS_TAG_COLOR_SWATCHES.length];
+}
+
+export function defaultEffectsPoolMeta(): EffectsPoolMeta {
+  return {
+    assetTags: {},
+    verifiedAssets: {},
+    tagPresets: structuredClone(DEFAULT_EFFECTS_TAG_PRESETS),
+    tagCatalog: structuredClone(DEFAULT_EFFECTS_TAG_CATALOG),
+    deletedBuiltinTagIds: []
+  };
+}
+
+export function normalizeEffectsPoolMeta(raw?: Partial<EffectsPoolMeta> | null): EffectsPoolMeta {
+  const base = defaultEffectsPoolMeta();
+  if (!raw || typeof raw !== 'object') return base;
+
+  const assetTags: Record<string, string[]> = {};
+  if (raw.assetTags && typeof raw.assetTags === 'object') {
+    for (const [k, v] of Object.entries(raw.assetTags)) {
+      if (Array.isArray(v)) {
+        assetTags[k] = Array.from(new Set(v.map((t) => String(t).trim()).filter(Boolean)));
+      }
+    }
+  }
+
+  const verifiedAssets: Record<string, boolean> = {};
+  if (raw.verifiedAssets && typeof raw.verifiedAssets === 'object') {
+    for (const [k, v] of Object.entries(raw.verifiedAssets)) {
+      verifiedAssets[k] = Boolean(v);
+    }
+  }
+
+  const tagPresets: Record<string, EffectsTagDefaultPreset> = {
+    ...structuredClone(DEFAULT_EFFECTS_TAG_PRESETS),
+    ...(raw.tagPresets && typeof raw.tagPresets === 'object' ? structuredClone(raw.tagPresets) : {})
+  };
+
+  const deletedSet = new Set<string>(
+    Array.isArray(raw.deletedBuiltinTagIds)
+      ? raw.deletedBuiltinTagIds.map((x) => String(x).trim()).filter(Boolean)
+      : []
+  );
+
+  const catalogById = new Map<string, EffectsTagDef>();
+  const usedNames = new Set<string>();
+  const orderedCatalog: EffectsTagDef[] = [];
+
+  const rawCatalog = Array.isArray(raw.tagCatalog) ? raw.tagCatalog : [];
+  for (const item of rawCatalog) {
+    if (!item || typeof item !== 'object') continue;
+    const id = String(item.id ?? '').trim();
+    const name = String(item.name ?? '').trim();
+    if (!id || !name || catalogById.has(id) || usedNames.has(name)) continue;
+    const builtinDef = DEFAULT_EFFECTS_TAG_CATALOG.find((b) => b.id === id);
+    if (builtinDef && deletedSet.has(id)) continue;
+    const def: EffectsTagDef = {
+      id,
+      name,
+      group: validTagGroup(item.group, builtinDef?.group ?? '自定义'),
+      color: typeof item.color === 'string' && item.color.trim() ? item.color.trim() : (builtinDef?.color ?? pickColorForName(name)),
+      builtin: Boolean(builtinDef),
+      defaultName: builtinDef?.defaultName
+    };
+    catalogById.set(id, def);
+    usedNames.add(name);
+    orderedCatalog.push(def);
+  }
+
+  // Ensure every non-deleted builtin tag exists in catalog
+  for (const builtinDef of DEFAULT_EFFECTS_TAG_CATALOG) {
+    if (deletedSet.has(builtinDef.id)) continue;
+    if (catalogById.has(builtinDef.id)) continue;
+    if (usedNames.has(builtinDef.name)) {
+      // Upgrade matching legacy custom tag into the builtin slot
+      const idx = orderedCatalog.findIndex((t) => t.name === builtinDef.name);
+      if (idx >= 0) {
+        orderedCatalog[idx] = {
+          ...orderedCatalog[idx],
+          id: builtinDef.id,
+          builtin: true,
+          defaultName: builtinDef.defaultName
+        };
+        catalogById.set(builtinDef.id, orderedCatalog[idx]);
+      }
+      continue;
+    }
+    const clone = structuredClone(builtinDef);
+    catalogById.set(clone.id, clone);
+    usedNames.add(clone.name);
+    orderedCatalog.push(clone);
+  }
+
+  // Auto-register any custom tag names already saved on assets
+  for (const list of Object.values(assetTags)) {
+    for (const tagName of list) {
+      if (!usedNames.has(tagName)) {
+        const def: EffectsTagDef = {
+          id: `custom:${tagName}`,
+          name: tagName,
+          group: '自定义',
+          color: pickColorForName(tagName),
+          builtin: false
+        };
+        usedNames.add(tagName);
+        orderedCatalog.push(def);
+      }
+    }
+  }
+
+  // Keep tagPresets aligned with renamed/deleted built-in tags
+  for (const b of DEFAULT_EFFECTS_TAG_CATALOG) {
+    const defName = b.defaultName ?? b.name;
+    if (deletedSet.has(b.id)) {
+      delete tagPresets[defName];
+      continue;
+    }
+    const activeDef = catalogById.get(b.id);
+    if (activeDef && activeDef.name !== defName) {
+      if (!tagPresets[activeDef.name] && tagPresets[defName]) {
+        tagPresets[activeDef.name] = structuredClone(tagPresets[defName]);
+      }
+      delete tagPresets[defName];
+    }
+  }
+
+  return {
+    assetTags,
+    verifiedAssets,
+    tagPresets,
+    tagCatalog: orderedCatalog,
+    deletedBuiltinTagIds: Array.from(deletedSet)
+  };
+}
+
+export function effectsPoolAssetKey(
+  file: Pick<LocalMediaFile, 'folderRelativePath' | 'fileName' | 'path'>
+): string {
+  const rel = file.folderRelativePath
+    ? `${file.folderRelativePath}/${file.fileName}`
+    : file.fileName;
+  return rel || file.path;
+}
+
+export function deriveAutoTagsForMediaFile(
+  file: Pick<LocalMediaFile, 'folderRelativePath' | 'folderLabel' | 'fileName' | 'kind'>
+): string[] {
+  const tags = new Set<string>();
+  const parts = file.folderRelativePath
+    .split('/')
+    .map((p) => p.trim())
+    .filter(Boolean);
+  for (const part of parts) {
+    tags.add(part);
+  }
+  const lower = `${file.folderLabel} ${file.fileName}`.toLowerCase();
+  if (lower.includes('到账') || lower.includes('paypal') || lower.includes('pix') || lower.includes('bank') || lower.includes('银行')) {
+    tags.add('银行到账');
+  }
+  if (lower.includes('金币') || lower.includes('coin') || lower.includes('纸币')) {
+    tags.add('金币雨');
+  }
+  if (lower.includes('免责') || lower.includes('disclaimer')) {
+    tags.add('免责声明');
+  }
+  if (file.kind === 'audio') {
+    tags.add('音效');
+  }
+  return Array.from(tags);
+}
+
+export function isAssetUsingAutoTags(
+  file: Pick<LocalMediaFile, 'folderRelativePath' | 'fileName' | 'path'>,
+  meta?: EffectsPoolMeta | null
+): boolean {
+  if (!meta) return true;
+  const key = effectsPoolAssetKey(file);
+  return !Object.prototype.hasOwnProperty.call(meta.assetTags, key);
+}
+
+/**
+ * Resolves effective display tags for an effects media file:
+ * - If the user has explicitly saved tags for this asset key (even []), return them directly (full user control).
+ * - Otherwise derive smart initial tags from folder, filename keywords, and optional media probe hints,
+ *   respecting custom renames & deletions of built-in tags in tagCatalog.
+ */
+export function resolveAssetTags(
+  file: Pick<LocalMediaFile, 'folderRelativePath' | 'folderLabel' | 'fileName' | 'kind' | 'path'> & {
+    fileExtension?: string;
+  },
+  rawMeta?: EffectsPoolMeta | null,
+  extraHint?: { hasAlpha?: boolean }
+): string[] {
+  const meta = normalizeEffectsPoolMeta(rawMeta);
+  const key = effectsPoolAssetKey(file);
+  if (Object.prototype.hasOwnProperty.call(meta.assetTags, key)) {
+    return Array.from(new Set((meta.assetTags[key] ?? []).map((t) => t.trim()).filter(Boolean)));
+  }
+
+  const catalog = meta.tagCatalog ?? DEFAULT_EFFECTS_TAG_CATALOG;
+  const deletedSet = new Set(meta.deletedBuiltinTagIds ?? []);
+  const byId = new Map(catalog.map((t) => [t.id, t]));
+  const byDefaultName = new Map(
+    DEFAULT_EFFECTS_TAG_CATALOG.map((b) => [b.defaultName ?? b.name, b.id])
+  );
+
+  const tags = new Set<string>();
+  const addBuiltin = (builtinId: string) => {
+    if (deletedSet.has(builtinId)) return;
+    const def = byId.get(builtinId);
+    if (def?.name) tags.add(def.name);
+  };
+
+  // Folder path segments -> map to renamed builtin if matched, skip if that builtin was deleted
+  const parts = file.folderRelativePath
+    .split('/')
+    .map((p) => p.trim())
+    .filter(Boolean);
+  for (const part of parts) {
+    const matchedBuiltinId = byDefaultName.get(part);
+    if (matchedBuiltinId) {
+      addBuiltin(matchedBuiltinId);
+    } else {
+      tags.add(part);
+    }
+  }
+
+  const lower = `${file.folderLabel} ${file.fileName}`.toLowerCase();
+  const ext = (file.fileExtension ?? file.fileName.split('.').pop() ?? '').toLowerCase();
+
+  // Scene keywords
+  if (lower.includes('到账') || lower.includes('paypal') || lower.includes('pix') || lower.includes('bank') || lower.includes('银行')) {
+    addBuiltin('builtin:bank_arrival');
+  }
+  if (lower.includes('金币') || lower.includes('coin') || lower.includes('纸币') || lower.includes('美钞')) {
+    addBuiltin('builtin:coin_rain');
+  }
+  if (lower.includes('倒计时') || lower.includes('countdown') || lower.includes('timer')) {
+    addBuiltin('builtin:countdown');
+  }
+  if (lower.includes('钱包') || lower.includes('wallet') || lower.includes('零钱')) {
+    addBuiltin('builtin:wallet');
+  }
+  if (lower.includes('免责') || lower.includes('disclaimer')) {
+    addBuiltin('builtin:disclaimer');
+  }
+  if (lower.includes('打码') || lower.includes('遮罩') || lower.includes('mosaic')) {
+    addBuiltin('builtin:mosaic_mask');
+  }
+
+  // Region keywords
+  if (lower.includes('美区') || lower.includes('paypal') || lower.includes('cashapp') || lower.includes('usd')) {
+    addBuiltin('builtin:region_us');
+  }
+  if (lower.includes('巴西') || lower.includes('brazil') || lower.includes('pix') || lower.includes('brl')) {
+    addBuiltin('builtin:region_br');
+  }
+  if (lower.includes('印尼') || lower.includes('indonesia') || lower.includes('dana') || lower.includes('idr')) {
+    addBuiltin('builtin:region_id');
+  }
+  if (lower.includes('欧洲') || lower.includes('europe') || lower.includes('eur')) {
+    addBuiltin('builtin:region_eu');
+  }
+  if (lower.includes('中文') || lower.includes('微信') || lower.includes('支付宝')) {
+    addBuiltin('builtin:region_zh');
+  }
+
+  // Visual / media attributes
+  if (
+    extraHint?.hasAlpha ||
+    lower.includes('透明') ||
+    lower.includes('alpha') ||
+    (file.kind === 'image' && ext === 'png')
+  ) {
+    addBuiltin('builtin:attr_alpha');
+  }
+  if (lower.includes('绿幕') || lower.includes('green') || lower.includes('chroma')) {
+    addBuiltin('builtin:attr_chroma');
+  }
+  if (lower.includes('黑底') || lower.includes('black') || lower.includes('screen')) {
+    addBuiltin('builtin:attr_screen');
+  }
+  if (file.kind === 'audio') {
+    addBuiltin('builtin:attr_audio');
+  }
+
+  return Array.from(tags);
+}
+
+export function ensureTagsExistInCatalog(
+  rawMeta: EffectsPoolMeta,
+  tagNames: string[],
+  defaultGroup: EffectsTagGroup = '自定义'
+): EffectsPoolMeta {
+  const meta = normalizeEffectsPoolMeta(rawMeta);
+  const catalog = [...(meta.tagCatalog ?? [])];
+  const existingNames = new Set(catalog.map((t) => t.name));
+  for (const rawName of tagNames) {
+    const clean = rawName.trim();
+    if (!clean || existingNames.has(clean)) continue;
+    catalog.push({
+      id: `custom:${makeID()}`,
+      name: clean,
+      group: defaultGroup,
+      color: pickColorForName(clean),
+      builtin: false
+    });
+    existingNames.add(clean);
+  }
+  return { ...meta, tagCatalog: catalog };
+}
+
+export function createTagInEffectsPoolMeta(
+  rawMeta: EffectsPoolMeta,
+  params: { name: string; group?: EffectsTagGroup; color?: string }
+): { meta: EffectsPoolMeta; created: EffectsTagDef } {
+  const cleanName = params.name.trim();
+  if (!cleanName) throw new Error('标签名称不能为空。');
+  const meta = normalizeEffectsPoolMeta(rawMeta);
+  const catalog = [...(meta.tagCatalog ?? [])];
+  const dup = catalog.find((t) => t.name === cleanName);
+  if (dup) throw new Error(`标签「${cleanName}」已存在。`);
+
+  const created: EffectsTagDef = {
+    id: `custom:${makeID()}`,
+    name: cleanName,
+    group: validTagGroup(params.group, '自定义'),
+    color: params.color?.trim() || pickColorForName(cleanName),
+    builtin: false
+  };
+  catalog.push(created);
+  return { meta: { ...meta, tagCatalog: catalog }, created };
+}
+
+export function updateTagInEffectsPoolMeta(
+  rawMeta: EffectsPoolMeta,
+  tagId: string,
+  patch: { name?: string; group?: EffectsTagGroup; color?: string }
+): { meta: EffectsPoolMeta; oldName: string; newName: string } {
+  const meta = normalizeEffectsPoolMeta(rawMeta);
+  const catalog = [...(meta.tagCatalog ?? [])];
+  const idx = catalog.findIndex((t) => t.id === tagId);
+  if (idx < 0) throw new Error('未找到指定的标签。');
+
+  const current = catalog[idx];
+  const nextName = patch.name !== undefined ? patch.name.trim() : current.name;
+  if (!nextName) throw new Error('标签名称不能为空。');
+  if (nextName !== current.name && catalog.some((t, i) => i !== idx && t.name === nextName)) {
+    throw new Error(`标签「${nextName}」已存在。`);
+  }
+
+  const nextTag: EffectsTagDef = {
+    ...current,
+    name: nextName,
+    group: patch.group !== undefined ? validTagGroup(patch.group, current.group) : current.group,
+    color: patch.color !== undefined && patch.color.trim() ? patch.color.trim() : current.color
+  };
+  catalog[idx] = nextTag;
+
+  const nextAssetTags: Record<string, string[]> = { ...meta.assetTags };
+  const nextTagPresets: Record<string, EffectsTagDefaultPreset> = { ...meta.tagPresets };
+
+  if (nextName !== current.name) {
+    for (const [k, list] of Object.entries(nextAssetTags)) {
+      if (list.includes(current.name)) {
+        nextAssetTags[k] = Array.from(
+          new Set(list.map((t) => (t === current.name ? nextName : t)))
+        );
+      }
+    }
+    const existingPreset =
+      nextTagPresets[current.name] ??
+      (current.defaultName ? DEFAULT_EFFECTS_TAG_PRESETS[current.defaultName] : undefined);
+    if (existingPreset) {
+      nextTagPresets[nextName] = structuredClone(existingPreset);
+      delete nextTagPresets[current.name];
+    }
+  }
+
+  return {
+    meta: {
+      ...meta,
+      tagCatalog: catalog,
+      assetTags: nextAssetTags,
+      tagPresets: nextTagPresets
+    },
+    oldName: current.name,
+    newName: nextName
+  };
+}
+
+export function deleteTagInEffectsPoolMeta(
+  rawMeta: EffectsPoolMeta,
+  tagId: string
+): { meta: EffectsPoolMeta; deletedName: string } {
+  const meta = normalizeEffectsPoolMeta(rawMeta);
+  const catalog = [...(meta.tagCatalog ?? [])];
+  const target = catalog.find((t) => t.id === tagId);
+  if (!target) return { meta, deletedName: '' };
+
+  const nextCatalog = catalog.filter((t) => t.id !== tagId);
+  const deletedIds = new Set(meta.deletedBuiltinTagIds ?? []);
+  if (target.builtin) {
+    deletedIds.add(target.id);
+  }
+
+  const nextAssetTags: Record<string, string[]> = {};
+  for (const [k, list] of Object.entries(meta.assetTags)) {
+    nextAssetTags[k] = list.filter((t) => t !== target.name);
+  }
+
+  return {
+    meta: {
+      ...meta,
+      tagCatalog: nextCatalog,
+      assetTags: nextAssetTags,
+      deletedBuiltinTagIds: Array.from(deletedIds)
+    },
+    deletedName: target.name
+  };
+}
+
+export function resetBuiltinTagsInEffectsPoolMeta(rawMeta: EffectsPoolMeta): EffectsPoolMeta {
+  const meta = normalizeEffectsPoolMeta(rawMeta);
+  const customOnly = (meta.tagCatalog ?? []).filter((t) => !t.builtin);
+  const renameMap = new Map<string, string>();
+  for (const t of meta.tagCatalog ?? []) {
+    if (t.builtin && t.defaultName && t.name !== t.defaultName) {
+      renameMap.set(t.name, t.defaultName);
+    }
+  }
+
+  const nextAssetTags: Record<string, string[]> = {};
+  for (const [k, list] of Object.entries(meta.assetTags)) {
+    nextAssetTags[k] = Array.from(new Set(list.map((t) => renameMap.get(t) ?? t)));
+  }
+
+  const nextPresets: Record<string, EffectsTagDefaultPreset> = {
+    ...structuredClone(DEFAULT_EFFECTS_TAG_PRESETS)
+  };
+  for (const [k, v] of Object.entries(meta.tagPresets)) {
+    const mapped = renameMap.get(k) ?? k;
+    nextPresets[mapped] = structuredClone(v);
+  }
+
+  const builtinNames = new Set(DEFAULT_EFFECTS_TAG_CATALOG.map((b) => b.name));
+  const mergedCatalog: EffectsTagDef[] = [
+    ...structuredClone(DEFAULT_EFFECTS_TAG_CATALOG),
+    ...customOnly.filter((c) => !builtinNames.has(c.name))
+  ];
+
+  return {
+    ...meta,
+    tagCatalog: mergedCatalog,
+    deletedBuiltinTagIds: [],
+    assetTags: nextAssetTags,
+    tagPresets: nextPresets
+  };
+}
+
+export function remapEffectsPoolMetaKeys(
+  rawMeta: EffectsPoolMeta,
+  relKeyMoves: Array<[string, string]>
+): { meta: EffectsPoolMeta; changed: boolean } {
+  if (relKeyMoves.length === 0) return { meta: rawMeta, changed: false };
+  const meta = normalizeEffectsPoolMeta(rawMeta);
+  let changed = false;
+
+  const remapKey = (key: string): string => {
+    for (const [oldPrefixRaw, newPrefixRaw] of relKeyMoves) {
+      const oldPrefix = oldPrefixRaw.replace(/^\/+|\/+$/g, '');
+      const newPrefix = newPrefixRaw.replace(/^\/+|\/+$/g, '');
+      if (!oldPrefix) continue;
+      if (key === oldPrefix) return newPrefix;
+      if (key.startsWith(`${oldPrefix}/`)) {
+        const suffix = key.slice(oldPrefix.length + 1);
+        return newPrefix ? `${newPrefix}/${suffix}` : suffix;
+      }
+    }
+    return key;
+  };
+
+  const nextAssetTags: Record<string, string[]> = {};
+  for (const [k, v] of Object.entries(meta.assetTags)) {
+    const nk = remapKey(k);
+    if (nk !== k) changed = true;
+    nextAssetTags[nk] = v;
+  }
+
+  const nextVerified: Record<string, boolean> = {};
+  for (const [k, v] of Object.entries(meta.verifiedAssets)) {
+    const nk = remapKey(k);
+    if (nk !== k) changed = true;
+    nextVerified[nk] = v;
+  }
+
+  if (!changed) return { meta, changed: false };
+  return {
+    meta: { ...meta, assetTags: nextAssetTags, verifiedAssets: nextVerified },
+    changed: true
+  };
+}
+
+export function resolvePresetForTags(
+  tags: string[],
+  customPresets?: Record<string, EffectsTagDefaultPreset>,
+  tagCatalog?: EffectsTagDef[]
+): EffectsTagDefaultPreset {
+  const table = { ...DEFAULT_EFFECTS_TAG_PRESETS, ...(customPresets ?? {}) };
+  for (const tag of tags) {
+    if (table[tag]) return table[tag];
+  }
+  // Check renamed built-in tag mapping
+  if (tagCatalog && tagCatalog.length > 0) {
+    for (const tag of tags) {
+      const def = tagCatalog.find((d) => d.name === tag);
+      if (def?.defaultName && table[def.defaultName]) {
+        return table[def.defaultName];
+      }
+    }
+  }
+  // Fuzzy match
+  for (const tag of tags) {
+    const t = tag.toLowerCase();
+    if (t.includes('到账') || t.includes('通知') || t.includes('银行')) return table['银行到账'];
+    if (t.includes('金币') || t.includes('雨')) return table['金币雨'];
+    if (t.includes('免责') || t.includes('声明')) return table['免责声明'];
+    if (t.includes('打码') || t.includes('遮罩')) return table['打码遮罩'];
+  }
+  return {
+    anchor: 'center',
+    x: 50,
+    y: 48,
+    width: 82,
+    height: 46,
+    timingMode: 'fromStart',
+    defaultDuration: 4.5,
+    blendMode: '透明通道直叠',
+    zPriority: 20
+  };
+}
+
+// ============================================================================
+// Layer Factories
+// ============================================================================
+
+export function nextLayerZIndex(layers: EffectsLayer[]): number {
+  const maxZ = layers.reduce((m, l) => Math.max(m, l.zIndex), 0);
+  return maxZ + 1;
+}
+
+export const EFFECTS_DRAG_MIME = 'application/x-dramacut-effect';
+
+export type EffectsDragPayload =
+  | {
+      kind: 'mediaFile';
+      file: LocalMediaFile;
+      label: string;
+      defaultAnchor: EffectsAnchorPreset;
+    }
+  | {
+      kind: 'builtin';
+      builtinKind: 'text' | 'dynamicBanner' | 'mosaicMask' | 'audio';
+      textVariant?: 'title' | 'disclaimer';
+      label: string;
+      defaultAnchor: EffectsAnchorPreset;
+    };
+
+export function createMediaEffectLayer(params: {
+  name: string;
+  mediaPath: string;
+  mediaKind: 'video' | 'image';
+  width: number;
+  height: number;
+  duration: number;
+  hasAlpha: boolean;
+  codecName?: string;
+  audioTrack?: number | null;
+  tags: string[];
+  tagPresets?: Record<string, EffectsTagDefaultPreset>;
+  tagCatalog?: EffectsTagDef[];
+  existingLayers: EffectsLayer[];
+  startTime?: number;
+  x?: number;
+  y?: number;
+  anchor?: EffectsAnchorPreset;
+}): EffectsLayer {
+  const preset = resolvePresetForTags(params.tags, params.tagPresets, params.tagCatalog);
+  const effectiveDuration =
+    params.mediaKind === 'video' && params.duration > 0.2
+      ? Number(params.duration.toFixed(2))
+      : preset.defaultDuration;
+
+  let blendMode: EffectsOverlayBlendMode = preset.blendMode;
+  if (params.mediaKind === 'video' && !params.hasAlpha) {
+    const lower = params.name.toLowerCase();
+    if (lower.includes('绿幕') || lower.includes('green') || lower.includes('chroma')) {
+      blendMode = '绿幕抠像';
+    } else if (lower.includes('黑底') || lower.includes('black') || lower.includes('screen')) {
+      blendMode = '黑底去黑（滤色）';
+    }
+  }
+
+  const hasCustomPos = params.x !== undefined && params.y !== undefined;
+
+  return {
+    id: makeID(),
+    name: params.name,
+    kind: 'media',
+    visible: true,
+    locked: false,
+    zIndex: nextLayerZIndex(params.existingLayers),
+    scope: 'template',
+    ownerVideoID: null,
+    slotBinding: '整条视频',
+    anchor: params.anchor ?? (hasCustomPos ? 'custom' : preset.anchor),
+    x: hasCustomPos ? Number(Math.max(4, Math.min(96, params.x!)).toFixed(1)) : preset.x,
+    y: hasCustomPos ? Number(Math.max(4, Math.min(96, params.y!)).toFixed(1)) : preset.y,
+    width: preset.width,
+    height: preset.height,
+    scale: 1.0,
+    opacity: 1.0,
+    timingMode: preset.timingMode,
+    startOffset: preset.timingMode === 'fullDuration' ? 0 : Math.max(0, Number((params.startTime ?? 0).toFixed(2))),
+    duration: effectiveDuration,
+    playbackMode: '单次播放（播完消失）',
+    playbackRate: 1.0,
+    mediaPath: params.mediaPath,
+    mediaKind: params.mediaKind,
+    mediaWidth: params.width,
+    mediaHeight: params.height,
+    mediaDuration: params.duration,
+    mediaHasAlpha: params.hasAlpha,
+    mediaCodecName: params.codecName ?? '',
+    mediaAudioTrack: params.audioTrack ?? null,
+    mediaTrimStart: 0,
+    mediaTrimEnd: null,
+    blendMode,
+    chromaSimilarity: 0.3,
+    chromaBlend: 0.1,
+    lumaThreshold: 0.06,
+    mediaVolume: 1.0,
+    muteMediaAudio: false,
+    sourceTagHint: params.tags[0] ?? ''
+  };
+}
+
+// ============================================================================
+// Custom Fonts, Text Style Presets, Missing Font Diagnostics & Fade Math
+// ============================================================================
+
+export const DEFAULT_TEXT_FONT_STACK =
+  '-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif';
+
+/**
+ * Computes a deterministic, CSS-safe ASCII font-family identifier for a portable font key.
+ * Pure JS (no Node crypto dependency) so renderer, main, and tests produce identical values.
+ */
+export function fontCssFamilyForId(fontId: string): string {
+  const clean = fontId.normalize('NFC');
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= ch + ((i + 1) * 31);
+    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+  }
+  return `DCFont_${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
+}
+
+export function resolveTextFontStack(
+  layer: Pick<EffectsLayer, 'fontId'>,
+  availableFonts?: ReadonlyArray<Pick<EffectsFontItem, 'id' | 'cssFamily'>>
+): { cssStack: string; isMissing: boolean; matchedCssFamily: string | null } {
+  const id = (layer.fontId ?? '').trim();
+  if (!id) {
+    return { cssStack: DEFAULT_TEXT_FONT_STACK, isMissing: false, matchedCssFamily: null };
+  }
+  if (availableFonts) {
+    const matched = availableFonts.find((f) => f.id === id);
+    if (!matched) {
+      return { cssStack: DEFAULT_TEXT_FONT_STACK, isMissing: true, matchedCssFamily: null };
+    }
+    return {
+      cssStack: `"${matched.cssFamily}", ${DEFAULT_TEXT_FONT_STACK}`,
+      isMissing: false,
+      matchedCssFamily: matched.cssFamily
+    };
+  }
+  const fam = fontCssFamilyForId(id);
+  return {
+    cssStack: `"${fam}", ${DEFAULT_TEXT_FONT_STACK}`,
+    isMissing: false,
+    matchedCssFamily: fam
+  };
+}
+
+export function isLayerFontMissing(
+  layer: Pick<EffectsLayer, 'kind' | 'fontId'>,
+  availableFonts: ReadonlyArray<Pick<EffectsFontItem, 'id'>>
+): boolean {
+  if (layer.kind !== 'text') return false;
+  const id = (layer.fontId ?? '').trim();
+  if (!id) return false;
+  return !availableFonts.some((f) => f.id === id);
+}
+
+export interface MissingFontReference {
+  fontId: string;
+  fontLabel: string;
+  layerNames: string[];
+}
+
+export function findMissingFontsInLayers(
+  layers: EffectsLayer[],
+  videos: EffectsVideoItem[],
+  availableFonts: ReadonlyArray<Pick<EffectsFontItem, 'id'>>,
+  targetVideoIDs?: string[],
+  subtitleConfig?: EffectsSubtitleConfig | null
+): MissingFontReference[] {
+  const installed = new Set(availableFonts.map((f) => f.id));
+  const missingMap = new Map<string, { fontLabel: string; layerNames: Set<string> }>();
+
+  const record = (fontId: string, fontLabel: string | undefined, layerName: string) => {
+    const cleanId = fontId.trim();
+    if (!cleanId || installed.has(cleanId)) return;
+    let entry = missingMap.get(cleanId);
+    if (!entry) {
+      const fallbackName = cleanId.split('/').pop()?.replace(/\.[^.]+$/, '') || cleanId;
+      entry = {
+        fontLabel: (fontLabel || '').trim() || fallbackName,
+        layerNames: new Set<string>()
+      };
+      missingMap.set(cleanId, entry);
+    }
+    entry.layerNames.add(layerName || '文字图层');
+  };
+
+  const targetVideos =
+    targetVideoIDs && targetVideoIDs.length > 0
+      ? videos.filter((v) => targetVideoIDs.includes(v.id))
+      : videos;
+
+  if (targetVideos.length === 0) {
+    for (const layer of layers) {
+      if (layer.kind !== 'text' || !layer.visible) continue;
+      if (layer.fontId) record(layer.fontId, layer.fontLabel, layer.name);
+    }
+  } else {
+    for (const vid of targetVideos) {
+      for (const layer of layers) {
+        if (layer.kind !== 'text') continue;
+        if (!isLayerVisibleOnVideo(layer, vid)) continue;
+        const eff = getEffectiveLayerForVideo(layer, vid);
+        if (!eff.visible) continue;
+        if (eff.fontId) record(eff.fontId, eff.fontLabel, eff.name);
+      }
+      if (
+        subtitleConfig?.enabled &&
+        subtitleConfig.fontId &&
+        Array.isArray(vid.subtitleCues) &&
+        vid.subtitleCues.some((c) => c.enabled && (c.text.trim() || (c.translation ?? '').trim()))
+      ) {
+        record(subtitleConfig.fontId, subtitleConfig.fontLabel, '字幕轨');
+      }
+    }
+  }
+
+  return Array.from(missingMap.entries()).map(([fontId, info]) => ({
+    fontId,
+    fontLabel: info.fontLabel,
+    layerNames: Array.from(info.layerNames)
+  }));
+}
+
+export const BUILTIN_TEXT_STYLE_PRESETS: EffectsTextStylePreset[] = [
+  {
+    id: 'builtin:text_yellow_stroke',
+    name: '黄字黑边大字',
+    builtin: true,
+    createdAt: 0,
+    style: {
+      fontSize: 66,
+      fontBold: true,
+      fontItalic: false,
+      textColor: '#FFE047',
+      textAlign: 'center',
+      letterSpacing: 1,
+      lineHeight: 1.24,
+      strokeEnabled: true,
+      strokeColor: '#000000',
+      strokeWidth: 7,
+      shadowEnabled: true,
+      shadowColor: '#000000',
+      shadowBlur: 10,
+      bgEnabled: false,
+      bgColor: '#000000',
+      bgAlpha: 0.7,
+      bgRadius: 14,
+      bgFitText: true
+    }
+  },
+  {
+    id: 'builtin:text_red_bar',
+    name: '红底白字爆款条',
+    builtin: true,
+    createdAt: 0,
+    style: {
+      fontSize: 54,
+      fontBold: true,
+      fontItalic: false,
+      textColor: '#FFFFFF',
+      textAlign: 'center',
+      letterSpacing: 1,
+      lineHeight: 1.28,
+      strokeEnabled: false,
+      strokeColor: '#7F1D1D',
+      strokeWidth: 3,
+      shadowEnabled: true,
+      shadowColor: '#000000',
+      shadowBlur: 6,
+      bgEnabled: true,
+      bgColor: '#DC2626',
+      bgAlpha: 0.94,
+      bgRadius: 16,
+      bgFitText: true
+    }
+  },
+  {
+    id: 'builtin:text_white_stroke',
+    name: '白字黑边钩子',
+    builtin: true,
+    createdAt: 0,
+    style: {
+      fontSize: 58,
+      fontBold: true,
+      fontItalic: false,
+      textColor: '#FFFFFF',
+      textAlign: 'center',
+      letterSpacing: 0.5,
+      lineHeight: 1.28,
+      strokeEnabled: true,
+      strokeColor: '#0F172A',
+      strokeWidth: 6,
+      shadowEnabled: true,
+      shadowColor: '#000000',
+      shadowBlur: 12,
+      bgEnabled: false,
+      bgColor: '#000000',
+      bgAlpha: 0.6,
+      bgRadius: 12,
+      bgFitText: true
+    }
+  },
+  {
+    id: 'builtin:text_dark_gold',
+    name: '黑底金字高端',
+    builtin: true,
+    createdAt: 0,
+    style: {
+      fontSize: 50,
+      fontBold: true,
+      fontItalic: false,
+      textColor: '#FDE047',
+      textAlign: 'center',
+      letterSpacing: 2,
+      lineHeight: 1.3,
+      strokeEnabled: false,
+      strokeColor: '#000000',
+      strokeWidth: 2,
+      shadowEnabled: false,
+      shadowColor: '#000000',
+      shadowBlur: 6,
+      bgEnabled: true,
+      bgColor: '#0B1120',
+      bgAlpha: 0.86,
+      bgRadius: 14,
+      bgFitText: true
+    }
+  },
+  {
+    id: 'builtin:text_disclaimer',
+    name: '清透免责小字',
+    builtin: true,
+    createdAt: 0,
+    style: {
+      fontSize: 30,
+      fontBold: false,
+      fontItalic: false,
+      textColor: '#FFFFFF',
+      textAlign: 'center',
+      letterSpacing: 0,
+      lineHeight: 1.32,
+      strokeEnabled: false,
+      strokeColor: '#000000',
+      strokeWidth: 2,
+      shadowEnabled: true,
+      shadowColor: '#000000',
+      shadowBlur: 5,
+      bgEnabled: true,
+      bgColor: '#000000',
+      bgAlpha: 0.55,
+      bgRadius: 10,
+      bgFitText: true
+    }
+  }
+];
+
+export function extractTextStyleSpecFromLayer(layer: EffectsLayer): EffectsTextStyleSpec {
+  const bgAlpha = Math.max(0, Math.min(1, layer.bgAlpha ?? 0.55));
+  const bgEnabled = layer.bgEnabled !== undefined ? Boolean(layer.bgEnabled) : bgAlpha > 0.01;
+  return {
+    fontId: layer.fontId ?? null,
+    fontLabel: layer.fontLabel ?? '',
+    fontSize: layer.fontSize ?? 30,
+    fontBold: layer.fontBold ?? true,
+    fontItalic: layer.fontItalic ?? false,
+    textColor: layer.textColor || '#FFFFFF',
+    textAlign: layer.textAlign ?? 'center',
+    letterSpacing: layer.letterSpacing ?? 0,
+    lineHeight: layer.lineHeight ?? 1.32,
+    strokeEnabled: Boolean(layer.strokeEnabled),
+    strokeColor: layer.strokeColor || '#000000',
+    strokeWidth: layer.strokeWidth ?? 6,
+    shadowEnabled: layer.shadowEnabled !== undefined ? Boolean(layer.shadowEnabled) : true,
+    shadowColor: layer.shadowColor || '#000000',
+    shadowBlur: layer.shadowBlur ?? 6,
+    bgEnabled,
+    bgColor: layer.bgColor || '#000000',
+    bgAlpha,
+    bgRadius: layer.bgRadius ?? 12,
+    bgFitText: layer.bgFitText !== false
+  };
+}
+
+export function buildPatchFromTextStylePreset(
+  preset: EffectsTextStylePreset
+): EffectsLayerOverride {
+  const s = preset.style;
+  const patch: EffectsLayerOverride = {
+    fontSize: s.fontSize,
+    fontBold: s.fontBold,
+    fontItalic: s.fontItalic,
+    textColor: s.textColor,
+    textAlign: s.textAlign,
+    letterSpacing: s.letterSpacing,
+    lineHeight: s.lineHeight,
+    strokeEnabled: s.strokeEnabled,
+    strokeColor: s.strokeColor,
+    strokeWidth: s.strokeWidth,
+    shadowEnabled: s.shadowEnabled,
+    shadowColor: s.shadowColor,
+    shadowBlur: s.shadowBlur,
+    bgEnabled: s.bgEnabled,
+    bgColor: s.bgColor,
+    bgAlpha: s.bgAlpha,
+    bgRadius: s.bgRadius,
+    bgFitText: s.bgFitText !== false
+  };
+  // Built-in style presets preserve the layer's current imported font; user presets restore their saved font!
+  if (!preset.builtin && s.fontId !== undefined) {
+    patch.fontId = s.fontId;
+    patch.fontLabel = s.fontLabel ?? '';
+  }
+  return patch;
+}
+
+export function clampLayerFadeDurations(
+  layerDuration: number,
+  fadeInRaw?: number | null,
+  fadeOutRaw?: number | null
+): { fadeIn: number; fadeOut: number } {
+  const dur = Math.max(0.05, Number.isFinite(layerDuration) ? layerDuration : 0.05);
+  let fadeIn = Math.max(0, Math.min(3.0, Number(fadeInRaw) || 0));
+  let fadeOut = Math.max(0, Math.min(3.0, Number(fadeOutRaw) || 0));
+  const sum = fadeIn + fadeOut;
+  if (sum > dur && sum > 0.001) {
+    const ratio = dur / sum;
+    fadeIn = Number((fadeIn * ratio).toFixed(3));
+    fadeOut = Number((fadeOut * ratio).toFixed(3));
+  }
+  return {
+    fadeIn: fadeIn >= 0.02 ? Number(fadeIn.toFixed(3)) : 0,
+    fadeOut: fadeOut >= 0.02 ? Number(fadeOut.toFixed(3)) : 0
+  };
+}
+
+export function resolveLayerFadeAlpha(
+  layer: Pick<EffectsLayer, 'fadeInDuration' | 'fadeOutDuration'>,
+  elapsed: number,
+  layerDuration: number
+): number {
+  const { fadeIn, fadeOut } = clampLayerFadeDurations(
+    layerDuration,
+    layer.fadeInDuration,
+    layer.fadeOutDuration
+  );
+  let mult = 1.0;
+  if (fadeIn > 0 && elapsed < fadeIn) {
+    mult = Math.min(mult, Math.max(0, elapsed / fadeIn));
+  }
+  if (fadeOut > 0 && elapsed > layerDuration - fadeOut) {
+    mult = Math.min(mult, Math.max(0, (layerDuration - elapsed) / fadeOut));
+  }
+  return Math.max(0, Math.min(1, mult));
+}
+
+export function createTextTitleLayer(params: {
+  existingLayers: EffectsLayer[];
+  text?: string;
+  name?: string;
+  startTime?: number;
+  duration?: number;
+  timingMode?: EffectsLayer['timingMode'];
+  x?: number;
+  y?: number;
+  anchor?: EffectsAnchorPreset;
+  fontId?: string | null;
+  fontLabel?: string;
+}): EffectsLayer {
+  const hasCustomPos = params.x !== undefined && params.y !== undefined;
+  const timingMode = params.timingMode ?? 'fromStart';
+  const defaultStyle = BUILTIN_TEXT_STYLE_PRESETS[0].style;
+  return {
+    id: makeID(),
+    name: params.name ?? '标题文字',
+    kind: 'text',
+    visible: true,
+    locked: false,
+    zIndex: nextLayerZIndex(params.existingLayers),
+    scope: 'template',
+    ownerVideoID: null,
+    slotBinding: '整条视频',
+    anchor: params.anchor ?? (hasCustomPos ? 'custom' : 'center'),
+    x: hasCustomPos ? Number(Math.max(4, Math.min(96, params.x!)).toFixed(1)) : 50,
+    y: hasCustomPos ? Number(Math.max(4, Math.min(96, params.y!)).toFixed(1)) : 28,
+    width: 88,
+    height: 14,
+    scale: 1.0,
+    opacity: 1.0,
+    timingMode,
+    startOffset: timingMode === 'fullDuration' ? 0 : Math.max(0, Number((params.startTime ?? 0).toFixed(2))),
+    duration: Math.max(0.5, Number((params.duration ?? 4.0).toFixed(2))),
+    playbackMode: '单次播放（播完消失）',
+    text: params.text ?? '限时领取看剧奖励',
+    fontId: params.fontId ?? null,
+    fontLabel: params.fontLabel ?? '',
+    fontSize: defaultStyle.fontSize ?? 66,
+    fontBold: defaultStyle.fontBold ?? true,
+    fontItalic: defaultStyle.fontItalic ?? false,
+    textColor: defaultStyle.textColor,
+    textAlign: defaultStyle.textAlign ?? 'center',
+    letterSpacing: defaultStyle.letterSpacing ?? 1,
+    lineHeight: defaultStyle.lineHeight ?? 1.24,
+    strokeEnabled: defaultStyle.strokeEnabled,
+    strokeColor: defaultStyle.strokeColor,
+    strokeWidth: defaultStyle.strokeWidth,
+    shadowEnabled: defaultStyle.shadowEnabled,
+    shadowColor: defaultStyle.shadowColor,
+    shadowBlur: defaultStyle.shadowBlur,
+    bgEnabled: defaultStyle.bgEnabled,
+    bgColor: defaultStyle.bgColor,
+    bgAlpha: defaultStyle.bgAlpha,
+    bgRadius: defaultStyle.bgRadius,
+    bgFitText: true,
+    fadeInDuration: 0,
+    fadeOutDuration: 0,
+    sourceTagHint: '标题文字'
+  };
+}
+
+export function createTextDisclaimerLayer(params: {
+  existingLayers: EffectsLayer[];
+  text?: string;
+  name?: string;
+  startTime?: number;
+  timingMode?: EffectsLayer['timingMode'];
+  x?: number;
+  y?: number;
+  anchor?: EffectsAnchorPreset;
+  tagPresets?: Record<string, EffectsTagDefaultPreset>;
+  fontId?: string | null;
+  fontLabel?: string;
+}): EffectsLayer {
+  const preset = resolvePresetForTags(['免责声明'], params.tagPresets);
+  const hasCustomPos = params.x !== undefined && params.y !== undefined;
+  const timingMode = params.timingMode ?? 'fullDuration';
+  return {
+    id: makeID(),
+    name: params.name ?? '底部免责声明',
+    kind: 'text',
+    visible: true,
+    locked: false,
+    zIndex: nextLayerZIndex(params.existingLayers),
+    scope: 'template',
+    ownerVideoID: null,
+    slotBinding: '整条视频',
+    anchor: params.anchor ?? (hasCustomPos ? 'custom' : preset.anchor),
+    x: hasCustomPos ? Number(Math.max(4, Math.min(96, params.x!)).toFixed(1)) : preset.x,
+    y: hasCustomPos ? Number(Math.max(4, Math.min(96, params.y!)).toFixed(1)) : preset.y,
+    width: preset.width,
+    height: preset.height,
+    scale: 1.0,
+    opacity: 0.95,
+    timingMode,
+    startOffset: timingMode === 'fullDuration' ? 0 : Math.max(0, Number((params.startTime ?? 0).toFixed(2))),
+    duration: timingMode === 'fullDuration' ? 15 : 5.0,
+    playbackMode: '单次播放（播完消失）',
+    text: params.text ?? '* 奖励金额因活动规则而异，具体以 App 内实际到账为准',
+    fontId: params.fontId ?? null,
+    fontLabel: params.fontLabel ?? '',
+    fontSize: 30,
+    fontBold: false,
+    fontItalic: false,
+    textColor: '#FFFFFF',
+    bgEnabled: true,
+    bgColor: '#000000',
+    bgAlpha: 0.55,
+    bgRadius: 10,
+    bgFitText: true,
+    textAlign: 'center',
+    letterSpacing: 0,
+    lineHeight: 1.32,
+    strokeEnabled: false,
+    strokeColor: '#000000',
+    strokeWidth: 4,
+    shadowEnabled: true,
+    shadowColor: '#000000',
+    shadowBlur: 5,
+    fadeInDuration: 0,
+    fadeOutDuration: 0,
+    sourceTagHint: '免责声明'
+  };
+}
+
+export function createDynamicBannerLayer(params: {
+  existingLayers: EffectsLayer[];
+  startTime?: number;
+  walletStyle?: EffectsWalletBadgeStyle;
+  appName?: string;
+  amountText?: string;
+  subText?: string;
+  timeLabel?: string;
+  x?: number;
+  y?: number;
+  anchor?: EffectsAnchorPreset;
+  tagPresets?: Record<string, EffectsTagDefaultPreset>;
+}): EffectsLayer {
+  const preset = resolvePresetForTags(['银行到账'], params.tagPresets);
+  const hasCustomPos = params.x !== undefined && params.y !== undefined;
+  return {
+    id: makeID(),
+    name: params.appName ? `到账通知·${params.appName}` : '银行到账通知（动态）',
+    kind: 'dynamicBanner',
+    visible: true,
+    locked: false,
+    zIndex: nextLayerZIndex(params.existingLayers),
+    scope: 'template',
+    ownerVideoID: null,
+    slotBinding: '整条视频',
+    anchor: params.anchor ?? (hasCustomPos ? 'custom' : preset.anchor),
+    x: hasCustomPos ? Number(Math.max(4, Math.min(96, params.x!)).toFixed(1)) : preset.x,
+    y: hasCustomPos ? Number(Math.max(4, Math.min(96, params.y!)).toFixed(1)) : preset.y,
+    width: preset.width,
+    height: preset.height,
+    scale: 1.0,
+    opacity: 1.0,
+    timingMode: 'fromStart',
+    startOffset: Math.max(0, Number((params.startTime ?? 1.5).toFixed(2))),
+    duration: preset.defaultDuration,
+    playbackMode: '单次播放（播完消失）',
+    bannerAppName: params.appName ?? 'PayPal 到账通知',
+    bannerAmountText: params.amountText ?? '+$50.00',
+    bannerSubText: params.subText ?? '您已收到一笔看剧奖励转账，点击查看详情',
+    bannerTimeLabel: params.timeLabel ?? '刚刚',
+    bannerAccentColor: '#22C55E',
+    bannerWalletStyle: params.walletStyle ?? 'PayPal',
+    sourceTagHint: '银行到账'
+  };
+}
+
+export function createMosaicMaskLayer(params: {
+  existingLayers: EffectsLayer[];
+  ownerVideoID?: string | null;
+  scope?: 'template' | 'videoOnly';
+  startTime?: number;
+  duration?: number;
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+  maskStyle?: EffectsMaskStyle;
+  name?: string;
+}): EffectsLayer {
+  const isCustomBox = params.x !== undefined && params.y !== undefined;
+  return {
+    id: makeID(),
+    name: params.name ?? '隐私打码遮罩',
+    kind: 'mosaicMask',
+    visible: true,
+    locked: false,
+    zIndex: nextLayerZIndex(params.existingLayers),
+    scope: params.scope ?? (params.ownerVideoID ? 'videoOnly' : 'template'),
+    ownerVideoID: params.scope === 'template' ? null : (params.ownerVideoID ?? null),
+    slotBinding: '整条视频',
+    anchor: isCustomBox ? 'custom' : 'center',
+    x: params.x ?? 50,
+    y: params.y ?? 26,
+    width: params.width ?? 44,
+    height: params.height ?? 9,
+    scale: 1.0,
+    opacity: 1.0,
+    timingMode: 'fromStart',
+    startOffset: Math.max(0, Number((params.startTime ?? 0).toFixed(2))),
+    duration: Math.max(0.5, Number((params.duration ?? 5.0).toFixed(2))),
+    playbackMode: '单次播放（播完消失）',
+    maskStyle: params.maskStyle ?? 'mosaic',
+    maskIntensity: 14,
+    maskColor: '#0F172A',
+    sourceTagHint: '打码遮罩'
+  };
+}
+
+export function createAudioSFXLayer(params: {
+  existingLayers: EffectsLayer[];
+  name: string;
+  startTime?: number;
+  duration?: number;
+  audioPath?: string;
+  builtinSoundPack?: EffectsSoundPack;
+  builtinSFXSlot?: EffectsSFXSlot;
+}): EffectsLayer {
+  return {
+    id: makeID(),
+    name: params.name,
+    kind: 'audio',
+    visible: true,
+    locked: false,
+    zIndex: nextLayerZIndex(params.existingLayers),
+    scope: 'template',
+    ownerVideoID: null,
+    slotBinding: '整条视频',
+    anchor: 'center',
+    x: 50,
+    y: 50,
+    width: 10,
+    height: 10,
+    scale: 1.0,
+    opacity: 1.0,
+    timingMode: 'fromStart',
+    startOffset: Math.max(0, Number((params.startTime ?? 1.5).toFixed(2))),
+    duration: Math.max(0.4, Number((params.duration ?? 2.2).toFixed(2))),
+    playbackMode: '单次播放（播完消失）',
+    playbackRate: 1.0,
+    audioPath: params.audioPath ?? '',
+    builtinSoundPack: params.builtinSoundPack ?? '清脆金币收银风',
+    builtinSFXSlot: params.builtinSFXSlot ?? '到账提示音',
+    audioVolume: 0.9,
+    sourceTagHint: '音效'
+  };
+}
+
+// ============================================================================
+// Effects Speed (Playback Rate) & Layer Copy/Paste Helpers
+// ============================================================================
+
+export const EFFECTS_SPEED_PRESETS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4] as const;
+export const MIN_EFFECT_PLAYBACK_RATE = 0.25;
+export const MAX_EFFECT_PLAYBACK_RATE = 4.0;
+
+export function normalizePlaybackRate(rate?: number | null): number {
+  const n = Number(rate);
+  if (!Number.isFinite(n) || n <= 0) return 1.0;
+  return Number(
+    Math.max(MIN_EFFECT_PLAYBACK_RATE, Math.min(MAX_EFFECT_PLAYBACK_RATE, n)).toFixed(2)
+  );
+}
+
+export function formatPlaybackRate(rate?: number | null): string {
+  const r = normalizePlaybackRate(rate);
+  const txt = Number.isInteger(r) ? `${r}` : `${Number(r.toFixed(2))}`;
+  return `${txt}x`;
+}
+
+export function isLayerSpeedAdjustable(layer: Pick<EffectsLayer, 'kind' | 'mediaKind'>): boolean {
+  return (layer.kind === 'media' && layer.mediaKind === 'video') || layer.kind === 'audio';
+}
+
+/**
+ * Builds a universally compatible FFmpeg `atempo` filter chain for rates in [0.25, 4.0].
+ * Returns null when rate is effectively 1.0x.
+ */
+export function buildFFmpegAtempoFilter(rate?: number | null): string | null {
+  const r = normalizePlaybackRate(rate);
+  if (Math.abs(r - 1.0) < 0.005) return null;
+  const parts: string[] = [];
+  let rem = r;
+  while (rem > 2.0) {
+    parts.push('atempo=2.0');
+    rem /= 2.0;
+  }
+  while (rem < 0.5) {
+    parts.push('atempo=0.5');
+    rem /= 0.5;
+  }
+  if (Math.abs(rem - 1.0) > 0.001) {
+    parts.push(`atempo=${rem.toFixed(4)}`);
+  }
+  return parts.length > 0 ? parts.join(',') : null;
+}
+
+/**
+ * Computes the updated timeline duration when changing a layer's playbackRate.
+ * - Full-duration layers or looping video layers keep their existing timeline duration.
+ * - Single-play video layers and audio layers scale duration inversely with speed.
+ */
+export function computeLayerDurationForSpeedChange(
+  layer: Pick<
+    EffectsLayer,
+    | 'kind'
+    | 'mediaKind'
+    | 'timingMode'
+    | 'playbackMode'
+    | 'playbackRate'
+    | 'duration'
+    | 'mediaDuration'
+    | 'mediaTrimStart'
+    | 'mediaTrimEnd'
+  >,
+  nextRateRaw: number
+): number | undefined {
+  if (!isLayerSpeedAdjustable(layer)) return undefined;
+  if (layer.timingMode === 'fullDuration') return undefined;
+  if (layer.kind === 'media' && layer.playbackMode === '循环铺满（跟随高光）') return undefined;
+
+  const oldRate = normalizePlaybackRate(layer.playbackRate);
+  const newRate = normalizePlaybackRate(nextRateRaw);
+  if (Math.abs(oldRate - newRate) < 0.001) return undefined;
+
+  if (
+    layer.kind === 'media' &&
+    layer.mediaKind === 'video' &&
+    layer.mediaDuration != null &&
+    layer.mediaDuration > 0.1
+  ) {
+    const trimStart = Math.max(0, layer.mediaTrimStart ?? 0);
+    const trimEnd =
+      layer.mediaTrimEnd != null
+        ? Math.min(layer.mediaDuration, layer.mediaTrimEnd)
+        : layer.mediaDuration;
+    const sourceLen = Math.max(0.1, trimEnd - trimStart);
+    const expectedOldDur = sourceLen / oldRate;
+    if (Math.abs(layer.duration - expectedOldDur) <= 0.15) {
+      return Math.max(0.2, Math.min(600, Number((sourceLen / newRate).toFixed(2))));
+    }
+  }
+
+  const scaled = (Math.max(0.2, layer.duration) * oldRate) / newRate;
+  return Math.max(0.2, Math.min(600, Number(scaled.toFixed(2))));
+}
+
+export function nextDuplicateLayerName(
+  sourceName: string,
+  existingLayers: Array<Pick<EffectsLayer, 'name'>>
+): string {
+  const trimmed = (sourceName || '特效层').trim();
+  const base = trimmed.replace(/\s*副本(?:\s+\d+)?$/, '').trim() || trimmed;
+  const used = new Set(existingLayers.map((l) => l.name));
+  const first = `${base} 副本`;
+  if (!used.has(first)) return first;
+  let idx = 2;
+  while (used.has(`${base} 副本 ${idx}`)) {
+    idx += 1;
+  }
+  return `${base} 副本 ${idx}`;
+}
+
+export interface CloneEffectsLayerOptions {
+  existingLayers: EffectsLayer[];
+  sourceLayer: EffectsLayer;
+  pasteAtTime?: number | null;
+  targetVideo?: Pick<EffectsVideoItem, 'id' | 'duration' | 'segments' | 'slotSpans'> | null;
+  scope?: EffectsLayerScope;
+  keepOriginalTiming?: boolean;
+}
+
+export function cloneEffectsLayerForPaste(options: CloneEffectsLayerOptions): EffectsLayer {
+  const {
+    existingLayers,
+    sourceLayer,
+    pasteAtTime,
+    targetVideo,
+    scope,
+    keepOriginalTiming
+  } = options;
+
+  const cloned: EffectsLayer = structuredClone(sourceLayer);
+  // Strip any runtime-only field such as `hasOverride` if caller passed an effective layer
+  delete (cloned as unknown as Record<string, unknown>).hasOverride;
+
+  cloned.id = makeID();
+  cloned.name = nextDuplicateLayerName(sourceLayer.name, existingLayers);
+  cloned.zIndex = nextLayerZIndex(existingLayers);
+  cloned.locked = false;
+
+  const resolvedScope: EffectsLayerScope = scope ?? sourceLayer.scope;
+  cloned.scope = resolvedScope;
+  cloned.ownerVideoID = resolvedScope === 'videoOnly' ? (targetVideo?.id ?? sourceLayer.ownerVideoID ?? null) : null;
+
+  if (isLayerSpeedAdjustable(cloned)) {
+    cloned.playbackRate = normalizePlaybackRate(cloned.playbackRate);
+  }
+
+  if (!keepOriginalTiming && pasteAtTime != null && Number.isFinite(pasteAtTime)) {
+    const t = Math.max(0, pasteAtTime);
+    if (cloned.timingMode === 'fullDuration') {
+      cloned.startOffset = 0;
+    } else {
+      let scopeStart = 0;
+      let scopeEnd = targetVideo ? getEffectiveVideoDuration(targetVideo) : Math.max(t + cloned.duration, 10);
+      const binding = (cloned.slotBinding || '').trim();
+      if (binding && binding !== '整条视频' && targetVideo?.slotSpans?.length) {
+        const matched = targetVideo.slotSpans.find(
+          (s) => s.name === binding || s.name.includes(binding) || binding.includes(s.name)
+        );
+        if (matched) {
+          scopeStart = Math.max(0, Math.min(scopeEnd, matched.start));
+          scopeEnd = Math.max(scopeStart + 0.05, Math.min(scopeEnd, matched.end));
+        }
+      }
+      const scopeLen = Math.max(0.05, scopeEnd - scopeStart);
+
+      if (cloned.timingMode === 'percent') {
+        const pct = Math.max(0, Math.min(99, ((t - scopeStart) / scopeLen) * 100));
+        cloned.startOffset = Number(pct.toFixed(1));
+      } else {
+        // Both 'fromStart' and 'fromEnd' land directly at the playhead when pasted at a target time
+        if (cloned.timingMode === 'fromEnd') {
+          cloned.timingMode = 'fromStart';
+        }
+        const rel = Math.max(0, t - scopeStart);
+        cloned.startOffset = Number(rel.toFixed(2));
+      }
+    }
+  }
+
+  return cloned;
+}
+
+// ============================================================================
+// Main Video Track Light-Editing Math (Per-Video Segments + Segment Speed)
+// ============================================================================
+
+export const MAIN_SEGMENT_SPEED_PRESETS = [0.5, 0.75, 1, 1.1, 1.25, 1.5, 2, 3, 4] as const;
+
+export function segmentEffectiveDuration(
+  seg: Pick<EffectsVideoSegment, 'start' | 'end' | 'playbackRate'>
+): number {
+  const rawLen = Math.max(0.05, seg.end - seg.start);
+  const rate = normalizePlaybackRate(seg.playbackRate);
+  return Math.max(0.05, Number((rawLen / rate).toFixed(3)));
+}
+
+export function getEffectiveVideoSegments(
+  item: Pick<EffectsVideoItem, 'duration' | 'segments'>
+): EffectsVideoSegment[] {
+  const maxDur = Math.max(0.1, Number.isFinite(item.duration) ? item.duration : 0.1);
+  if (!item.segments || item.segments.length === 0) {
+    return [{ id: 'FULL', start: 0, end: maxDur, muted: false, playbackRate: 1.0 }];
+  }
+  const cleaned = item.segments
+    .map((s) => {
+      const start = Math.max(0, Math.min(maxDur - 0.05, Number(s.start) || 0));
+      const end = Math.max(start + 0.05, Math.min(maxDur, Number(s.end) || maxDur));
+      return {
+        id: s.id || makeID(),
+        start: Number(start.toFixed(3)),
+        end: Number(end.toFixed(3)),
+        muted: Boolean(s.muted),
+        playbackRate: normalizePlaybackRate(s.playbackRate)
+      };
+    })
+    .filter((s) => s.end - s.start >= 0.05);
+
+  return cleaned.length > 0
+    ? cleaned
+    : [{ id: 'FULL', start: 0, end: maxDur, muted: false, playbackRate: 1.0 }];
+}
+
+export function getEffectiveVideoDuration(
+  item: Pick<EffectsVideoItem, 'duration' | 'segments'>
+): number {
+  const segs = getEffectiveVideoSegments(item);
+  return Math.max(
+    0.1,
+    Number(segs.reduce((sum, s) => sum + segmentEffectiveDuration(s), 0).toFixed(3))
+  );
+}
+
+export function hasCustomVideoCuts(item: Pick<EffectsVideoItem, 'duration' | 'segments'>): boolean {
+  if (!item.segments || item.segments.length === 0) return false;
+  if (item.segments.length > 1) return true;
+  const s = item.segments[0];
+  return (
+    s.start > 0.05 ||
+    s.end < item.duration - 0.05 ||
+    s.muted ||
+    Math.abs(normalizePlaybackRate(s.playbackRate) - 1) > 0.005
+  );
+}
+
+export function timelineToSourceTime(
+  segments: EffectsVideoSegment[],
+  timelineTime: number
+): {
+  segmentIndex: number;
+  segment: EffectsVideoSegment;
+  sourceTime: number;
+  segmentStartOnTimeline: number;
+  playbackRate: number;
+} {
+  const t = Math.max(0, timelineTime);
+  let cursor = 0;
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    const rate = normalizePlaybackRate(seg.playbackRate);
+    const effLen = segmentEffectiveDuration(seg);
+    if (t <= cursor + effLen + 1e-4 || i === segments.length - 1) {
+      const localTL = Math.max(0, Math.min(effLen, t - cursor));
+      const src = Math.min(seg.end, seg.start + localTL * rate);
+      return {
+        segmentIndex: i,
+        segment: seg,
+        sourceTime: Number(src.toFixed(3)),
+        segmentStartOnTimeline: Number(cursor.toFixed(3)),
+        playbackRate: rate
+      };
+    }
+    cursor += effLen;
+  }
+  const last = segments[segments.length - 1];
+  const lastRate = normalizePlaybackRate(last.playbackRate);
+  return {
+    segmentIndex: segments.length - 1,
+    segment: last,
+    sourceTime: last.end,
+    segmentStartOnTimeline: Math.max(0, Number((cursor - segmentEffectiveDuration(last)).toFixed(3))),
+    playbackRate: lastRate
+  };
+}
+
+export function splitVideoSegmentsAt(
+  segments: EffectsVideoSegment[],
+  timelineTime: number,
+  minPieceSeconds = 0.25
+): { segments: EffectsVideoSegment[]; didSplit: boolean; newSelectedIndex: number } {
+  let cursor = 0;
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    const rate = normalizePlaybackRate(seg.playbackRate);
+    const effLen = segmentEffectiveDuration(seg);
+    if (timelineTime > cursor + minPieceSeconds && timelineTime < cursor + effLen - minPieceSeconds) {
+      const rawSplit = seg.start + (timelineTime - cursor) * rate;
+      const splitSourceTime = Number(
+        Math.max(seg.start + 0.05, Math.min(seg.end - 0.05, rawSplit)).toFixed(3)
+      );
+      const left: EffectsVideoSegment = {
+        id: makeID(),
+        start: seg.start,
+        end: splitSourceTime,
+        muted: seg.muted,
+        playbackRate: rate
+      };
+      const right: EffectsVideoSegment = {
+        id: makeID(),
+        start: splitSourceTime,
+        end: seg.end,
+        muted: seg.muted,
+        playbackRate: rate
+      };
+      const next = [...segments];
+      next.splice(i, 1, left, right);
+      return { segments: next, didSplit: true, newSelectedIndex: i + 1 };
+    }
+    cursor += effLen;
+  }
+  return { segments, didSplit: false, newSelectedIndex: 0 };
+}
+
+export function deleteVideoSegmentAt(
+  segments: EffectsVideoSegment[],
+  index: number
+): { segments: EffectsVideoSegment[]; deleted: boolean } {
+  if (segments.length <= 1 || index < 0 || index >= segments.length) {
+    return { segments, deleted: false };
+  }
+  const next = segments.filter((_, i) => i !== index);
+  return { segments: next, deleted: true };
+}
+
+export function trimVideoSegment(
+  segments: EffectsVideoSegment[],
+  index: number,
+  newStart: number,
+  newEnd: number,
+  rawDuration: number
+): EffectsVideoSegment[] {
+  if (index < 0 || index >= segments.length) return segments;
+  const maxD = Math.max(0.2, rawDuration);
+  const clampedStart = Math.max(0, Math.min(maxD - 0.15, newStart));
+  const clampedEnd = Math.max(clampedStart + 0.15, Math.min(maxD, newEnd));
+  return segments.map((s, i) =>
+    i === index
+      ? {
+          ...s,
+          start: Number(clampedStart.toFixed(3)),
+          end: Number(clampedEnd.toFixed(3)),
+          playbackRate: normalizePlaybackRate(s.playbackRate)
+        }
+      : s
+  );
+}
+
+export function setVideoSegmentPlaybackRate(
+  segments: EffectsVideoSegment[],
+  index: number,
+  nextRate: number
+): EffectsVideoSegment[] {
+  if (index < 0 || index >= segments.length) return segments;
+  const rate = normalizePlaybackRate(nextRate);
+  return segments.map((s, i) => (i === index ? { ...s, playbackRate: rate } : s));
+}
+
+// ============================================================================
+// Effects Layer Motion Presets, Keyframes, Left-Edge Trim & Playhead Split
+// ============================================================================
+
+export function sortLayerKeyframes(
+  keyframes?: EffectsLayerKeyframe[] | null
+): EffectsLayerKeyframe[] {
+  if (!keyframes || keyframes.length === 0) return [];
+  return [...keyframes]
+    .map((k) => ({
+      ...k,
+      time: Math.max(0, Number((Number(k.time) || 0).toFixed(3)))
+    }))
+    .sort((a, b) => a.time - b.time);
+}
+
+export function findLayerKeyframeNear(
+  keyframes: EffectsLayerKeyframe[] | undefined | null,
+  localTime: number,
+  tolerance = 0.12
+): EffectsLayerKeyframe | null {
+  const sorted = sortLayerKeyframes(keyframes);
+  let best: EffectsLayerKeyframe | null = null;
+  let bestDist = tolerance;
+  for (const kf of sorted) {
+    const d = Math.abs(kf.time - localTime);
+    if (d <= bestDist) {
+      bestDist = d;
+      best = kf;
+    }
+  }
+  return best;
+}
+
+export function upsertLayerKeyframe(
+  keyframes: EffectsLayerKeyframe[] | undefined | null,
+  point: Omit<EffectsLayerKeyframe, 'id'> & { id?: string },
+  tolerance = 0.08
+): EffectsLayerKeyframe[] {
+  const sorted = sortLayerKeyframes(keyframes);
+  const cleanTime = Math.max(0, Number(point.time.toFixed(3)));
+  const clean: EffectsLayerKeyframe = {
+    id: point.id || makeID(),
+    time: cleanTime,
+    x: Number(Math.max(0, Math.min(100, point.x)).toFixed(1)),
+    y: Number(Math.max(0, Math.min(100, point.y)).toFixed(1)),
+    width: Number(Math.max(4, Math.min(100, point.width)).toFixed(1)),
+    height: Number(Math.max(3, Math.min(100, point.height)).toFixed(1)),
+    scale: Number(Math.max(0.25, Math.min(2.5, point.scale)).toFixed(2)),
+    opacity: Number(Math.max(0.05, Math.min(1, point.opacity)).toFixed(2))
+  };
+  const idx = sorted.findIndex((k) => Math.abs(k.time - cleanTime) <= tolerance);
+  if (idx >= 0) {
+    sorted[idx] = { ...clean, id: sorted[idx].id };
+  } else {
+    sorted.push(clean);
+  }
+  return sorted.sort((a, b) => a.time - b.time);
+}
+
+export function removeLayerKeyframeNear(
+  keyframes: EffectsLayerKeyframe[] | undefined | null,
+  localTime: number,
+  tolerance = 0.12
+): EffectsLayerKeyframe[] {
+  const sorted = sortLayerKeyframes(keyframes);
+  const hit = findLayerKeyframeNear(sorted, localTime, tolerance);
+  if (!hit) return sorted;
+  return sorted.filter((k) => k.id !== hit.id);
+}
+
+export function hasLayerMotionOrKeyframes(
+  layer: Pick<EffectsLayer, 'enterAnim' | 'exitAnim' | 'keyframes'>
+): boolean {
+  const hasEnter = Boolean(layer.enterAnim && layer.enterAnim !== 'none');
+  const hasExit = Boolean(layer.exitAnim && layer.exitAnim !== 'none');
+  const hasKf = Boolean(layer.keyframes && layer.keyframes.length >= 2);
+  return hasEnter || hasExit || hasKf;
+}
+
+export interface EvaluatedLayerTransform {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scale: number;
+  opacity: number;
+}
+
+export function clampMotionDuration(
+  layerDuration: number,
+  enterAnim?: EffectsMotionPreset,
+  exitAnim?: EffectsMotionPreset,
+  animDurationRaw?: number
+): { enterDur: number; exitDur: number } {
+  const baseDur = Math.max(0.1, Math.min(1.5, Number(animDurationRaw) || 0.35));
+  let enterDur = enterAnim && enterAnim !== 'none' ? baseDur : 0;
+  let exitDur = exitAnim && exitAnim !== 'none' ? baseDur : 0;
+  const maxTotal = Math.max(0.05, layerDuration);
+  if (enterDur + exitDur > maxTotal && enterDur + exitDur > 0.001) {
+    const ratio = maxTotal / (enterDur + exitDur);
+    enterDur = Number((enterDur * ratio).toFixed(3));
+    exitDur = Number((exitDur * ratio).toFixed(3));
+  }
+  return {
+    enterDur: enterDur >= 0.03 ? Number(enterDur.toFixed(3)) : 0,
+    exitDur: exitDur >= 0.03 ? Number(exitDur.toFixed(3)) : 0
+  };
+}
+
+export function evaluateLayerTransformAtTime(
+  layer: Pick<
+    EffectsLayer,
+    | 'x'
+    | 'y'
+    | 'width'
+    | 'height'
+    | 'scale'
+    | 'opacity'
+    | 'enterAnim'
+    | 'exitAnim'
+    | 'animDuration'
+    | 'keyframes'
+  >,
+  range: Pick<ResolvedLayerTimeRange, 'start' | 'end' | 'duration'>,
+  timelineTime: number
+): EvaluatedLayerTransform {
+  const localT = Math.max(0, timelineTime - range.start);
+  let x = layer.x;
+  let y = layer.y;
+  let width = layer.width;
+  let height = layer.height;
+  let scale = layer.scale ?? 1;
+  let opacity = layer.opacity ?? 1;
+
+  const kfs = sortLayerKeyframes(layer.keyframes);
+  if (kfs.length === 1) {
+    x = kfs[0].x;
+    y = kfs[0].y;
+    width = kfs[0].width;
+    height = kfs[0].height;
+    scale = kfs[0].scale;
+    opacity = kfs[0].opacity;
+  } else if (kfs.length >= 2) {
+    if (localT <= kfs[0].time) {
+      x = kfs[0].x;
+      y = kfs[0].y;
+      width = kfs[0].width;
+      height = kfs[0].height;
+      scale = kfs[0].scale;
+      opacity = kfs[0].opacity;
+    } else if (localT >= kfs[kfs.length - 1].time) {
+      const last = kfs[kfs.length - 1];
+      x = last.x;
+      y = last.y;
+      width = last.width;
+      height = last.height;
+      scale = last.scale;
+      opacity = last.opacity;
+    } else {
+      for (let i = 0; i < kfs.length - 1; i++) {
+        const a = kfs[i];
+        const b = kfs[i + 1];
+        if (localT >= a.time && localT <= b.time) {
+          const span = Math.max(0.001, b.time - a.time);
+          const f = Math.max(0, Math.min(1, (localT - a.time) / span));
+          x = a.x + (b.x - a.x) * f;
+          y = a.y + (b.y - a.y) * f;
+          width = a.width + (b.width - a.width) * f;
+          height = a.height + (b.height - a.height) * f;
+          scale = a.scale + (b.scale - a.scale) * f;
+          opacity = a.opacity + (b.opacity - a.opacity) * f;
+          break;
+        }
+      }
+    }
+  }
+
+  const { enterDur, exitDur } = clampMotionDuration(
+    range.duration,
+    layer.enterAnim,
+    layer.exitAnim,
+    layer.animDuration
+  );
+
+  const applyMotion = (preset: EffectsMotionPreset | undefined, progress: number) => {
+    if (!preset || preset === 'none' || progress >= 1) return;
+    const p = Math.max(0, Math.min(1, progress));
+    const ease = 1 - Math.pow(1 - p, 3);
+    if (preset === 'fade') {
+      opacity *= ease;
+    } else if (preset === 'slideTop') {
+      y -= (1 - ease) * 14;
+      opacity *= Math.min(1, p * 2.2);
+    } else if (preset === 'slideBottom') {
+      y += (1 - ease) * 14;
+      opacity *= Math.min(1, p * 2.2);
+    } else if (preset === 'pop') {
+      scale *= 0.45 + 0.55 * ease;
+      opacity *= Math.min(1, p * 2.4);
+    }
+  };
+
+  if (enterDur > 0 && localT < enterDur) {
+    applyMotion(layer.enterAnim, localT / enterDur);
+  }
+  const remT = Math.max(0, range.end - timelineTime);
+  if (exitDur > 0 && remT < exitDur) {
+    applyMotion(layer.exitAnim, remT / exitDur);
+  }
+
+  return {
+    x: Number(x.toFixed(2)),
+    y: Number(y.toFixed(2)),
+    width: Number(width.toFixed(2)),
+    height: Number(height.toFixed(2)),
+    scale: Number(Math.max(0.1, scale).toFixed(3)),
+    opacity: Number(Math.max(0, Math.min(1, opacity)).toFixed(3))
+  };
+}
+
+export function buildPiecewiseLinearFFmpegExpr(
+  points: Array<{ t: number; v: number }>
+): string {
+  if (points.length === 0) return '0';
+  if (points.length === 1) return points[0].v.toFixed(2);
+  const sorted = [...points].sort((a, b) => a.t - b.t);
+  let expr = sorted[sorted.length - 1].v.toFixed(2);
+  for (let i = sorted.length - 2; i >= 0; i--) {
+    const a = sorted[i];
+    const b = sorted[i + 1];
+    const dt = Math.max(0.001, b.t - a.t);
+    const dv = b.v - a.v;
+    const segExpr =
+      Math.abs(dv) < 0.005
+        ? a.v.toFixed(2)
+        : `(${a.v.toFixed(2)}+(${dv.toFixed(3)})*(t-${a.t.toFixed(3)})/${dt.toFixed(3)})`;
+    expr = `if(lte(t,${b.t.toFixed(3)}),${segExpr},${expr})`;
+  }
+  expr = `if(lte(t,${sorted[0].t.toFixed(3)}),${sorted[0].v.toFixed(2)},${expr})`;
+  return expr;
+}
+
+export interface LayerFFmpegMotionSpec {
+  animated: boolean;
+  cxExpr: string;
+  cyExpr: string;
+  scaleRatioExpr: string;
+  needsDynamicScale: boolean;
+  fadeInDur: number;
+  fadeOutDur: number;
+  baseScale: number;
+  baseOpacity: number;
+}
+
+export function buildLayerFFmpegMotionSpec(
+  layer: Pick<
+    EffectsLayer,
+    | 'x'
+    | 'y'
+    | 'width'
+    | 'height'
+    | 'scale'
+    | 'opacity'
+    | 'enterAnim'
+    | 'exitAnim'
+    | 'animDuration'
+    | 'keyframes'
+  >,
+  range: Pick<ResolvedLayerTimeRange, 'start' | 'end' | 'duration'>,
+  canvasW: number,
+  canvasH: number
+): LayerFFmpegMotionSpec {
+  const animated = hasLayerMotionOrKeyframes(layer);
+  const kfs = sortLayerKeyframes(layer.keyframes);
+  const baseScale = Math.max(0.25, Math.min(2.5, Number(layer.scale) || 1));
+  const baseOpacity = Math.max(0.05, Math.min(1, Number(layer.opacity) ?? 1));
+  const t0 = range.start;
+  const t1 = range.end;
+  const { enterDur, exitDur } = clampMotionDuration(
+    range.duration,
+    layer.enterAnim,
+    layer.exitAnim,
+    layer.animDuration
+  );
+
+  // Base center X/Y expressions (px)
+  let cxExpr = kfs.length >= 2
+    ? buildPiecewiseLinearFFmpegExpr(
+        kfs.map((k) => ({ t: t0 + k.time, v: (k.x / 100) * canvasW }))
+      )
+    : (((kfs[0]?.x ?? layer.x) / 100) * canvasW).toFixed(2);
+
+  let cyExpr = kfs.length >= 2
+    ? buildPiecewiseLinearFFmpegExpr(
+        kfs.map((k) => ({ t: t0 + k.time, v: (k.y / 100) * canvasH }))
+      )
+    : (((kfs[0]?.y ?? layer.y) / 100) * canvasH).toFixed(2);
+
+  const slidePx = (0.14 * canvasH).toFixed(2);
+  if (enterDur > 0 && (layer.enterAnim === 'slideTop' || layer.enterAnim === 'slideBottom')) {
+    const sign = layer.enterAnim === 'slideTop' ? '-' : '+';
+    cyExpr = `(${cyExpr}${sign}${slidePx}*pow(1-clip((t-${t0.toFixed(3)})/${enterDur.toFixed(3)},0,1),3))`;
+  }
+  if (exitDur > 0 && (layer.exitAnim === 'slideTop' || layer.exitAnim === 'slideBottom')) {
+    const sign = layer.exitAnim === 'slideTop' ? '-' : '+';
+    cyExpr = `(${cyExpr}${sign}${slidePx}*pow(1-clip((${t1.toFixed(3)}-t)/${exitDur.toFixed(3)},0,1),3))`;
+  }
+
+  // Scale ratio relative to baseScale
+  let scaleRatioExpr = '1';
+  let needsDynamicScale = false;
+  if (kfs.length >= 2) {
+    const ratios = kfs.map((k) => ({ t: t0 + k.time, v: k.scale / baseScale }));
+    const varies = ratios.some((r) => Math.abs(r.v - 1) > 0.015);
+    if (varies) {
+      scaleRatioExpr = buildPiecewiseLinearFFmpegExpr(ratios);
+      needsDynamicScale = true;
+    }
+  }
+  if (enterDur > 0 && layer.enterAnim === 'pop') {
+    scaleRatioExpr = `(${scaleRatioExpr})*(0.45+0.55*(1-pow(1-clip((t-${t0.toFixed(3)})/${enterDur.toFixed(3)},0,1),3)))`;
+    needsDynamicScale = true;
+  }
+  if (exitDur > 0 && layer.exitAnim === 'pop') {
+    scaleRatioExpr = `(${scaleRatioExpr})*(0.45+0.55*(1-pow(1-clip((${t1.toFixed(3)}-t)/${exitDur.toFixed(3)},0,1),3)))`;
+    needsDynamicScale = true;
+  }
+
+  let fadeInDur = 0;
+  if (enterDur > 0) {
+    fadeInDur = layer.enterAnim === 'fade' ? enterDur : Number((enterDur * 0.45).toFixed(3));
+  }
+  let fadeOutDur = 0;
+  if (exitDur > 0) {
+    fadeOutDur = layer.exitAnim === 'fade' ? exitDur : Number((exitDur * 0.45).toFixed(3));
+  }
+
+  return {
+    animated,
+    cxExpr,
+    cyExpr,
+    scaleRatioExpr,
+    needsDynamicScale,
+    fadeInDur,
+    fadeOutDur,
+    baseScale,
+    baseOpacity
+  };
+}
+
+function resolveLayerScopeBounds(
+  layer: Pick<EffectsLayer, 'slotBinding'>,
+  video: Pick<EffectsVideoItem, 'duration' | 'segments' | 'slotSpans'>
+): { scopeStart: number; scopeEnd: number; scopeLen: number } {
+  const total = getEffectiveVideoDuration(video);
+  let scopeStart = 0;
+  let scopeEnd = total;
+  const binding = (layer.slotBinding || '').trim();
+  if (binding && binding !== '整条视频' && video.slotSpans && video.slotSpans.length > 0) {
+    const matched = video.slotSpans.find(
+      (s) => s.name === binding || s.name.includes(binding) || binding.includes(s.name)
+    );
+    if (matched) {
+      scopeStart = Math.max(0, Math.min(total, matched.start));
+      scopeEnd = Math.max(scopeStart + 0.05, Math.min(total, matched.end));
+    }
+  }
+  return { scopeStart, scopeEnd, scopeLen: Math.max(0.05, scopeEnd - scopeStart) };
+}
+
+/**
+ * Computes a patch when dragging the LEFT edge of an effect or audio clip on the timeline.
+ * Adjusts startOffset, duration, mediaTrimStart (for single-play video), and shifts keyframes.
+ */
+export function trimEffectsLayerLeftEdge(
+  layer: EffectsLayer,
+  video: Pick<EffectsVideoItem, 'duration' | 'segments' | 'slotSpans'>,
+  newStartTimeline: number
+): EffectsLayerOverride | null {
+  const rng = resolveLayerTimeRange(layer, video);
+  if (rng.outOfBounds) return null;
+  const { scopeStart, scopeLen } = resolveLayerScopeBounds(layer, video);
+  const minDur = 0.2;
+  const clampedStart = Math.max(scopeStart, Math.min(rng.end - minDur, newStartTimeline));
+  const delta = Number((clampedStart - rng.start).toFixed(3));
+  if (Math.abs(delta) < 0.01) return null;
+
+  const nextDuration = Math.max(minDur, Number((rng.end - clampedStart).toFixed(2)));
+  const patch: EffectsLayerOverride = { duration: nextDuration };
+
+  if (layer.timingMode === 'fullDuration') {
+    patch.timingMode = 'fromStart';
+    patch.startOffset = Math.max(0, Number((clampedStart - scopeStart).toFixed(2)));
+  } else if (layer.timingMode === 'fromEnd') {
+    // In fromEnd mode, end stays pinned at scopeEnd - startOffset; changing duration trims left edge!
+  } else if (layer.timingMode === 'percent') {
+    const pct = Math.max(0, Math.min(99, ((clampedStart - scopeStart) / scopeLen) * 100));
+    patch.startOffset = Number(pct.toFixed(1));
+  } else {
+    patch.startOffset = Math.max(0, Number((clampedStart - scopeStart).toFixed(2)));
+  }
+
+  // Keep single-play video media anchored in time by advancing/rewinding mediaTrimStart
+  if (
+    layer.kind === 'media' &&
+    layer.mediaKind === 'video' &&
+    layer.playbackMode !== '循环铺满（跟随高光）'
+  ) {
+    const rate = normalizePlaybackRate(layer.playbackRate);
+    const maxSrc = Math.max(0.2, layer.mediaDuration ?? rng.duration * rate);
+    const maxTrim = Math.max(0, (layer.mediaTrimEnd ?? maxSrc) - 0.1);
+    const nextTrim = Math.max(
+      0,
+      Math.min(maxTrim, Number(((layer.mediaTrimStart ?? 0) + delta * rate).toFixed(3)))
+    );
+    patch.mediaTrimStart = nextTrim;
+  }
+
+  // Shift keyframes so they remain locked to their timeline positions
+  if (layer.keyframes && layer.keyframes.length > 0) {
+    patch.keyframes = sortLayerKeyframes(layer.keyframes).map((k) => ({
+      ...k,
+      time: Math.max(0, Number((k.time - delta).toFixed(3)))
+    }));
+  }
+
+  return patch;
+}
+
+function nextSplitLayerName(
+  sourceName: string,
+  existingLayers: Array<Pick<EffectsLayer, 'name'>>
+): string {
+  const trimmed = (sourceName || '特效层').trim();
+  const base = trimmed.replace(/\s*\(\d+\)$/, '').trim() || trimmed;
+  const used = new Set(existingLayers.map((l) => l.name));
+  let idx = 2;
+  while (used.has(`${base} (${idx})`)) {
+    idx += 1;
+  }
+  return `${base} (${idx})`;
+}
+
+export function splitEffectsLayerAt(
+  layer: EffectsLayer,
+  video: Pick<EffectsVideoItem, 'id' | 'duration' | 'segments' | 'slotSpans'>,
+  splitTime: number,
+  existingLayers: EffectsLayer[],
+  minPieceSeconds = 0.15
+): { didSplit: boolean; leftPatch?: Partial<EffectsLayer>; rightLayer?: EffectsLayer } {
+  const rng = resolveLayerTimeRange(layer, video);
+  if (
+    rng.outOfBounds ||
+    splitTime <= rng.start + minPieceSeconds ||
+    splitTime >= rng.end - minPieceSeconds
+  ) {
+    return { didSplit: false };
+  }
+
+  const { scopeStart } = resolveLayerScopeBounds(layer, video);
+  const leftDur = Number((splitTime - rng.start).toFixed(2));
+  const rightDur = Number((rng.end - splitTime).toFixed(2));
+
+  const leftPatch: Partial<EffectsLayer> = {
+    duration: leftDur
+  };
+  if (layer.timingMode === 'fullDuration' || layer.timingMode === 'fromEnd') {
+    leftPatch.timingMode = 'fromStart';
+    leftPatch.startOffset = Math.max(0, Number((rng.start - scopeStart).toFixed(2)));
+  }
+
+  const rightLayer: EffectsLayer = structuredClone(layer);
+  delete (rightLayer as unknown as Record<string, unknown>).hasOverride;
+  rightLayer.id = makeID();
+  rightLayer.name = nextSplitLayerName(layer.name, existingLayers);
+  rightLayer.zIndex = nextLayerZIndex(existingLayers);
+  rightLayer.locked = false;
+  rightLayer.timingMode = 'fromStart';
+  rightLayer.startOffset = Math.max(0, Number((splitTime - scopeStart).toFixed(2)));
+  rightLayer.duration = rightDur;
+  if (rightLayer.scope === 'videoOnly') {
+    rightLayer.ownerVideoID = video.id;
+  }
+
+  if (
+    layer.kind === 'media' &&
+    layer.mediaKind === 'video' &&
+    layer.playbackMode !== '循环铺满（跟随高光）'
+  ) {
+    const rate = normalizePlaybackRate(layer.playbackRate);
+    const maxSrc = Math.max(0.2, layer.mediaDuration ?? rng.duration * rate);
+    const maxTrim = Math.max(0, (layer.mediaTrimEnd ?? maxSrc) - 0.1);
+    rightLayer.mediaTrimStart = Math.max(
+      0,
+      Math.min(maxTrim, Number(((layer.mediaTrimStart ?? 0) + leftDur * rate).toFixed(3)))
+    );
+  }
+
+  // Split keyframes cleanly with interpolated boundary keyframe
+  const kfs = sortLayerKeyframes(layer.keyframes);
+  if (kfs.length > 0) {
+    const mid = evaluateLayerTransformAtTime(
+      { ...layer, enterAnim: 'none', exitAnim: 'none' },
+      rng,
+      splitTime
+    );
+    const leftKfs = kfs.filter((k) => k.time < leftDur - 0.03);
+    leftKfs.push({ id: makeID(), time: leftDur, ...mid });
+    leftPatch.keyframes = leftKfs;
+
+    const rightKfs: EffectsLayerKeyframe[] = [
+      { id: makeID(), time: 0, ...mid },
+      ...kfs
+        .filter((k) => k.time > leftDur + 0.03)
+        .map((k) => ({ ...k, id: makeID(), time: Number((k.time - leftDur).toFixed(3)) }))
+    ];
+    rightLayer.keyframes = rightKfs;
+  }
+
+  return { didSplit: true, leftPatch, rightLayer };
+}
+
+// ============================================================================
+// Multi-Layer Resolution, Per-Video Overrides & 4 Timing Modes + Slot Binding
+// ============================================================================
+
+export function isLayerVisibleOnVideo(layer: EffectsLayer, video: EffectsVideoItem | null): boolean {
+  if (!video) return layer.scope === 'template';
+  if (layer.scope === 'videoOnly') {
+    return !layer.ownerVideoID || layer.ownerVideoID === video.id;
+  }
+  return true;
+}
+
+export function getEffectiveLayerForVideo(
+  layer: EffectsLayer,
+  video: EffectsVideoItem | null
+): EffectsLayer & { hasOverride: boolean } {
+  const override: EffectsLayerOverride | undefined = video?.layerOverrides?.[layer.id];
+  if (!override) {
+    return { ...layer, hasOverride: false };
+  }
+  return { ...layer, ...override, hasOverride: true };
+}
+
+export interface ResolvedLayerTimeRange {
+  start: number;
+  end: number;
+  duration: number;
+  clipped: boolean;
+  outOfBounds: boolean;
+  boundSlotName: string | null;
+}
+
+export function resolveLayerTimeRange(
+  layer: EffectsLayer,
+  video: Pick<EffectsVideoItem, 'duration' | 'segments' | 'slotSpans'>
+): ResolvedLayerTimeRange {
+  const total = getEffectiveVideoDuration(video);
+  let scopeStart = 0;
+  let scopeEnd = total;
+  let boundSlotName: string | null = null;
+
+  const binding = (layer.slotBinding || '').trim();
+  if (binding && binding !== '整条视频' && video.slotSpans && video.slotSpans.length > 0) {
+    const matched = video.slotSpans.find(
+      (s) => s.name === binding || s.name.includes(binding) || binding.includes(s.name)
+    );
+    if (matched) {
+      scopeStart = Math.max(0, Math.min(total, matched.start));
+      scopeEnd = Math.max(scopeStart, Math.min(total, matched.end));
+      boundSlotName = matched.name;
+    }
+  }
+
+  const scopeLen = Math.max(0.05, scopeEnd - scopeStart);
+  const reqDur = Math.max(0.1, Number.isFinite(layer.duration) ? layer.duration : 3.0);
+
+  if (layer.timingMode === 'fullDuration') {
+    return {
+      start: Number(scopeStart.toFixed(3)),
+      end: Number(scopeEnd.toFixed(3)),
+      duration: Number(scopeLen.toFixed(3)),
+      clipped: false,
+      outOfBounds: false,
+      boundSlotName
+    };
+  }
+
+  if (layer.timingMode === 'fromEnd') {
+    const tailOffset = Math.max(0, Number(layer.startOffset) || 0);
+    const desiredEnd = Math.max(scopeStart, scopeEnd - tailOffset);
+    const start = Math.max(scopeStart, desiredEnd - reqDur);
+    const end = Math.min(scopeEnd, start + reqDur);
+    const actualDur = Math.max(0, end - start);
+    return {
+      start: Number(start.toFixed(3)),
+      end: Number(end.toFixed(3)),
+      duration: Number(actualDur.toFixed(3)),
+      clipped: reqDur > scopeLen - tailOffset + 0.02,
+      outOfBounds: actualDur < 0.05,
+      boundSlotName
+    };
+  }
+
+  if (layer.timingMode === 'percent') {
+    const pct = Math.max(0, Math.min(100, Number(layer.startOffset) || 0));
+    const start = scopeStart + (pct / 100) * scopeLen;
+    if (start >= scopeEnd - 0.02) {
+      return {
+        start: Number(scopeEnd.toFixed(3)),
+        end: Number(scopeEnd.toFixed(3)),
+        duration: 0,
+        clipped: true,
+        outOfBounds: true,
+        boundSlotName
+      };
+    }
+    const end = Math.min(scopeEnd, start + reqDur);
+    return {
+      start: Number(start.toFixed(3)),
+      end: Number(end.toFixed(3)),
+      duration: Number(Math.max(0, end - start).toFixed(3)),
+      clipped: start + reqDur > scopeEnd + 0.02,
+      outOfBounds: false,
+      boundSlotName
+    };
+  }
+
+  // Default: 'fromStart'
+  const offset = Math.max(0, Number(layer.startOffset) || 0);
+  const start = scopeStart + offset;
+  if (start >= scopeEnd - 0.02) {
+    return {
+      start: Number(scopeEnd.toFixed(3)),
+      end: Number(scopeEnd.toFixed(3)),
+      duration: 0,
+      clipped: true,
+      outOfBounds: true,
+      boundSlotName
+    };
+  }
+  const end = Math.min(scopeEnd, start + reqDur);
+  return {
+    start: Number(start.toFixed(3)),
+    end: Number(end.toFixed(3)),
+    duration: Number(Math.max(0, end - start).toFixed(3)),
+    clipped: start + reqDur > scopeEnd + 0.02,
+    outOfBounds: false,
+    boundSlotName
+  };
+}
+
+export function resolveLayerPixelRect(
+  layer: Pick<EffectsLayer, 'x' | 'y' | 'width' | 'height' | 'scale'>,
+  canvasW: number,
+  canvasH: number
+): { x: number; y: number; width: number; height: number } {
+  const scale = Math.max(0.25, Math.min(2.5, Number(layer.scale) || 1));
+  const w = Math.max(12, Math.round(((Math.max(4, Math.min(100, layer.width)) / 100) * canvasW) * scale));
+  const h = Math.max(12, Math.round(((Math.max(3, Math.min(100, layer.height)) / 100) * canvasH) * scale));
+  const cx = (Math.max(0, Math.min(100, layer.x)) / 100) * canvasW;
+  const cy = (Math.max(0, Math.min(100, layer.y)) / 100) * canvasH;
+  return {
+    x: Math.round(cx - w / 2),
+    y: Math.round(cy - h / 2),
+    width: w,
+    height: h
+  };
+}
+
+// ============================================================================
+// Shared Canvas2D Renderers for Text & Dynamic Banner Layers
+// (Used identically by Preview Stage & Offline Export PNG Bridge)
+// ============================================================================
+
+export interface EffectsV2Canvas2DLike {
+  save(): void;
+  restore(): void;
+  beginPath(): void;
+  closePath(): void;
+  moveTo(x: number, y: number): void;
+  arcTo(x1: number, y1: number, x2: number, y2: number, radius: number): void;
+  fill(): void;
+  stroke(): void;
+  fillText(text: string, x: number, y: number): void;
+  strokeText?(text: string, x: number, y: number): void;
+  measureText(text: string): { width: number };
+  globalAlpha: number;
+  shadowColor: string;
+  shadowBlur: number;
+  shadowOffsetX?: number;
+  shadowOffsetY: number;
+  fillStyle: string | unknown;
+  strokeStyle: string | unknown;
+  lineWidth: number;
+  lineJoin?: string;
+  miterLimit?: number;
+  font: string;
+  textAlign: string;
+  textBaseline: string;
+}
+
+export interface DrawTextLayerOptions {
+  /** Alpha multiplier 0..1 for fade-in/fade-out preview on stage (default 1) */
+  fadeAlpha?: number;
+  /** Currently installed custom fonts; missing fontIds cleanly fall back to default sans-serif */
+  availableFonts?: ReadonlyArray<Pick<EffectsFontItem, 'id' | 'cssFamily'>>;
+}
+
+function parseHexToRGB(hexRaw: string | undefined, fallback: [number, number, number]): [number, number, number] {
+  const clean = (hexRaw || '').trim().replace('#', '');
+  if (clean.length === 3) {
+    const r = parseInt(clean[0] + clean[0], 16);
+    const g = parseInt(clean[1] + clean[1], 16);
+    const b = parseInt(clean[2] + clean[2], 16);
+    if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) return [r, g, b];
+  }
+  if (clean.length >= 6) {
+    const r = parseInt(clean.slice(0, 2), 16);
+    const g = parseInt(clean.slice(2, 4), 16);
+    const b = parseInt(clean.slice(4, 6), 16);
+    if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) return [r, g, b];
+  }
+  return fallback;
+}
+
+function drawRoundedRectPath(
+  ctx: EffectsV2Canvas2DLike,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number
+): void {
+  const rad = Math.max(0, Math.min(r, w / 2, h / 2));
+  ctx.beginPath();
+  ctx.moveTo(x + rad, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rad);
+  ctx.arcTo(x + w, y + h, x, y + h, rad);
+  ctx.arcTo(x, y + h, x, y, rad);
+  ctx.arcTo(x, y, x + w, y, rad);
+  ctx.closePath();
+}
+
+function measureTextWidthWithSpacing(
+  ctx: EffectsV2Canvas2DLike,
+  text: string,
+  letterSpacingPx: number
+): number {
+  if (!text) return 0;
+  if (Math.abs(letterSpacingPx) < 0.05) {
+    return ctx.measureText(text).width;
+  }
+  const chars = Array.from(text);
+  let width = 0;
+  for (let i = 0; i < chars.length; i++) {
+    width += ctx.measureText(chars[i]).width;
+    if (i < chars.length - 1) width += letterSpacingPx;
+  }
+  return Math.max(0, width);
+}
+
+function wrapTextLines(
+  ctx: EffectsV2Canvas2DLike,
+  text: string,
+  maxWidth: number,
+  letterSpacingPx = 0
+): string[] {
+  const paragraphs = text.split('\n');
+  const lines: string[] = [];
+  for (const para of paragraphs) {
+    if (!para) {
+      lines.push('');
+      continue;
+    }
+    let current = '';
+    for (const ch of Array.from(para)) {
+      const next = current + ch;
+      if (measureTextWidthWithSpacing(ctx, next, letterSpacingPx) > maxWidth && current.length > 0) {
+        lines.push(current);
+        current = ch;
+      } else {
+        current = next;
+      }
+    }
+    if (current) lines.push(current);
+  }
+  return lines.length > 0 ? lines : [''];
+}
+
+function renderLineWithSpacing(
+  ctx: EffectsV2Canvas2DLike,
+  mode: 'fill' | 'stroke',
+  line: string,
+  anchorX: number,
+  y: number,
+  align: 'left' | 'center' | 'right',
+  letterSpacingPx: number
+): void {
+  if (!line) return;
+  if (mode === 'stroke' && !ctx.strokeText) return;
+  if (Math.abs(letterSpacingPx) < 0.05) {
+    ctx.textAlign = align;
+    if (mode === 'stroke') ctx.strokeText!(line, anchorX, y);
+    else ctx.fillText(line, anchorX, y);
+    return;
+  }
+  const chars = Array.from(line);
+  const totalW = measureTextWidthWithSpacing(ctx, line, letterSpacingPx);
+  let cursorX =
+    align === 'center' ? anchorX - totalW / 2 : align === 'right' ? anchorX - totalW : anchorX;
+  const prevAlign = ctx.textAlign;
+  ctx.textAlign = 'left';
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i];
+    if (mode === 'stroke') ctx.strokeText!(ch, cursorX, y);
+    else ctx.fillText(ch, cursorX, y);
+    cursorX += ctx.measureText(ch).width + letterSpacingPx;
+  }
+  ctx.textAlign = prevAlign;
+}
+
+export interface TextLayerLayoutMetrics {
+  rect: { x: number; y: number; width: number; height: number };
+  bgRect: { x: number; y: number; width: number; height: number };
+  fontSize: number;
+  letterSpacingPx: number;
+  lineHeightPx: number;
+  lines: string[];
+  startY: number;
+  anchorX: number;
+  align: 'left' | 'center' | 'right';
+  fontCSS: string;
+}
+
+export function measureTextLayerLayout(
+  ctx: EffectsV2Canvas2DLike,
+  canvasW: number,
+  canvasH: number,
+  layer: EffectsLayer,
+  options?: DrawTextLayerOptions
+): TextLayerLayoutMetrics {
+  const rect = resolveLayerPixelRect(layer, canvasW, canvasH);
+  const { x, y, width: w, height: h } = rect;
+  const scaleRatio = canvasW / 1080;
+  const layerScale = Math.max(0.25, Math.min(2.5, Number(layer.scale) || 1));
+  const clampedFontSize = Math.max(16, Math.min(140, Number(layer.fontSize ?? 30) || 30));
+  const fontSize = Math.max(10, Math.round(clampedFontSize * scaleRatio * layerScale));
+  const letterSpacingPx =
+    Math.max(-4, Math.min(30, Number(layer.letterSpacing ?? 0) || 0)) * scaleRatio * layerScale;
+  const lineHeightMult = Math.max(0.95, Math.min(2.4, Number(layer.lineHeight ?? 1.32) || 1.32));
+
+  const { cssStack } = resolveTextFontStack(layer, options?.availableFonts);
+  const fontStyle = layer.fontItalic ? 'italic' : 'normal';
+  const fontWeight = layer.fontBold === undefined ? 600 : layer.fontBold ? 800 : 400;
+  const fontCSS = `${fontStyle} ${fontWeight} ${fontSize}px ${cssStack}`;
+  ctx.font = fontCSS;
+
+  const align = layer.textAlign ?? 'center';
+  const bgFitText = layer.bgFitText !== false;
+  const pillPadX = Math.max(10, Math.round(fontSize * 0.44));
+  const pillPadY = Math.max(6, Math.round(fontSize * 0.24));
+  const boxPadX = bgFitText ? pillPadX : Math.max(8, Math.round(w * 0.04));
+
+  const maxWrapW = Math.max(36, w - boxPadX * 2);
+  const displayText = layer.text && layer.text.length > 0 ? layer.text : '请输入文字内容';
+  const lines = wrapTextLines(ctx, displayText, maxWrapW, letterSpacingPx);
+  const lineHeightPx = Math.max(fontSize, Math.round(fontSize * lineHeightMult));
+  const totalTextH = lines.length * lineHeightPx;
+
+  let maxLineW = 0;
+  for (const line of lines) {
+    const lw = measureTextWidthWithSpacing(ctx, line, letterSpacingPx);
+    if (lw > maxLineW) maxLineW = lw;
+  }
+  maxLineW = Math.max(maxLineW, fontSize * 1.1);
+
+  let bgRect = { x, y, width: w, height: h };
+  if (bgFitText) {
+    const bgW = Math.min(Math.max(w, canvasW - 12), Math.round(maxLineW + pillPadX * 2));
+    const bgH = Math.round(totalTextH + pillPadY * 2);
+    const bgX =
+      align === 'left'
+        ? x
+        : align === 'right'
+          ? x + w - bgW
+          : Math.round(x + (w - bgW) / 2);
+    const bgY = Math.round(y + (h - bgH) / 2);
+    bgRect = { x: bgX, y: bgY, width: bgW, height: bgH };
+  }
+
+  const startY = Math.round(y + (h - totalTextH) / 2 + lineHeightPx / 2);
+  const anchorX =
+    align === 'left'
+      ? bgRect.x + boxPadX
+      : align === 'right'
+        ? bgRect.x + bgRect.width - boxPadX
+        : bgRect.x + bgRect.width / 2;
+
+  return {
+    rect,
+    bgRect,
+    fontSize,
+    letterSpacingPx,
+    lineHeightPx,
+    lines,
+    startY,
+    anchorX,
+    align,
+    fontCSS
+  };
+}
+
+export function drawDynamicBannerOnCanvas(
+  ctx: EffectsV2Canvas2DLike,
+  canvasW: number,
+  canvasH: number,
+  layer: EffectsLayer
+): void {
+  const rect = resolveLayerPixelRect(layer, canvasW, canvasH);
+  const { x, y, width: w, height: h } = rect;
+  const radius = Math.max(10, Math.round(h * 0.22));
+  const accent = layer.bannerAccentColor || '#22C55E';
+
+  ctx.save();
+  ctx.globalAlpha = Math.max(0.05, Math.min(1, layer.opacity ?? 1));
+
+  // Shadow & frosted card backdrop
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.42)';
+  ctx.shadowBlur = Math.round(h * 0.22);
+  ctx.shadowOffsetY = Math.round(h * 0.06);
+  drawRoundedRectPath(ctx, x, y, w, h, radius);
+  ctx.fillStyle = 'rgba(18, 24, 38, 0.90)';
+  ctx.fill();
+
+  ctx.shadowColor = 'transparent';
+  ctx.lineWidth = Math.max(1.5, Math.round(canvasW * 0.0022));
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+  ctx.stroke();
+
+  // Wallet icon badge on left
+  const padX = Math.round(h * 0.16);
+  const iconSize = Math.round(h * 0.64);
+  const iconX = x + padX;
+  const iconY = y + Math.round((h - iconSize) / 2);
+  drawRoundedRectPath(ctx, iconX, iconY, iconSize, iconSize, Math.round(iconSize * 0.24));
+  ctx.fillStyle = accent;
+  ctx.fill();
+
+  const badgeSymbol =
+    layer.bannerWalletStyle === '微信零钱'
+      ? '微'
+      : layer.bannerWalletStyle === '支付宝'
+        ? '支'
+        : layer.bannerWalletStyle === 'PIX'
+          ? 'P'
+          : layer.bannerWalletStyle === 'DANA'
+            ? 'D'
+            : '$';
+  ctx.fillStyle = '#FFFFFF';
+  ctx.font = `700 ${Math.round(iconSize * 0.56)}px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(badgeSymbol, iconX + iconSize / 2, iconY + iconSize / 2 + 1);
+
+  // Text region
+  const textLeft = iconX + iconSize + Math.round(padX * 0.9);
+  const textRight = x + w - padX;
+  const titleFontSize = Math.max(12, Math.round(h * 0.24));
+  const subFontSize = Math.max(10, Math.round(h * 0.19));
+  const amountFontSize = Math.max(13, Math.round(h * 0.27));
+
+  // Top row: App Name + Amount + Time label
+  const topY = y + Math.round(h * 0.34);
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#FFFFFF';
+  ctx.font = `700 ${titleFontSize}px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif`;
+  ctx.fillText(layer.bannerAppName || '银行到账通知', textLeft, topY);
+
+  // Amount on right
+  ctx.textAlign = 'right';
+  ctx.fillStyle = accent;
+  ctx.font = `800 ${amountFontSize}px -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif`;
+  ctx.fillText(layer.bannerAmountText || '+$50.00', textRight, topY);
+
+  // Bottom row: Subtitle + time label
+  const botY = y + Math.round(h * 0.7);
+  ctx.textAlign = 'left';
+  ctx.fillStyle = 'rgba(226, 232, 240, 0.85)';
+  ctx.font = `500 ${subFontSize}px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif`;
+  const timeText = layer.bannerTimeLabel || '刚刚';
+  const timeWidth = ctx.measureText(timeText).width + 12;
+  const maxSubW = Math.max(40, textRight - textLeft - timeWidth);
+  let sub = layer.bannerSubText || '您已收到一笔奖励转账';
+  while (sub.length > 2 && ctx.measureText(sub + '…').width > maxSubW) {
+    sub = sub.slice(0, -1);
+  }
+  if (sub !== (layer.bannerSubText || '您已收到一笔奖励转账')) sub += '…';
+  ctx.fillText(sub, textLeft, botY);
+
+  ctx.textAlign = 'right';
+  ctx.fillStyle = 'rgba(148, 163, 184, 0.9)';
+  ctx.fillText(timeText, textRight, botY);
+
+  ctx.restore();
+}
+
+export function drawTextLayerOnCanvas(
+  ctx: EffectsV2Canvas2DLike,
+  canvasW: number,
+  canvasH: number,
+  layer: EffectsLayer,
+  options?: DrawTextLayerOptions
+): void {
+  const fadeAlpha = options?.fadeAlpha ?? 1;
+  if (fadeAlpha <= 0.004) return;
+
+  const scaleRatio = canvasW / 1080;
+  const layerScale = Math.max(0.25, Math.min(2.5, Number(layer.scale) || 1));
+
+  ctx.save();
+  const layout = measureTextLayerLayout(ctx, canvasW, canvasH, layer, options);
+  ctx.globalAlpha = Math.max(0, Math.min(1, (layer.opacity ?? 1) * fadeAlpha));
+
+  // 1. Optional Background Pill (adaptive tight-fit around text by default)
+  const bgAlpha = Math.max(0, Math.min(1, layer.bgAlpha ?? 0.55));
+  const bgEnabled = layer.bgEnabled !== undefined ? Boolean(layer.bgEnabled) : bgAlpha > 0.01;
+  if (bgEnabled && bgAlpha > 0.01) {
+    const rawRadius =
+      layer.bgRadius !== undefined
+        ? Math.max(0, Math.min(48, Number(layer.bgRadius) || 0)) * scaleRatio * layerScale
+        : Math.max(6, Math.round(layout.bgRect.height * 0.2));
+    drawRoundedRectPath(
+      ctx,
+      layout.bgRect.x,
+      layout.bgRect.y,
+      layout.bgRect.width,
+      layout.bgRect.height,
+      rawRadius
+    );
+    const [r, g, b] = parseHexToRGB(layer.bgColor, [0, 0, 0]);
+    ctx.shadowColor = 'transparent';
+    ctx.shadowBlur = 0;
+    ctx.shadowOffsetY = 0;
+    ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${bgAlpha})`;
+    ctx.fill();
+  }
+
+  // 2. Typography & Effects Setup
+  ctx.font = layout.fontCSS;
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = layout.align;
+
+  const strokeWidthPx = layer.strokeEnabled
+    ? Math.max(0, Math.min(24, Number(layer.strokeWidth ?? 6) || 0)) * scaleRatio * layerScale
+    : 0;
+  const hasStroke = Boolean(layer.strokeEnabled && strokeWidthPx > 0.25 && ctx.strokeText);
+
+  const shadowEnabled =
+    layer.shadowEnabled !== undefined ? Boolean(layer.shadowEnabled) : true;
+  const shadowBlurPx = shadowEnabled
+    ? Math.max(
+        0,
+        Math.round(
+          (layer.shadowBlur !== undefined
+            ? Math.max(0, Math.min(36, Number(layer.shadowBlur) || 0)) * scaleRatio * layerScale
+            : Math.max(2, layout.fontSize * 0.16))
+        )
+      )
+    : 0;
+  const [sr, sg, sb] = parseHexToRGB(layer.shadowColor, [0, 0, 0]);
+  const shadowColorStr = shadowEnabled
+    ? `rgba(${sr}, ${sg}, ${sb}, 0.78)`
+    : 'transparent';
+  const shadowOffY = shadowEnabled ? Math.max(1, Math.round(shadowBlurPx * 0.28)) : 0;
+
+  // 3. Outer Stroke Pass (drawn beneath fill with 2x lineWidth so letters stay crisp and full-width)
+  if (hasStroke) {
+    ctx.strokeStyle = layer.strokeColor || '#000000';
+    ctx.lineWidth = strokeWidthPx * 2;
+    if ('lineJoin' in ctx) ctx.lineJoin = 'round';
+    if ('miterLimit' in ctx) ctx.miterLimit = 2;
+    ctx.shadowColor = shadowColorStr;
+    ctx.shadowBlur = shadowBlurPx;
+    ctx.shadowOffsetY = shadowOffY;
+    for (let i = 0; i < layout.lines.length; i++) {
+      renderLineWithSpacing(
+        ctx,
+        'stroke',
+        layout.lines[i],
+        layout.anchorX,
+        layout.startY + i * layout.lineHeightPx,
+        layout.align,
+        layout.letterSpacingPx
+      );
+    }
+  }
+
+  // 4. Fill Pass
+  ctx.fillStyle = layer.textColor || '#FFFFFF';
+  if (hasStroke) {
+    ctx.shadowColor = 'transparent';
+    ctx.shadowBlur = 0;
+    ctx.shadowOffsetY = 0;
+  } else {
+    ctx.shadowColor = shadowColorStr;
+    ctx.shadowBlur = shadowBlurPx;
+    ctx.shadowOffsetY = shadowOffY;
+  }
+  for (let i = 0; i < layout.lines.length; i++) {
+    renderLineWithSpacing(
+      ctx,
+      'fill',
+      layout.lines[i],
+      layout.anchorX,
+      layout.startY + i * layout.lineHeightPx,
+      layout.align,
+      layout.letterSpacingPx
+    );
+  }
+
+  ctx.restore();
+}
+
+export function drawLayerOverlayToCanvas(
+  ctx: EffectsV2Canvas2DLike,
+  canvasW: number,
+  canvasH: number,
+  layer: EffectsLayer,
+  options?: DrawTextLayerOptions
+): void {
+  if (layer.kind === 'dynamicBanner') {
+    drawDynamicBannerOnCanvas(ctx, canvasW, canvasH, layer);
+  } else if (layer.kind === 'text') {
+    drawTextLayerOnCanvas(ctx, canvasW, canvasH, layer, options);
+  }
+}
+
+// ============================================================================
+// Subtitle Track & Partial Subtitle Patching (字幕轨 + 局部遮盖改字)
+// ============================================================================
+
+export function defaultEffectsSubtitleConfig(): EffectsSubtitleConfig {
+  return {
+    enabled: true,
+    workMode: 'addAll',
+    displayMode: 'original',
+    x: 50,
+    y: 80,
+    width: 88,
+    fontId: null,
+    fontLabel: '',
+    fontSize: 46,
+    fontBold: true,
+    fontItalic: false,
+    textColor: '#FFFFFF',
+    secondaryColor: '#FFE047',
+    secondaryScale: 0.78,
+    textAlign: 'center',
+    letterSpacing: 0.5,
+    lineHeight: 1.28,
+    strokeEnabled: true,
+    strokeColor: '#000000',
+    strokeWidth: 6,
+    shadowEnabled: true,
+    shadowColor: '#000000',
+    shadowBlur: 8,
+    bgEnabled: false,
+    bgColor: '#000000',
+    bgAlpha: 0.68,
+    bgRadius: 12,
+    bgFitText: true,
+    coverStyle: 'blur',
+    coverIntensity: 18,
+    coverColor: '#0B101A',
+    coverOpacity: 0.96,
+    coverX: 50,
+    coverY: 80,
+    coverWidth: 86,
+    coverHeight: 11
+  };
+}
+
+export function normalizeEffectsSubtitleConfig(
+  raw?: Partial<EffectsSubtitleConfig> | null
+): EffectsSubtitleConfig {
+  const base = defaultEffectsSubtitleConfig();
+  if (!raw || typeof raw !== 'object') return base;
+  const workMode: SubtitleWorkMode =
+    raw.workMode === 'patchSelected' ? 'patchSelected' : 'addAll';
+  const displayMode: SubtitleDisplayMode =
+    raw.displayMode === 'translation' || raw.displayMode === 'bilingual'
+      ? raw.displayMode
+      : 'original';
+  const coverStyle: EffectsMaskStyle =
+    raw.coverStyle === 'mosaic' || raw.coverStyle === 'solid' || raw.coverStyle === 'blur'
+      ? raw.coverStyle
+      : base.coverStyle;
+  const textAlign: 'left' | 'center' | 'right' =
+    raw.textAlign === 'left' || raw.textAlign === 'right' ? raw.textAlign : 'center';
+
+  return {
+    ...base,
+    ...raw,
+    enabled: raw.enabled !== undefined ? Boolean(raw.enabled) : base.enabled,
+    workMode,
+    displayMode,
+    textAlign,
+    coverStyle,
+    x: Math.max(5, Math.min(95, Number.isFinite(Number(raw.x)) ? Number(raw.x) : base.x)),
+    y: Math.max(5, Math.min(96, Number.isFinite(Number(raw.y)) ? Number(raw.y) : base.y)),
+    width: Math.max(
+      24,
+      Math.min(98, Number.isFinite(Number(raw.width)) ? Number(raw.width) : base.width)
+    ),
+    fontSize: Math.max(
+      18,
+      Math.min(120, Number.isFinite(Number(raw.fontSize)) ? Number(raw.fontSize) : base.fontSize)
+    ),
+    secondaryScale: Math.max(
+      0.55,
+      Math.min(
+        1.1,
+        Number.isFinite(Number(raw.secondaryScale)) ? Number(raw.secondaryScale) : base.secondaryScale
+      )
+    ),
+    letterSpacing: Math.max(
+      -4,
+      Math.min(
+        20,
+        Number.isFinite(Number(raw.letterSpacing)) ? Number(raw.letterSpacing) : base.letterSpacing
+      )
+    ),
+    lineHeight: Math.max(
+      1.0,
+      Math.min(2.2, Number.isFinite(Number(raw.lineHeight)) ? Number(raw.lineHeight) : base.lineHeight)
+    ),
+    strokeWidth: Math.max(
+      0,
+      Math.min(20, Number.isFinite(Number(raw.strokeWidth)) ? Number(raw.strokeWidth) : base.strokeWidth)
+    ),
+    shadowBlur: Math.max(
+      0,
+      Math.min(32, Number.isFinite(Number(raw.shadowBlur)) ? Number(raw.shadowBlur) : base.shadowBlur)
+    ),
+    bgAlpha: Math.max(
+      0,
+      Math.min(1, Number.isFinite(Number(raw.bgAlpha)) ? Number(raw.bgAlpha) : base.bgAlpha)
+    ),
+    bgRadius: Math.max(
+      0,
+      Math.min(40, Number.isFinite(Number(raw.bgRadius)) ? Number(raw.bgRadius) : base.bgRadius)
+    ),
+    coverIntensity: Math.max(
+      4,
+      Math.min(
+        36,
+        Number.isFinite(Number(raw.coverIntensity)) ? Number(raw.coverIntensity) : base.coverIntensity
+      )
+    ),
+    coverOpacity: Math.max(
+      0.2,
+      Math.min(
+        1,
+        Number.isFinite(Number(raw.coverOpacity)) ? Number(raw.coverOpacity) : base.coverOpacity
+      )
+    ),
+    coverX: Math.max(
+      5,
+      Math.min(95, Number.isFinite(Number(raw.coverX)) ? Number(raw.coverX) : base.coverX)
+    ),
+    coverY: Math.max(
+      5,
+      Math.min(96, Number.isFinite(Number(raw.coverY)) ? Number(raw.coverY) : base.coverY)
+    ),
+    coverWidth: Math.max(
+      10,
+      Math.min(100, Number.isFinite(Number(raw.coverWidth)) ? Number(raw.coverWidth) : base.coverWidth)
+    ),
+    coverHeight: Math.max(
+      3,
+      Math.min(45, Number.isFinite(Number(raw.coverHeight)) ? Number(raw.coverHeight) : base.coverHeight)
+    )
+  };
+}
+
+export interface BuiltinSubtitlePreset {
+  id: string;
+  name: string;
+  patch: Partial<EffectsSubtitleConfig>;
+}
+
+export const BUILTIN_SUBTITLE_PRESETS: BuiltinSubtitlePreset[] = [
+  {
+    id: 'sub:white_stroke',
+    name: '经典白字黑边',
+    patch: {
+      fontSize: 46,
+      fontBold: true,
+      textColor: '#FFFFFF',
+      secondaryColor: '#FFE047',
+      strokeEnabled: true,
+      strokeColor: '#000000',
+      strokeWidth: 6,
+      shadowEnabled: true,
+      shadowColor: '#000000',
+      shadowBlur: 8,
+      bgEnabled: false
+    }
+  },
+  {
+    id: 'sub:yellow_viral',
+    name: '爆款黄字吸睛',
+    patch: {
+      fontSize: 50,
+      fontBold: true,
+      textColor: '#FFE047',
+      secondaryColor: '#FFFFFF',
+      strokeEnabled: true,
+      strokeColor: '#000000',
+      strokeWidth: 7,
+      shadowEnabled: true,
+      shadowColor: '#000000',
+      shadowBlur: 10,
+      bgEnabled: false
+    }
+  },
+  {
+    id: 'sub:dark_pill',
+    name: '黑底清晰字幕条',
+    patch: {
+      fontSize: 42,
+      fontBold: true,
+      textColor: '#FFFFFF',
+      secondaryColor: '#38DEC2',
+      strokeEnabled: false,
+      shadowEnabled: false,
+      bgEnabled: true,
+      bgColor: '#000000',
+      bgAlpha: 0.72,
+      bgRadius: 12,
+      bgFitText: true
+    }
+  },
+  {
+    id: 'sub:bilingual_overseas',
+    name: '出海双语字幕',
+    patch: {
+      displayMode: 'bilingual',
+      fontSize: 44,
+      fontBold: true,
+      textColor: '#FFFFFF',
+      secondaryColor: '#FFE047',
+      secondaryScale: 0.78,
+      strokeEnabled: true,
+      strokeColor: '#0F172A',
+      strokeWidth: 6,
+      shadowEnabled: true,
+      shadowColor: '#000000',
+      shadowBlur: 8,
+      bgEnabled: false
+    }
+  },
+  {
+    id: 'sub:clean_patch',
+    name: '遮盖改字推荐',
+    patch: {
+      fontSize: 46,
+      fontBold: true,
+      textColor: '#FFFFFF',
+      strokeEnabled: true,
+      strokeColor: '#000000',
+      strokeWidth: 6,
+      shadowEnabled: true,
+      shadowColor: '#000000',
+      shadowBlur: 6,
+      bgEnabled: false,
+      coverStyle: 'blur',
+      coverIntensity: 20,
+      coverOpacity: 0.98
+    }
+  }
+];
+
+export function isSubtitleCueModified(cue: SubtitleCue): boolean {
+  if (cue.originalText === undefined) return true;
+  return cue.text.trim() !== cue.originalText.trim();
+}
+
+export function sortSubtitleCues(cues: ReadonlyArray<SubtitleCue>): SubtitleCue[] {
+  return [...cues].sort((a, b) => a.start - b.start || a.end - b.end);
+}
+
+export function createSubtitleCue(params: {
+  start: number;
+  end?: number;
+  maxDuration?: number;
+  text?: string;
+  translation?: string;
+  originalText?: string;
+  enabled?: boolean;
+  coverOriginal?: boolean;
+  coverBox?: SubtitleCoverBox | null;
+}): SubtitleCue {
+  const maxDur = Math.max(0.5, params.maxDuration ?? 3600);
+  const s = Math.max(0, Math.min(maxDur - 0.15, Number(params.start) || 0));
+  const rawEnd = params.end !== undefined ? Number(params.end) : s + 2.2;
+  const e = Math.max(s + 0.15, Math.min(maxDur, Number.isFinite(rawEnd) ? rawEnd : s + 2.2));
+  return {
+    id: makeID(),
+    start: Number(s.toFixed(3)),
+    end: Number(e.toFixed(3)),
+    text: params.text ?? (params.coverOriginal ? '在这里输入替换字幕' : '请输入字幕内容'),
+    translation: params.translation ?? '',
+    ...(params.originalText !== undefined ? { originalText: params.originalText } : {}),
+    enabled: params.enabled !== undefined ? Boolean(params.enabled) : true,
+    coverOriginal: Boolean(params.coverOriginal),
+    ...(params.coverBox ? { coverBox: structuredClone(params.coverBox) } : {})
+  };
+}
+
+export function applySubtitleWorkModeToCues(
+  cues: ReadonlyArray<SubtitleCue>,
+  mode: SubtitleWorkMode
+): SubtitleCue[] {
+  return cues.map((cue) => {
+    if (mode === 'addAll') {
+      return {
+        ...cue,
+        enabled: true,
+        coverOriginal: false
+      };
+    }
+    // patchSelected mode: keep only already-modified or manually created cues active, with coverOriginal on
+    const keepEnabled = isSubtitleCueModified(cue);
+    return {
+      ...cue,
+      enabled: keepEnabled,
+      coverOriginal: true
+    };
+  });
+}
+
+export function splitSubtitleCueAt(
+  cue: SubtitleCue,
+  splitTime: number,
+  minPieceSeconds = 0.15
+): { didSplit: boolean; left?: SubtitleCue; right?: SubtitleCue } {
+  if (splitTime <= cue.start + minPieceSeconds || splitTime >= cue.end - minPieceSeconds) {
+    return { didSplit: false };
+  }
+  const t = Number(splitTime.toFixed(3));
+  const ratio = (t - cue.start) / Math.max(0.05, cue.end - cue.start);
+
+  const splitStringSmart = (raw: string): [string, string] => {
+    const clean = raw.trim();
+    if (clean.length <= 2) return [clean, clean];
+    const targetIdx = Math.max(1, Math.min(clean.length - 1, Math.round(clean.length * ratio)));
+    // Look for punctuation / space near targetIdx
+    let best = -1;
+    let bestDist = Infinity;
+    for (let i = 1; i < clean.length - 1; i++) {
+      const ch = clean[i];
+      if (/[，。！？、；：,.!?;:\s]/.test(ch)) {
+        const d = Math.abs(i - targetIdx);
+        if (d < bestDist && d <= Math.max(4, Math.floor(clean.length * 0.3))) {
+          bestDist = d;
+          best = i;
+        }
+      }
+    }
+    const cut = best >= 0 ? best + 1 : targetIdx;
+    const leftText = clean.slice(0, cut).trim();
+    const rightText = clean.slice(cut).trim();
+    if (!leftText || !rightText) return [clean, clean];
+    return [leftText, rightText];
+  };
+
+  const [leftText, rightText] = splitStringSmart(cue.text);
+  const [leftTrans, rightTrans] = cue.translation?.trim()
+    ? splitStringSmart(cue.translation)
+    : ['', ''];
+
+  const left: SubtitleCue = {
+    ...cue,
+    end: t,
+    text: leftText,
+    translation: leftTrans
+  };
+  const right: SubtitleCue = {
+    ...cue,
+    id: makeID(),
+    start: t,
+    text: rightText,
+    translation: rightTrans,
+    ...(cue.coverBox ? { coverBox: structuredClone(cue.coverBox) } : {})
+  };
+  return { didSplit: true, left, right };
+}
+
+export function resolveSubtitleCoverBox(
+  cue: Pick<SubtitleCue, 'coverBox'>,
+  config: EffectsSubtitleConfig
+): SubtitleCoverBox {
+  if (cue.coverBox) {
+    return {
+      x: Math.max(5, Math.min(95, cue.coverBox.x)),
+      y: Math.max(5, Math.min(96, cue.coverBox.y)),
+      width: Math.max(10, Math.min(100, cue.coverBox.width)),
+      height: Math.max(3, Math.min(45, cue.coverBox.height))
+    };
+  }
+  return {
+    x: config.coverX,
+    y: config.coverY,
+    width: config.coverWidth,
+    height: config.coverHeight
+  };
+}
+
+export function resolveSubtitleCoverPixelRect(
+  box: SubtitleCoverBox,
+  canvasW: number,
+  canvasH: number
+): { x: number; y: number; width: number; height: number } {
+  const rawW = Math.round((Math.max(8, Math.min(100, box.width)) / 100) * canvasW);
+  const rawH = Math.round((Math.max(3, Math.min(50, box.height)) / 100) * canvasH);
+  const w = Math.max(4, Math.min(canvasW, Math.floor(rawW / 2) * 2));
+  const h = Math.max(4, Math.min(canvasH, Math.floor(rawH / 2) * 2));
+  const cx = (Math.max(0, Math.min(100, box.x)) / 100) * canvasW;
+  const cy = (Math.max(0, Math.min(100, box.y)) / 100) * canvasH;
+  const x = Math.max(0, Math.min(canvasW - w, Math.round(cx - w / 2)));
+  const y = Math.max(0, Math.min(canvasH - h, Math.round(cy - h / 2)));
+  return { x, y, width: w, height: h };
+}
+
+export function resolveCueDisplayLines(
+  cue: Pick<SubtitleCue, 'text' | 'translation'>,
+  displayMode: SubtitleDisplayMode
+): { primary: string; secondary: string } {
+  const orig = (cue.text ?? '').trim();
+  const trans = (cue.translation ?? '').trim();
+  if (displayMode === 'translation') {
+    return { primary: trans || orig, secondary: '' };
+  }
+  if (displayMode === 'bilingual') {
+    return { primary: orig || trans, secondary: orig && trans ? trans : '' };
+  }
+  return { primary: orig, secondary: '' };
+}
+
+export function getActiveSubtitleCueAtTime(
+  cues: ReadonlyArray<SubtitleCue> | null | undefined,
+  config: EffectsSubtitleConfig | null | undefined,
+  t: number
+): SubtitleCue | null {
+  if (!config?.enabled || !cues || cues.length === 0) return null;
+  let matched: SubtitleCue | null = null;
+  for (const cue of cues) {
+    if (!cue.enabled) continue;
+    if (t >= cue.start - 0.001 && t <= cue.end + 0.001) {
+      if (!matched || cue.start >= matched.start) {
+        matched = cue;
+      }
+    }
+  }
+  return matched;
+}
+
+/**
+ * Remaps Montage Clip[] + Source.segments onto the concatenated montage timeline
+ * so sending from 混剪台 → 特效台 automatically carries accurate subtitles & translations!
+ */
+export function remapMontageDialoguesToSubtitleCues(
+  clips: ReadonlyArray<Clip>,
+  sources: ReadonlyArray<Source>,
+  translationTarget?: string,
+  workMode: SubtitleWorkMode = 'addAll'
+): SubtitleCue[] {
+  const srcMap = new Map(sources.map((s) => [s.id, s]));
+  const targetCode = (translationTarget ?? '').trim();
+  const out: SubtitleCue[] = [];
+  let cursor = 0;
+
+  for (const clip of clips) {
+    const clipStart = Math.max(0, Number(clip.pick.start) || 0);
+    const clipEnd = Math.max(clipStart, Number(clip.pick.end) || clipStart);
+    const clipDur = clipEnd - clipStart;
+    if (clipDur < 0.05) continue;
+
+    const src = srcMap.get(clip.source);
+    if (src && Array.isArray(src.segments) && src.segments.length > 0) {
+      for (const seg of src.segments) {
+        const text = (seg.text ?? '').trim();
+        if (!text) continue;
+        const ovStart = Math.max(clipStart, seg.start);
+        const ovEnd = Math.min(clipEnd, seg.end);
+        if (ovEnd - ovStart < 0.12) continue;
+
+        const mappedStart = Number((cursor + (ovStart - clipStart)).toFixed(3));
+        const mappedEnd = Number((cursor + (ovEnd - clipStart)).toFixed(3));
+        const trans = targetCode ? (seg.translations?.[targetCode] ?? '').trim() : '';
+
+        out.push({
+          id: makeID(),
+          start: mappedStart,
+          end: mappedEnd,
+          text,
+          translation: trans,
+          originalText: text,
+          enabled: workMode !== 'patchSelected',
+          coverOriginal: workMode === 'patchSelected'
+        });
+      }
+    }
+    cursor += clipDur;
+  }
+
+  return sortSubtitleCues(out);
+}
+
+/**
+ * Remaps raw video ASR Dialogue[] onto an EffectsVideoItem's edited / sped-up timeline segments.
+ */
+export function remapRawDialoguesToEffectsTimeline(
+  dialogues: ReadonlyArray<Dialogue>,
+  video: Pick<EffectsVideoItem, 'duration' | 'segments'>,
+  workMode: SubtitleWorkMode = 'addAll',
+  translationTarget?: string
+): SubtitleCue[] {
+  const segments = getEffectiveVideoSegments(video);
+  const targetCode = (translationTarget ?? '').trim();
+  const out: SubtitleCue[] = [];
+  let tlCursor = 0;
+
+  for (const seg of segments) {
+    const rate = normalizePlaybackRate(seg.playbackRate);
+    const effLen = segmentEffectiveDuration(seg);
+    for (const d of dialogues) {
+      const text = (d.text ?? '').trim();
+      if (!text) continue;
+      const ovStart = Math.max(seg.start, d.start);
+      const ovEnd = Math.min(seg.end, d.end);
+      if (ovEnd - ovStart < 0.08) continue;
+
+      const mappedStart = Number((tlCursor + (ovStart - seg.start) / rate).toFixed(3));
+      const mappedEnd = Number((tlCursor + (ovEnd - seg.start) / rate).toFixed(3));
+      if (mappedEnd - mappedStart < 0.1) continue;
+
+      const trans = targetCode ? (d.translations?.[targetCode] ?? '').trim() : '';
+      out.push({
+        id: makeID(),
+        start: mappedStart,
+        end: mappedEnd,
+        text,
+        translation: trans,
+        originalText: text,
+        enabled: workMode !== 'patchSelected',
+        coverOriginal: workMode === 'patchSelected'
+      });
+    }
+    tlCursor += effLen;
+  }
+
+  return sortSubtitleCues(out);
+}
+
+// ============================================================================
+// SRT Parser & Formatter
+// ============================================================================
+
+export function formatSRTTimestamp(rawSeconds: number): string {
+  const msTotal = Math.max(0, Math.round((Number.isFinite(rawSeconds) ? rawSeconds : 0) * 1000));
+  const hours = Math.floor(msTotal / 3_600_000);
+  const mins = Math.floor((msTotal % 3_600_000) / 60_000);
+  const secs = Math.floor((msTotal % 60_000) / 1000);
+  const ms = msTotal % 1000;
+  return `${String(hours).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')},${String(ms).padStart(3, '0')}`;
+}
+
+export function parseSRTTimestamp(raw: string): number | null {
+  const m = raw
+    .trim()
+    .match(/^(?:(\d{1,2}):)?(\d{1,2}):(\d{1,2})(?:[,.](\d{1,3}))?$/);
+  if (!m) return null;
+  const h = m[1] ? Number.parseInt(m[1], 10) : 0;
+  const min = Number.parseInt(m[2], 10);
+  const sec = Number.parseInt(m[3], 10);
+  const msStr = (m[4] ?? '0').padEnd(3, '0');
+  const ms = Number.parseInt(msStr, 10);
+  if (![h, min, sec, ms].every(Number.isFinite)) return null;
+  return Number((h * 3600 + min * 60 + sec + ms / 1000).toFixed(3));
+}
+
+export function parseSRTToSubtitleCues(
+  srtText: string,
+  workMode: SubtitleWorkMode = 'addAll',
+  options?: { splitSecondLineAsTranslation?: boolean }
+): SubtitleCue[] {
+  const clean = srtText.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+  const blocks = clean.split(/\n{2,}/);
+  const cues: SubtitleCue[] = [];
+
+  for (const block of blocks) {
+    const lines = block
+      .split('\n')
+      .map((l) => l.trimEnd())
+      .filter((l) => l.trim().length > 0);
+    if (lines.length < 2) continue;
+
+    let timeLineIdx = lines.findIndex((l) => l.includes('-->'));
+    if (timeLineIdx < 0) continue;
+
+    const timeParts = lines[timeLineIdx].split('-->');
+    if (timeParts.length < 2) continue;
+    const start = parseSRTTimestamp(timeParts[0]);
+    const end = parseSRTTimestamp(timeParts[1].trim().split(/\s+/)[0]);
+    if (start == null || end == null || end <= start + 0.04) continue;
+
+    const textLines = lines
+      .slice(timeLineIdx + 1)
+      .map((l) => l.replace(/<[^>]+>/g, '').trim())
+      .filter(Boolean);
+    if (textLines.length === 0) continue;
+
+    let primaryText = textLines.join('\n');
+    let translation = '';
+    if (options?.splitSecondLineAsTranslation && textLines.length >= 2) {
+      primaryText = textLines[0];
+      translation = textLines.slice(1).join('\n');
+    }
+
+    cues.push({
+      id: makeID(),
+      start,
+      end,
+      text: primaryText,
+      translation,
+      originalText: primaryText,
+      enabled: workMode !== 'patchSelected',
+      coverOriginal: workMode === 'patchSelected'
+    });
+  }
+
+  return sortSubtitleCues(cues);
+}
+
+export function formatSubtitleCuesToSRT(
+  cues: ReadonlyArray<SubtitleCue>,
+  displayMode: SubtitleDisplayMode = 'original',
+  onlyEnabled = true
+): string {
+  const sorted = sortSubtitleCues(cues).filter((c) => (!onlyEnabled || c.enabled) && c.end > c.start + 0.04);
+  const blocks: string[] = [];
+  let seq = 1;
+
+  for (const cue of sorted) {
+    const { primary, secondary } = resolveCueDisplayLines(cue, displayMode);
+    if (!primary && !secondary) continue;
+    const body = secondary ? `${primary}\n${secondary}` : primary;
+    blocks.push(
+      `${seq++}\n${formatSRTTimestamp(cue.start)} --> ${formatSRTTimestamp(cue.end)}\n${body}`
+    );
+  }
+  return blocks.join('\n\n') + (blocks.length > 0 ? '\n' : '');
+}
+
+// ============================================================================
+// FFmpeg ffconcat Timeline Planner for O(1) Subtitle Burn-In
+// ============================================================================
+
+export interface SubtitleConcatSegment {
+  kind: 'empty' | 'cue';
+  cue?: SubtitleCue;
+  start: number;
+  end: number;
+  duration: number;
+}
+
+export function buildSubtitleConcatTimeline(
+  cues: ReadonlyArray<SubtitleCue>,
+  config: EffectsSubtitleConfig,
+  totalDuration: number
+): SubtitleConcatSegment[] {
+  const total = Math.max(0.05, Number(totalDuration) || 0.05);
+  const active = sortSubtitleCues(cues)
+    .filter((c) => {
+      if (!c.enabled) return false;
+      const lines = resolveCueDisplayLines(c, config.displayMode);
+      return Boolean(lines.primary || lines.secondary);
+    })
+    .map((c) => ({
+      cue: c,
+      start: Math.max(0, Math.min(total, c.start)),
+      end: Math.max(0, Math.min(total, c.end))
+    }))
+    .filter((entry) => entry.end - entry.start >= 0.02);
+
+  if (active.length === 0) return [];
+
+  // Resolve any minor overlaps deterministically so intervals are strictly non-overlapping
+  const normalized: Array<{ cue: SubtitleCue; start: number; end: number }> = [];
+  for (let i = 0; i < active.length; i++) {
+    const cur = active[i];
+    const nextStart = i + 1 < active.length ? active[i + 1].start : total;
+    const clippedEnd = Math.min(cur.end, Math.max(cur.start, nextStart));
+    if (clippedEnd - cur.start >= 0.02) {
+      normalized.push({ cue: cur.cue, start: cur.start, end: clippedEnd });
+    }
+  }
+
+  if (normalized.length === 0) return [];
+
+  const timeline: SubtitleConcatSegment[] = [];
+  let cursor = 0;
+  for (const item of normalized) {
+    if (item.start - cursor >= 0.015) {
+      timeline.push({
+        kind: 'empty',
+        start: Number(cursor.toFixed(3)),
+        end: Number(item.start.toFixed(3)),
+        duration: Number((item.start - cursor).toFixed(3))
+      });
+    }
+    const segStart = Math.max(cursor, item.start);
+    const segDur = Math.max(0.02, item.end - segStart);
+    timeline.push({
+      kind: 'cue',
+      cue: item.cue,
+      start: Number(segStart.toFixed(3)),
+      end: Number((segStart + segDur).toFixed(3)),
+      duration: Number(segDur.toFixed(3))
+    });
+    cursor = segStart + segDur;
+  }
+
+  if (total - cursor >= 0.015) {
+    timeline.push({
+      kind: 'empty',
+      start: Number(cursor.toFixed(3)),
+      end: Number(total.toFixed(3)),
+      duration: Number((total - cursor).toFixed(3))
+    });
+  }
+
+  return timeline;
+}
+
+// ============================================================================
+// Shared Canvas2D Subtitle Renderer (Preview Stage + Offline Export PNG Bridge)
+// ============================================================================
+
+export function drawSubtitleCueOnCanvas(
+  ctx: EffectsV2Canvas2DLike,
+  canvasW: number,
+  canvasH: number,
+  cue: SubtitleCue,
+  config: EffectsSubtitleConfig,
+  options?: {
+    availableFonts?: ReadonlyArray<Pick<EffectsFontItem, 'id' | 'cssFamily'>>;
+  }
+): {
+  textBounds: { x: number; y: number; width: number; height: number } | null;
+} {
+  const { primary, secondary } = resolveCueDisplayLines(cue, config.displayMode);
+  if (!primary && !secondary) {
+    return { textBounds: null };
+  }
+
+  const scaleRatio = canvasW / 1080;
+  const maxBoxW = Math.max(60, Math.round((Math.max(24, Math.min(98, config.width)) / 100) * canvasW));
+  const centerX = (Math.max(5, Math.min(95, config.x)) / 100) * canvasW;
+  const yPct = cue.yOverride != null ? Math.max(5, Math.min(96, cue.yOverride)) : config.y;
+  const centerY = (Math.max(5, Math.min(96, yPct)) / 100) * canvasH;
+
+  const { cssStack } = resolveTextFontStack(
+    { fontId: config.fontId ?? null },
+    options?.availableFonts
+  );
+  const fontStyle = config.fontItalic ? 'italic' : 'normal';
+  const fontWeight = config.fontBold ? 800 : 500;
+  const primaryFontSize = Math.max(12, Math.round(config.fontSize * scaleRatio));
+  const secondaryFontSize = Math.max(
+    10,
+    Math.round(primaryFontSize * Math.max(0.55, Math.min(1.1, config.secondaryScale)))
+  );
+  const letterSpacingPx = config.letterSpacing * scaleRatio;
+  const secondaryLetterSpacingPx = letterSpacingPx * 0.75;
+  const lineHeightMult = Math.max(1.0, Math.min(2.2, config.lineHeight));
+
+  const primaryFontCSS = `${fontStyle} ${fontWeight} ${primaryFontSize}px ${cssStack}`;
+  const secondaryFontCSS = `${fontStyle} ${Math.max(500, fontWeight - 100)} ${secondaryFontSize}px ${cssStack}`;
+
+  const pillPadX = Math.max(10, Math.round(primaryFontSize * 0.45));
+  const pillPadY = Math.max(6, Math.round(primaryFontSize * 0.26));
+  const maxWrapW = Math.max(48, maxBoxW - pillPadX * 2);
+
+  ctx.save();
+
+  ctx.font = primaryFontCSS;
+  const primaryLines = primary ? wrapTextLines(ctx, primary, maxWrapW, letterSpacingPx) : [];
+  const primaryLineH = Math.max(primaryFontSize, Math.round(primaryFontSize * lineHeightMult));
+
+  ctx.font = secondaryFontCSS;
+  const secondaryLines = secondary
+    ? wrapTextLines(ctx, secondary, maxWrapW, secondaryLetterSpacingPx)
+    : [];
+  const secondaryLineH = Math.max(secondaryFontSize, Math.round(secondaryFontSize * lineHeightMult));
+
+  const gapBetweenGroups =
+    primaryLines.length > 0 && secondaryLines.length > 0
+      ? Math.max(4, Math.round(primaryFontSize * 0.16))
+      : 0;
+
+  let maxLineW = 0;
+  ctx.font = primaryFontCSS;
+  for (const line of primaryLines) {
+    maxLineW = Math.max(maxLineW, measureTextWidthWithSpacing(ctx, line, letterSpacingPx));
+  }
+  ctx.font = secondaryFontCSS;
+  for (const line of secondaryLines) {
+    maxLineW = Math.max(maxLineW, measureTextWidthWithSpacing(ctx, line, secondaryLetterSpacingPx));
+  }
+  maxLineW = Math.max(maxLineW, primaryFontSize * 1.4);
+
+  const totalTextH =
+    primaryLines.length * primaryLineH + gapBetweenGroups + secondaryLines.length * secondaryLineH;
+  const bgW = config.bgFitText
+    ? Math.min(canvasW - 12, Math.round(maxLineW + pillPadX * 2))
+    : maxBoxW;
+  const bgH = Math.round(totalTextH + pillPadY * 2);
+
+  const align = config.textAlign ?? 'center';
+  const boxLeft = Math.round(centerX - maxBoxW / 2);
+  const bgX =
+    align === 'left'
+      ? boxLeft
+      : align === 'right'
+        ? boxLeft + maxBoxW - bgW
+        : Math.round(centerX - bgW / 2);
+  const bgY = Math.round(centerY - bgH / 2);
+
+  const anchorX =
+    align === 'left'
+      ? bgX + pillPadX
+      : align === 'right'
+        ? bgX + bgW - pillPadX
+        : bgX + bgW / 2;
+
+  ctx.globalAlpha = 1;
+
+  // 1. Optional Background Pill
+  const bgAlpha = Math.max(0, Math.min(1, config.bgAlpha));
+  if (config.bgEnabled && bgAlpha > 0.01) {
+    const radius = Math.max(0, Math.min(48, config.bgRadius)) * scaleRatio;
+    drawRoundedRectPath(ctx, bgX, bgY, bgW, bgH, radius);
+    const [r, g, b] = parseHexToRGB(config.bgColor, [0, 0, 0]);
+    ctx.shadowColor = 'transparent';
+    ctx.shadowBlur = 0;
+    ctx.shadowOffsetY = 0;
+    ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${bgAlpha})`;
+    ctx.fill();
+  }
+
+  // 2. Stroke & Shadow Setup
+  const strokeWidthPx = config.strokeEnabled
+    ? Math.max(0, Math.min(24, config.strokeWidth)) * scaleRatio
+    : 0;
+  const hasStroke = Boolean(config.strokeEnabled && strokeWidthPx > 0.25 && ctx.strokeText);
+  const shadowBlurPx = config.shadowEnabled
+    ? Math.max(0, Math.round(config.shadowBlur * scaleRatio))
+    : 0;
+  const [sr, sg, sb] = parseHexToRGB(config.shadowColor, [0, 0, 0]);
+  const shadowColorStr = config.shadowEnabled ? `rgba(${sr}, ${sg}, ${sb}, 0.82)` : 'transparent';
+  const shadowOffY = config.shadowEnabled ? Math.max(1, Math.round(shadowBlurPx * 0.28)) : 0;
+
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = align;
+
+  const drawTextGroup = (
+    lines: string[],
+    fontCSS: string,
+    fillColor: string,
+    lineH: number,
+    startY: number,
+    spacingPx: number,
+    strokeScale: number
+  ) => {
+    if (lines.length === 0) return;
+    ctx.font = fontCSS;
+    if (hasStroke) {
+      ctx.strokeStyle = config.strokeColor || '#000000';
+      ctx.lineWidth = strokeWidthPx * 2 * strokeScale;
+      if ('lineJoin' in ctx) ctx.lineJoin = 'round';
+      if ('miterLimit' in ctx) ctx.miterLimit = 2;
+      ctx.shadowColor = shadowColorStr;
+      ctx.shadowBlur = shadowBlurPx;
+      ctx.shadowOffsetY = shadowOffY;
+      for (let i = 0; i < lines.length; i++) {
+        renderLineWithSpacing(
+          ctx,
+          'stroke',
+          lines[i],
+          anchorX,
+          startY + i * lineH,
+          align,
+          spacingPx
+        );
+      }
+    }
+    ctx.fillStyle = fillColor;
+    if (hasStroke) {
+      ctx.shadowColor = 'transparent';
+      ctx.shadowBlur = 0;
+      ctx.shadowOffsetY = 0;
+    } else {
+      ctx.shadowColor = shadowColorStr;
+      ctx.shadowBlur = shadowBlurPx;
+      ctx.shadowOffsetY = shadowOffY;
+    }
+    for (let i = 0; i < lines.length; i++) {
+      renderLineWithSpacing(
+        ctx,
+        'fill',
+        lines[i],
+        anchorX,
+        startY + i * lineH,
+        align,
+        spacingPx
+      );
+    }
+  };
+
+  let curY = bgY + pillPadY;
+  if (primaryLines.length > 0) {
+    drawTextGroup(
+      primaryLines,
+      primaryFontCSS,
+      config.textColor || '#FFFFFF',
+      primaryLineH,
+      curY + primaryLineH / 2,
+      letterSpacingPx,
+      1.0
+    );
+    curY += primaryLines.length * primaryLineH + gapBetweenGroups;
+  }
+
+  if (secondaryLines.length > 0) {
+    drawTextGroup(
+      secondaryLines,
+      secondaryFontCSS,
+      config.secondaryColor || '#FFE047',
+      secondaryLineH,
+      curY + secondaryLineH / 2,
+      secondaryLetterSpacingPx,
+      0.82
+    );
+  }
+
+  ctx.restore();
+
+  return {
+    textBounds: { x: bgX, y: bgY, width: bgW, height: bgH }
+  };
+}

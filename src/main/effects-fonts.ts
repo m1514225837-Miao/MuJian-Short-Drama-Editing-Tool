@@ -1,0 +1,518 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import type { EffectsFontItem, EffectsFontsSnapshot } from '../shared/types';
+import { fontCssFamilyForId } from '../shared/effects-v2';
+import { moveToTrashOrDelete, uniqueDestinationPath } from './media-library-fs';
+
+export const FONTS_FOLDER_NAME = '字体';
+export const PORTABLE_FONTS_META_FILENAME = '.dramacut-fonts.json';
+export const SUPPORTED_FONT_EXTS = new Set(['ttf', 'otf', 'woff', 'woff2']);
+
+interface PortableFontsMeta {
+  version: 1;
+  updatedAt: number;
+  customNames: Record<string, string>;
+}
+
+interface ParsedNameCacheEntry {
+  size: number;
+  mtimeMs: number;
+  detectedName: string;
+}
+
+const parsedNameCache = new Map<string, ParsedNameCacheEntry>();
+
+function safeRealpath(target: string): string {
+  try {
+    return fs.realpathSync(target);
+  } catch {
+    return path.resolve(target);
+  }
+}
+
+function toPosixRelative(from: string, to: string): string {
+  return path.relative(from, to).split(path.sep).join('/');
+}
+
+function naturalCompare(a: string, b: string): number {
+  return a.localeCompare(b, 'zh-Hans-CN', { numeric: true, sensitivity: 'base' });
+}
+
+export function fontsRootPath(mediaLibraryRoot: string): string {
+  return path.join(path.resolve(mediaLibraryRoot), FONTS_FOLDER_NAME);
+}
+
+export function ensureFontsFolder(mediaLibraryRoot: string): string {
+  const dir = fontsRootPath(mediaLibraryRoot);
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+export function isSupportedFontExtension(extWithOrWithoutDot: string): boolean {
+  const ext = extWithOrWithoutDot.replace(/^\./, '').trim().toLowerCase();
+  return SUPPORTED_FONT_EXTS.has(ext);
+}
+
+// ============================================================================
+// Zero-Dependency OpenType / TrueType / WOFF Embedded `name` Table Parser
+// ============================================================================
+
+function decodeUTF16BE(buf: Buffer): string {
+  const len = Math.floor(buf.length / 2);
+  let out = '';
+  for (let i = 0; i < len; i++) {
+    const code = buf.readUInt16BE(i * 2);
+    if (code !== 0) out += String.fromCharCode(code);
+  }
+  return out;
+}
+
+function cleanFontNameCandidate(raw: string): string {
+  // Strip control characters and collapse runs of whitespace
+  const cleaned = raw
+    .replace(/[\u0000-\u001F\u007F]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned || cleaned.length > 120) return '';
+  return cleaned;
+}
+
+function extractNameTableBytes(buf: Buffer): Buffer | null {
+  if (buf.length < 12) return null;
+  const sig = buf.readUInt32BE(0);
+
+  // Uncompressed SFNT: TrueType (0x00010000), OpenType CFF ('OTTO'), Apple TrueType ('true')
+  if (sig === 0x00010000 || sig === 0x4f54544f || sig === 0x74727565) {
+    const numTables = buf.readUInt16BE(4);
+    if (numTables === 0 || numTables > 128) return null;
+    if (12 + numTables * 16 > buf.length) return null;
+    for (let i = 0; i < numTables; i++) {
+      const entryOff = 12 + i * 16;
+      const tag = buf.toString('ascii', entryOff, entryOff + 4);
+      if (tag === 'name') {
+        const offset = buf.readUInt32BE(entryOff + 8);
+        const length = buf.readUInt32BE(entryOff + 12);
+        if (length > 6 && offset + length <= buf.length) {
+          return buf.subarray(offset, offset + length);
+        }
+        return null;
+      }
+    }
+    return null;
+  }
+
+  // WOFF 1.0 ('wOFF' = 0x774F4646)
+  if (sig === 0x774f4646 && buf.length >= 44) {
+    const numTables = buf.readUInt16BE(12);
+    if (numTables === 0 || numTables > 128) return null;
+    if (44 + numTables * 20 > buf.length) return null;
+    for (let i = 0; i < numTables; i++) {
+      const entryOff = 44 + i * 20;
+      const tag = buf.toString('ascii', entryOff, entryOff + 4);
+      if (tag === 'name') {
+        const offset = buf.readUInt32BE(entryOff + 4);
+        const compLength = buf.readUInt32BE(entryOff + 8);
+        const origLength = buf.readUInt32BE(entryOff + 12);
+        if (compLength === 0 || offset + compLength > buf.length) return null;
+        const rawSlice = buf.subarray(offset, offset + compLength);
+        if (compLength < origLength) {
+          try {
+            return zlib.inflateSync(rawSlice);
+          } catch {
+            return null;
+          }
+        }
+        return rawSlice;
+      }
+    }
+  }
+
+  return null;
+}
+
+const CHINESE_WIN_LANG_IDS = new Set([0x0804, 0x1004, 0x0404, 0x0c04, 0x1404]);
+const SIMPLIFIED_CHINESE_WIN_LANG_IDS = new Set([0x0804, 0x1004]);
+
+export function parseEmbeddedFontNameFromBuffer(buf: Buffer): string | null {
+  const nameTable = extractNameTableBytes(buf);
+  if (!nameTable || nameTable.length < 6) return null;
+
+  const count = nameTable.readUInt16BE(2);
+  const stringOffset = nameTable.readUInt16BE(4);
+  if (count === 0 || 6 + count * 12 > nameTable.length || stringOffset > nameTable.length) {
+    return null;
+  }
+
+  let bestScore = -1;
+  let bestName = '';
+
+  for (let i = 0; i < count; i++) {
+    const recOff = 6 + i * 12;
+    const platformID = nameTable.readUInt16BE(recOff);
+    const encodingID = nameTable.readUInt16BE(recOff + 2);
+    const languageID = nameTable.readUInt16BE(recOff + 4);
+    const nameID = nameTable.readUInt16BE(recOff + 6);
+    const length = nameTable.readUInt16BE(recOff + 8);
+    const offset = nameTable.readUInt16BE(recOff + 10);
+
+    // Interested in Full Font Name (4), Typographic Family (16), and Family Name (1)
+    if (nameID !== 4 && nameID !== 16 && nameID !== 1) continue;
+    const strStart = stringOffset + offset;
+    const strEnd = strStart + length;
+    if (length === 0 || strEnd > nameTable.length) continue;
+
+    let decoded = '';
+    if (platformID === 3 || platformID === 0) {
+      decoded = decodeUTF16BE(nameTable.subarray(strStart, strEnd));
+    } else if (platformID === 1 && encodingID === 0) {
+      decoded = nameTable.subarray(strStart, strEnd).toString('latin1');
+    } else {
+      continue;
+    }
+
+    const clean = cleanFontNameCandidate(decoded);
+    if (!clean) continue;
+
+    // Score language & nameID priority: Simplified Chinese > Traditional Chinese > Contains CJK > English > Other
+    let langScore = 10;
+    if (platformID === 3 && SIMPLIFIED_CHINESE_WIN_LANG_IDS.has(languageID)) {
+      langScore = 100;
+    } else if (platformID === 3 && CHINESE_WIN_LANG_IDS.has(languageID)) {
+      langScore = 90;
+    } else if (/[\u4E00-\u9FFF]/.test(clean)) {
+      langScore = 80;
+    } else if (platformID === 3 && languageID === 0x0409) {
+      langScore = 50;
+    } else if (platformID === 0) {
+      langScore = 40;
+    } else if (platformID === 1 && languageID === 0) {
+      langScore = 30;
+    }
+
+    const idScore = nameID === 4 ? 9 : nameID === 16 ? 6 : 4;
+    const score = langScore * 10 + idScore;
+    if (score > bestScore) {
+      bestScore = score;
+      bestName = clean;
+    }
+  }
+
+  return bestName || null;
+}
+
+export function detectFontDisplayName(filePath: string, stat?: fs.Stats): string {
+  const fallback = path.basename(filePath, path.extname(filePath)).trim() || path.basename(filePath);
+  try {
+    const st = stat ?? fs.statSync(filePath);
+    const cached = parsedNameCache.get(filePath);
+    if (cached && cached.size === st.size && Math.abs(cached.mtimeMs - st.mtimeMs) < 1) {
+      return cached.detectedName;
+    }
+    const ext = path.extname(filePath).slice(1).toLowerCase();
+    let detected = fallback;
+    if (ext === 'ttf' || ext === 'otf' || ext === 'woff') {
+      // Limit read size defensively to 64MB (commercial CJK fonts are typically 2-25MB)
+      if (st.size > 16 && st.size <= 64 * 1024 * 1024) {
+        const buf = fs.readFileSync(filePath);
+        const parsed = parseEmbeddedFontNameFromBuffer(buf);
+        if (parsed) detected = parsed;
+      }
+    }
+    parsedNameCache.set(filePath, {
+      size: st.size,
+      mtimeMs: st.mtimeMs,
+      detectedName: detected
+    });
+    return detected;
+  } catch {
+    return fallback;
+  }
+}
+
+// ============================================================================
+// Portable Font Aliases Metadata (.dramacut-fonts.json inside 幕剪素材库/字体)
+// ============================================================================
+
+function fontsMetaFilePath(fontsDir: string): string {
+  return path.join(fontsDir, PORTABLE_FONTS_META_FILENAME);
+}
+
+export function loadPortableFontsMeta(mediaLibraryRoot: string): Record<string, string> {
+  try {
+    const dir = fontsRootPath(mediaLibraryRoot);
+    const target = fontsMetaFilePath(dir);
+    if (!fs.existsSync(target) || !fs.statSync(target).isFile()) return {};
+    const raw = JSON.parse(fs.readFileSync(target, 'utf8')) as Partial<PortableFontsMeta>;
+    const out: Record<string, string> = {};
+    if (raw.customNames && typeof raw.customNames === 'object') {
+      for (const [k, v] of Object.entries(raw.customNames)) {
+        const cleanK = String(k).trim();
+        const cleanV = String(v ?? '').trim();
+        if (cleanK && cleanV) out[cleanK] = cleanV;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function savePortableFontsMeta(
+  mediaLibraryRoot: string,
+  customNames: Record<string, string>
+): boolean {
+  try {
+    const dir = ensureFontsFolder(mediaLibraryRoot);
+    const target = fontsMetaFilePath(dir);
+    const tmp = path.join(dir, `.dramacut-fonts.${crypto.randomUUID()}.tmp`);
+    const cleaned: Record<string, string> = {};
+    for (const [k, v] of Object.entries(customNames)) {
+      const ck = k.trim();
+      const cv = v.trim();
+      if (ck && cv) cleaned[ck] = cv;
+    }
+    const payload: PortableFontsMeta = {
+      version: 1,
+      updatedAt: Date.now(),
+      customNames: cleaned
+    };
+    fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf8');
+    fs.renameSync(tmp, target);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// ============================================================================
+// Scan, Import, Rename Alias & Trash Operations
+// ============================================================================
+
+export function scanEffectsFonts(mediaLibraryRoot: string): EffectsFontsSnapshot {
+  const rawRoot = fontsRootPath(mediaLibraryRoot);
+  const resolvedRoot = safeRealpath(rawRoot);
+  if (!fs.existsSync(resolvedRoot) || !fs.statSync(resolvedRoot).isDirectory()) {
+    return {
+      rootPath: resolvedRoot,
+      rootExists: false,
+      fonts: []
+    };
+  }
+
+  const customNames = loadPortableFontsMeta(mediaLibraryRoot);
+  const fonts: EffectsFontItem[] = [];
+  const maxFonts = 500;
+
+  function walk(dirPath: string, depth: number): void {
+    if (depth > 4 || fonts.length >= maxFonts) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.name.startsWith('.')) continue;
+      const fullPath = path.join(dirPath, entry.name);
+      if (entry.isDirectory()) {
+        walk(fullPath, depth + 1);
+      } else if (entry.isFile()) {
+        if (fonts.length >= maxFonts) return;
+        const ext = path.extname(entry.name).slice(1).toLowerCase();
+        if (!SUPPORTED_FONT_EXTS.has(ext)) continue;
+        const stdPath = safeRealpath(fullPath);
+        let stat: fs.Stats;
+        try {
+          stat = fs.statSync(stdPath);
+        } catch {
+          continue;
+        }
+        const relId = toPosixRelative(resolvedRoot, stdPath);
+        const detectedName = detectFontDisplayName(stdPath, stat);
+        const customName = customNames[relId]?.trim() || undefined;
+        fonts.push({
+          id: relId,
+          path: stdPath,
+          fileName: entry.name,
+          fileExtension: ext,
+          detectedName,
+          displayName: customName || detectedName,
+          customName,
+          cssFamily: fontCssFamilyForId(relId),
+          fileSizeBytes: stat.size,
+          modifiedAt: stat.mtimeMs
+        });
+      }
+    }
+  }
+
+  walk(resolvedRoot, 0);
+  fonts.sort((a, b) => naturalCompare(a.displayName, b.displayName));
+
+  return {
+    rootPath: resolvedRoot,
+    rootExists: true,
+    fonts
+  };
+}
+
+function sha256File(filePath: string): string {
+  const h = crypto.createHash('sha256');
+  h.update(fs.readFileSync(filePath));
+  return h.digest('hex');
+}
+
+export interface ImportFontsResult {
+  importedCount: number;
+  duplicateCount: number;
+  unsupportedFiles: Array<{ name: string; ext: string }>;
+  importedFontIds: string[];
+}
+
+export function importFontsToLibrary(
+  sourcePaths: string[],
+  mediaLibraryRoot: string
+): ImportFontsResult {
+  const dir = ensureFontsFolder(mediaLibraryRoot);
+  const stdDir = safeRealpath(dir);
+
+  let importedCount = 0;
+  let duplicateCount = 0;
+  const unsupportedFiles: Array<{ name: string; ext: string }> = [];
+  const importedFontIds: string[] = [];
+
+  const placeFontFile = (srcFile: string): void => {
+    const stdSrc = safeRealpath(srcFile);
+    const fileName = path.basename(stdSrc);
+    const ext = path.extname(fileName).slice(1).toLowerCase();
+    if (!SUPPORTED_FONT_EXTS.has(ext)) {
+      unsupportedFiles.push({ name: fileName, ext: ext || '无后缀' });
+      return;
+    }
+
+    // Already inside the fonts library directory
+    const relCheck = toPosixRelative(stdDir, stdSrc);
+    if (relCheck && !relCheck.startsWith('..') && !path.isAbsolute(relCheck)) {
+      duplicateCount += 1;
+      importedFontIds.push(relCheck);
+      return;
+    }
+
+    // Check if an identical file with the same name already exists in root of fonts dir
+    const sameNameDest = path.join(stdDir, fileName);
+    if (fs.existsSync(sameNameDest)) {
+      try {
+        const stSrc = fs.statSync(stdSrc);
+        const stDst = fs.statSync(sameNameDest);
+        if (stSrc.size === stDst.size && sha256File(stdSrc) === sha256File(sameNameDest)) {
+          duplicateCount += 1;
+          importedFontIds.push(toPosixRelative(stdDir, safeRealpath(sameNameDest)));
+          return;
+        }
+      } catch {
+        // fall through to copy with unique name
+      }
+    }
+
+    const dest = uniqueDestinationPath(stdDir, fileName);
+    fs.copyFileSync(stdSrc, dest);
+    importedCount += 1;
+    importedFontIds.push(toPosixRelative(stdDir, safeRealpath(dest)));
+  };
+
+  const walkSourceDir = (srcDir: string, depth: number): void => {
+    if (depth > 5) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(srcDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.name.startsWith('.')) continue;
+      const full = path.join(srcDir, entry.name);
+      if (entry.isDirectory()) {
+        walkSourceDir(full, depth + 1);
+      } else if (entry.isFile()) {
+        const ext = path.extname(entry.name).slice(1).toLowerCase();
+        // When walking a folder, ignore unrelated non-font docs like README.txt/.jpg,
+        // but still surface .ttc/.otc/.dfont/.eot as unsupported font formats
+        if (
+          SUPPORTED_FONT_EXTS.has(ext) ||
+          ext === 'ttc' ||
+          ext === 'otc' ||
+          ext === 'dfont' ||
+          ext === 'eot'
+        ) {
+          placeFontFile(full);
+        }
+      }
+    }
+  };
+
+  for (const rawPath of sourcePaths) {
+    if (!rawPath || !fs.existsSync(rawPath)) continue;
+    let st: fs.Stats;
+    try {
+      st = fs.statSync(rawPath);
+    } catch {
+      continue;
+    }
+    if (st.isDirectory()) {
+      walkSourceDir(rawPath, 0);
+    } else if (st.isFile()) {
+      placeFontFile(rawPath);
+    }
+  }
+
+  return {
+    importedCount,
+    duplicateCount,
+    unsupportedFiles,
+    importedFontIds
+  };
+}
+
+export function renameEffectsFontAlias(
+  mediaLibraryRoot: string,
+  fontId: string,
+  newName: string
+): { displayName: string } {
+  const cleanId = fontId.trim();
+  if (!cleanId) throw new Error('字体标识不能为空。');
+  const snapshot = scanEffectsFonts(mediaLibraryRoot);
+  const target = snapshot.fonts.find((f) => f.id === cleanId);
+  if (!target) throw new Error('未找到指定的字体文件。');
+
+  const trimmed = newName.trim();
+  const customNames = loadPortableFontsMeta(mediaLibraryRoot);
+  if (!trimmed || trimmed === target.detectedName) {
+    delete customNames[cleanId];
+  } else {
+    customNames[cleanId] = trimmed;
+  }
+  savePortableFontsMeta(mediaLibraryRoot, customNames);
+  return { displayName: customNames[cleanId] || target.detectedName };
+}
+
+export async function trashEffectsFont(
+  mediaLibraryRoot: string,
+  fontId: string
+): Promise<{ deletedDisplayName: string }> {
+  const cleanId = fontId.trim();
+  if (!cleanId) throw new Error('字体标识不能为空。');
+  const snapshot = scanEffectsFonts(mediaLibraryRoot);
+  const target = snapshot.fonts.find((f) => f.id === cleanId);
+  if (!target) throw new Error('未找到指定的字体文件。');
+
+  await moveToTrashOrDelete(target.path);
+  parsedNameCache.delete(target.path);
+  const customNames = loadPortableFontsMeta(mediaLibraryRoot);
+  if (Object.prototype.hasOwnProperty.call(customNames, cleanId)) {
+    delete customNames[cleanId];
+    savePortableFontsMeta(mediaLibraryRoot, customNames);
+  }
+  return { deletedDisplayName: target.displayName };
+}

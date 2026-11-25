@@ -1,0 +1,36 @@
+# Dependencies
+node_modules/
+
+# Build & packaging outputs
+out/
+dist/
+release/
+*.tsbuildinfo
+
+# Platform-specific runtime binaries (populated by setup:assets / fetch:runtime)
+resources/runtime/*/*
+!resources/runtime/*/.gitkeep
+
+# Test & coverage outputs
+coverage/
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Environment & local secrets
+.env
+.env.local
+.env.*.local
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo

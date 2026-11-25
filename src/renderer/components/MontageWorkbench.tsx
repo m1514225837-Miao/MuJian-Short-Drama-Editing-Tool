@@ -1,0 +1,2606 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  CheckSquare,
+  Download,
+  Film,
+  FolderOpen,
+  History,
+  Languages,
+  Loader2,
+  Maximize2,
+  Minimize2,
+  Pause,
+  Play,
+  Plus,
+  RefreshCw,
+  Scissors,
+  Search,
+  Sparkles,
+  Square,
+  Trash2,
+  Wand2,
+  X
+} from 'lucide-react';
+import {
+  CANDIDATE_SCOPE_MODES,
+  CUT_STYLES,
+  EXPORT_RESOLUTIONS,
+  NARRATIVE_ROLE_LABELS,
+  type Clip,
+  type ExportResolution,
+  type Source
+} from '@shared/types';
+import { clock, getPalette, modShortcutLabel, resolveIsDark, roleColor } from '@shared/theme';
+import {
+  buildMontageBatchFolderName,
+  buildMontageExportStem,
+  getModuleExportDirPreview,
+  joinDisplayPath,
+  sanitizeNameSegment
+} from '@shared/export-naming';
+import {
+  LayoutMetrics,
+  SourceLanguageHelper,
+  TranslationTarget
+} from '@shared/episode-parser';
+import { candidateDuration, clipLength, projectDuration } from '@shared/montage-engine';
+import {
+  getCheckedSourceIDs,
+  getCurrentProject,
+  runStudioAction,
+  useStudioStore
+} from '../store/useStudioStore';
+import {
+  HorizontalSplitHandle,
+  StageEdgeHandle,
+  VerticalSplitHandle,
+  loadSplitNum,
+  saveSplitNum,
+  useElementSize
+} from './SplitHandles';
+import { SequencePlayer, type SequenceSegment } from './SequencePlayer';
+
+function isSourceAnalyzed(src: Source): boolean {
+  return (
+    src.segments.length > 0 ||
+    (src.highlights?.length ?? 0) > 0 ||
+    src.through > 0 ||
+    src.visualThrough > 0
+  );
+}
+
+export const MontageWorkbench: React.FC = () => {
+  const snapshot = useStudioStore((s) => s.snapshot);
+  const systemPrefersDark = useStudioStore((s) => s.systemPrefersDark);
+  const focusSourceID = useStudioStore((s) => s.focusSourceID);
+  const setFocusSourceID = useStudioStore((s) => s.setFocusSourceID);
+  const checkedSourceMap = useStudioStore((s) => s.checkedSourceMap);
+  const setSourceChecked = useStudioStore((s) => s.setSourceChecked);
+  const setAllSourcesChecked = useStudioStore((s) => s.setAllSourcesChecked);
+  const clearCheckedSources = useStudioStore((s) => s.clearCheckedSources);
+  const activeTimelineClipID = useStudioStore((s) => s.activeTimelineClipID);
+  const setActiveTimelineClipID = useStudioStore((s) => s.setActiveTimelineClipID);
+
+  const montagePlayback = useStudioStore((s) => s.montagePlayback);
+  const playSourceRange = useStudioStore((s) => s.playSourceRange);
+  const playTimelineFromIndex = useStudioStore((s) => s.playTimelineFromIndex);
+  const setMontagePlaying = useStudioStore((s) => s.setMontagePlaying);
+  const setMontagePlayhead = useStudioStore((s) => s.setMontagePlayhead);
+
+  const setShowAnalysisModal = useStudioStore((s) => s.setShowAnalysisModal);
+  const showBatchExportModal = useStudioStore((s) => s.showBatchExportModal);
+  const setShowBatchExportModal = useStudioStore((s) => s.setShowBatchExportModal);
+  const setTrimTarget = useStudioStore((s) => s.setTrimTarget);
+  const editEpisodeSourceID = useStudioStore((s) => s.editEpisodeSourceID);
+  const setEditEpisodeSourceID = useStudioStore((s) => s.setEditEpisodeSourceID);
+  const setActiveModule = useStudioStore((s) => s.setActiveModule);
+
+  const project = getCurrentProject(snapshot);
+  const isDark = resolveIsDark(snapshot?.displaySettings.appearance ?? '黑夜模式', systemPrefersDark);
+  const palette = getPalette(isDark);
+  const locked = snapshot?.locked ?? false;
+  const taskQueue = snapshot?.taskQueue ?? [];
+  const directingJobIndex = project
+    ? taskQueue.findIndex((j) => j.projectID === project.id && j.payload.kind === 'directMontage')
+    : -1;
+  const directingJob = directingJobIndex >= 0 ? taskQueue[directingJobIndex] : null;
+  const isProjectDirecting = directingJob !== null;
+  const isDirectingRunning = directingJobIndex === 0;
+  const isProjectAnalyzing = project
+    ? taskQueue.some((j) => j.projectID === project.id && j.payload.kind === 'analyze')
+    : false;
+
+  // Layout split dimensions (defaults: 280 / 350 / 265 / 330)
+  const [bodyRef, bodySize] = useElementSize<HTMLDivElement>();
+  const [stageRef, stageSize] = useElementSize<HTMLDivElement>();
+
+  const [winSize, setWinSize] = useState({
+    w: typeof window !== 'undefined' ? window.innerWidth : 1360,
+    h: typeof window !== 'undefined' ? window.innerHeight : 840
+  });
+  const [leftW, setLeftW] = useState(() => loadSplitNum('montageLeftWidth', 280));
+  const [rightW, setRightW] = useState(() => loadSplitNum('montageRightWidth', 350));
+  const [leftUpperH, setLeftUpperH] = useState(() => loadSplitNum('montageLeftUpperHeight', 265));
+  const [rightUpperH, setRightUpperH] = useState(() => loadSplitNum('montageRightUpperHeight', 330));
+
+  const dragAnchorRef = useRef({ left: 280, right: 350, leftUpper: 265, rightUpper: 330 });
+  const latestSplitRef = useRef({ left: leftW, right: rightW, leftUpper: leftUpperH, rightUpper: rightUpperH });
+
+  useEffect(() => {
+    const onResize = () => setWinSize({ w: window.innerWidth, h: window.innerHeight });
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  const focusSource = useMemo(() => {
+    if (!project) return null;
+    return project.sources.find((s) => s.id === focusSourceID) ?? project.sources[0] ?? null;
+  }, [project, focusSourceID]);
+
+  const activeVideoSource = useMemo(() => {
+    if (!project) return null;
+    if (montagePlayback.mode === 'timeline' && project.clips.length > 0) {
+      const clip = project.clips[montagePlayback.clipIndex] ?? project.clips[0];
+      const match = clip ? project.sources.find((s) => s.id === clip.source) : null;
+      if (match) return match;
+    } else if (montagePlayback.mode === 'pick' && montagePlayback.sourceID) {
+      const match = project.sources.find((s) => s.id === montagePlayback.sourceID);
+      if (match) return match;
+    }
+    return focusSource;
+  }, [project, montagePlayback.mode, montagePlayback.clipIndex, montagePlayback.sourceID, focusSource]);
+
+  const [liveVideoSize, setLiveVideoSize] = useState<{ sourceID: string | null; w: number; h: number } | null>(null);
+
+  const activeSourceKey = activeVideoSource?.id ?? null;
+  useEffect(() => {
+    setLiveVideoSize((prev) => (prev && prev.sourceID === activeSourceKey ? prev : null));
+  }, [activeSourceKey]);
+
+  const videoW =
+    liveVideoSize && liveVideoSize.sourceID === activeSourceKey && liveVideoSize.w > 0
+      ? liveVideoSize.w
+      : activeVideoSource && activeVideoSource.width > 0
+        ? activeVideoSource.width
+        : 720;
+  const videoH =
+    liveVideoSize && liveVideoSize.sourceID === activeSourceKey && liveVideoSize.h > 0
+      ? liveVideoSize.h
+      : activeVideoSource && activeVideoSource.height > 0
+        ? activeVideoSource.height
+        : 1280;
+  const videoAspect = videoW / videoH;
+
+  const totalBodyWidth = Math.max(760, bodySize.width > 0 ? bodySize.width : winSize.w - 68);
+  const totalBodyHeight = Math.max(400, bodySize.height > 0 ? bodySize.height : winSize.h - 84);
+  const minCenterW = LayoutMetrics.minimumCenterWidth({
+    totalWidth: totalBodyWidth,
+    totalHeight: totalBodyHeight,
+    stageHeight: stageSize.height > 0 ? stageSize.height : null,
+    horizontalChrome: 34,
+    videoWidth: videoW,
+    videoHeight: videoH,
+    minLeft: 240,
+    minRight: 300
+  });
+  const sideWidths = LayoutMetrics.resolveSideWidths({
+    storedLeft: leftW,
+    storedRight: rightW,
+    minLeft: 240,
+    minRight: 300,
+    maxBudget: Math.max(540, totalBodyWidth - minCenterW - 16)
+  });
+  const currentCenterW = Math.max(minCenterW, totalBodyWidth - sideWidths.left - sideWidths.right - 16);
+  const isTightVideoFit = currentCenterW <= minCenterW + 12;
+
+  const beginLeftResize = () => {
+    dragAnchorRef.current.left = sideWidths.left;
+    dragAnchorRef.current.right = sideWidths.right;
+    latestSplitRef.current.left = sideWidths.left;
+    latestSplitRef.current.right = sideWidths.right;
+    if (rightW !== sideWidths.right) setRightW(sideWidths.right);
+  };
+  const dragLeftTotal = (dx: number) => {
+    const next = LayoutMetrics.clampDragSideWidth({
+      startWidth: dragAnchorRef.current.left,
+      otherSideWidth: dragAnchorRef.current.right,
+      delta: dx,
+      minWidth: 240,
+      totalWidth: totalBodyWidth,
+      minCenterWidth: minCenterW
+    });
+    latestSplitRef.current.left = next;
+    setLeftW(next);
+  };
+  const beginRightResize = () => {
+    dragAnchorRef.current.left = sideWidths.left;
+    dragAnchorRef.current.right = sideWidths.right;
+    latestSplitRef.current.left = sideWidths.left;
+    latestSplitRef.current.right = sideWidths.right;
+    if (leftW !== sideWidths.left) setLeftW(sideWidths.left);
+  };
+  const dragRightTotal = (dx: number) => {
+    const next = LayoutMetrics.clampDragSideWidth({
+      startWidth: dragAnchorRef.current.right,
+      otherSideWidth: dragAnchorRef.current.left,
+      delta: -dx,
+      minWidth: 300,
+      totalWidth: totalBodyWidth,
+      minCenterWidth: minCenterW
+    });
+    latestSplitRef.current.right = next;
+    setRightW(next);
+  };
+  const finishSideResize = () => {
+    saveSplitNum('montageLeftWidth', latestSplitRef.current.left);
+    saveSplitNum('montageRightWidth', latestSplitRef.current.right);
+  };
+  const snapCenterToVideo = () => {
+    const tight = LayoutMetrics.tightFitSideWidths({
+      currentLeft: sideWidths.left,
+      currentRight: sideWidths.right,
+      minLeft: 240,
+      minRight: 300,
+      totalWidth: totalBodyWidth,
+      minCenterWidth: minCenterW
+    });
+    latestSplitRef.current.left = tight.left;
+    latestSplitRef.current.right = tight.right;
+    setLeftW(tight.left);
+    setRightW(tight.right);
+    saveSplitNum('montageLeftWidth', tight.left);
+    saveSplitNum('montageRightWidth', tight.right);
+  };
+  const resetCenterWidths = () => {
+    latestSplitRef.current.left = 280;
+    latestSplitRef.current.right = 350;
+    setLeftW(280);
+    setRightW(350);
+    saveSplitNum('montageLeftWidth', 280);
+    saveSplitNum('montageRightWidth', 350);
+  };
+  const resolvedLeftUpperH = LayoutMetrics.clampVerticalSplitHeight({
+    startHeight: leftUpperH,
+    deltaY: 0,
+    minUpper: 150,
+    minLower: 180,
+    availableHeight: totalBodyHeight
+  });
+  const resolvedRightUpperH = LayoutMetrics.clampVerticalSplitHeight({
+    startHeight: rightUpperH,
+    deltaY: 0,
+    minUpper: 180,
+    minLower: 220,
+    availableHeight: totalBodyHeight
+  });
+  const fittedVideoSize =
+    stageSize.width > 0 && stageSize.height > 0
+      ? LayoutMetrics.fittedVideoBox(stageSize.width, stageSize.height, videoAspect)
+      : null;
+
+  // Left Upper / Lower Pane Switchers
+  const [upperTab, setUpperTab] = useState<'sources' | 'library'>('sources');
+  const [lowerTab, setLowerTab] = useState<'highlights' | 'dialogue'>('highlights');
+  const [libSearch, setLibSearch] = useState('');
+  const [dialogueSearch, setDialogueSearch] = useState('');
+  const [checkedDialogues, setCheckedDialogues] = useState<Record<number, boolean>>({});
+  const [highlightAllEpisodes, setHighlightAllEpisodes] = useState(false);
+
+  // Center Theater inline I/O mark bar ([ / ] / Enter / Esc)
+  const [markIn, setMarkIn] = useState<number | null>(null);
+  const [markOut, setMarkOut] = useState<number | null>(null);
+  const [seekToken, setSeekToken] = useState(0);
+  const [seekTarget, setSeekTarget] = useState(0);
+
+  // Right Pane Menus / Drag-drop / Thumbnails
+  const [customTargetInput, setCustomTargetInput] = useState('');
+  const [versionsOpen, setVersionsOpen] = useState(false);
+  const [draggingClipIndex, setDraggingClipIndex] = useState<number | null>(null);
+  const [dragStartSnapshotClips, setDragStartSnapshotClips] = useState<Clip[] | null>(null);
+  const [dragPreviewClips, setDragPreviewClips] = useState<Clip[] | null>(null);
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number; source: Source } | null>(null);
+  const [pendingRemoveSourceIDs, setPendingRemoveSourceIDs] = useState<string[] | null>(null);
+  const [clipThumbs, setClipThumbs] = useState<Record<string, string>>({});
+  const candidatesListRef = useRef<HTMLDivElement>(null);
+  const [aiDirectDoneNotice, setAiDirectDoneNotice] = useState<string | null>(null);
+  const prevDirectingRef = useRef<{ projectID: string | null; active: boolean }>({
+    projectID: null,
+    active: false
+  });
+
+  useEffect(() => {
+    setPendingRemoveSourceIDs(null);
+  }, [project?.id]);
+
+  useEffect(() => {
+    const pid = project?.id ?? null;
+    const prev = prevDirectingRef.current;
+    if (prev.projectID !== pid) {
+      prevDirectingRef.current = { projectID: pid, active: isProjectDirecting };
+      setAiDirectDoneNotice(null);
+      return;
+    }
+    if (prev.active && !isProjectDirecting && project) {
+      const msg = snapshot?.message ?? '';
+      if (!snapshot?.issue && !msg.startsWith('已取消任务') && project.montageCandidates.length > 0) {
+        const activeCand = project.montageCandidates.find((c) => c.id === project.activeCandidateID);
+        setAiDirectDoneNotice(
+          activeCand
+            ? `AI 编排完成，已应用「${activeCand.title}」`
+            : `AI 编排完成，已生成 ${project.montageCandidates.length} 套方案`
+        );
+        candidatesListRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+    } else if (isProjectDirecting && aiDirectDoneNotice) {
+      setAiDirectDoneNotice(null);
+    }
+    prevDirectingRef.current = { projectID: pid, active: isProjectDirecting };
+  }, [
+    project?.id,
+    project?.montageCandidates.length,
+    project?.activeCandidateID,
+    isProjectDirecting,
+    snapshot?.issue,
+    snapshot?.message
+  ]);
+
+  useEffect(() => {
+    if (!aiDirectDoneNotice) return;
+    const timer = window.setTimeout(() => setAiDirectDoneNotice(null), 6000);
+    return () => window.clearTimeout(timer);
+  }, [aiDirectDoneNotice]);
+
+  // Keyboard shortcuts for Center Theater: Space, [, ], Enter, Esc
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (pendingRemoveSourceIDs) {
+        if (e.code === 'Escape') {
+          e.preventDefault();
+          setPendingRemoveSourceIDs(null);
+        }
+        return;
+      }
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      const st = useStudioStore.getState();
+      if (
+        st.trimTarget ||
+        st.showSettingsModal ||
+        st.showAnalysisModal ||
+        st.showBatchExportModal ||
+        st.editEpisodeSourceID
+      ) {
+        return;
+      }
+
+      if (e.code === 'Space') {
+        e.preventDefault();
+        setMontagePlaying(!st.montagePlayback.isPlaying);
+      } else if (e.key === '[') {
+        e.preventDefault();
+        setMarkIn(Number(st.montagePlayback.playhead.toFixed(2)));
+      } else if (e.key === ']') {
+        e.preventDefault();
+        setMarkOut(Number(st.montagePlayback.playhead.toFixed(2)));
+      } else if (e.code === 'Enter' && markIn != null && markOut != null && focusSource) {
+        e.preventDefault();
+        const a = Math.min(markIn, markOut);
+        const b = Math.max(markIn, markOut);
+        if (b - a >= 0.4) {
+          const clip: Clip = {
+            id: crypto.randomUUID().toUpperCase(),
+            source: focusSource.id,
+            audio: focusSource.audio ?? null,
+            pick: {
+              start: a,
+              end: b,
+              kind: '手动标记',
+              reason: '快捷键入出点截取',
+              score: 88,
+              role: 'climax'
+            }
+          };
+          void runStudioAction(() => window.dramacut.appendClipsToTimeline([clip], '快捷键截取入时间线'));
+          setMarkIn(null);
+          setMarkOut(null);
+        }
+      } else if (e.code === 'Escape') {
+        setMarkIn(null);
+        setMarkOut(null);
+        setContextMenu(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [focusSource, markIn, markOut, pendingRemoveSourceIDs, setMontagePlaying]);
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const onDown = () => setContextMenu(null);
+    window.addEventListener('mousedown', onDown);
+    return () => window.removeEventListener('mousedown', onDown);
+  }, [contextMenu]);
+
+  // Preload thumbnails for timeline clips
+  useEffect(() => {
+    if (!project) return;
+    let cancelled = false;
+    for (const clip of project.clips) {
+      const key = `${clip.source}:${Math.round(clip.pick.start * 10)}`;
+      if (clipThumbs[key]) continue;
+      void window.dramacut.getThumbnailDataURL(clip.source, clip.pick.start).then((url) => {
+        if (!cancelled && url) {
+          setClipThumbs((prev) => ({ ...prev, [key]: url }));
+        }
+      });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [project?.clips]);
+
+  // Sequence Segments for SequencePlayer
+  const playerSegments = useMemo<SequenceSegment[]>(() => {
+    if (!project) return [];
+    const byID = new Map(project.sources.map((s) => [s.id, s]));
+
+    if (montagePlayback.mode === 'timeline' && project.clips.length > 0) {
+      return project.clips
+        .map((c): SequenceSegment | null => {
+          const src = byID.get(c.source);
+          if (!src) return null;
+          return {
+            id: c.id,
+            path: src.path,
+            start: c.pick.start,
+            end: c.pick.end,
+            muted: false
+          };
+        })
+        .filter((x): x is SequenceSegment => x !== null);
+    }
+
+    if (montagePlayback.mode === 'pick' && montagePlayback.sourceID) {
+      const src = byID.get(montagePlayback.sourceID);
+      if (src) {
+        return [
+          {
+            id: `pick-${src.id}`,
+            path: src.path,
+            start: montagePlayback.from,
+            end: montagePlayback.to,
+            muted: false
+          }
+        ];
+      }
+    }
+
+    if (focusSource) {
+      return [
+        {
+          id: `src-${focusSource.id}`,
+          path: focusSource.path,
+          start: 0,
+          end: Math.max(0.5, focusSource.duration),
+          muted: false
+        }
+      ];
+    }
+    return [];
+  }, [project, montagePlayback.mode, montagePlayback.sourceID, montagePlayback.from, montagePlayback.to, focusSource]);
+
+  const totalPlayerDuration = useMemo(
+    () => playerSegments.reduce((sum, s) => sum + Math.max(0.1, s.end - s.start), 0),
+    [playerSegments]
+  );
+
+  if (!project || !snapshot) return null;
+
+  const checkedIDs = getCheckedSourceIDs(project, checkedSourceMap);
+  const allSourcesChecked = project.sources.length > 0 && checkedIDs.length === project.sources.length;
+  const isProjectAIActive = snapshot.taskQueue.some(
+    (j) =>
+      j.projectID === project.id &&
+      (j.payload.kind === 'analyze' ||
+        j.payload.kind === 'directMontage' ||
+        j.payload.kind === 'translate')
+  );
+  const removeDisabled = locked || isProjectAIActive;
+  const sourceByID = new Map(project.sources.map((s) => [s.id, s]));
+
+  const executeRemoveSources = async (ids: string[]) => {
+    if (ids.length === 0) return;
+    const idSet = new Set(ids);
+    if (focusSource && idSet.has(focusSource.id)) {
+      setMarkIn(null);
+      setMarkOut(null);
+      setCheckedDialogues({});
+    }
+    const next = await runStudioAction(() => window.dramacut.removeSources(ids));
+    if (next) {
+      const nextProj = getCurrentProject(next);
+      const remaining = new Set((nextProj?.sources ?? []).map((s) => s.id));
+      const actuallyRemoved = ids.filter((id) => !remaining.has(id));
+      if (actuallyRemoved.length > 0) {
+        clearCheckedSources(actuallyRemoved);
+      }
+    }
+  };
+
+  const requestRemoveSources = (ids: string[]) => {
+    if (removeDisabled) return;
+    const idSet = new Set(ids);
+    const targets = project.sources.filter((s) => idSet.has(s.id));
+    if (targets.length === 0) return;
+    const targetSet = new Set(targets.map((s) => s.id));
+    const hasAnalyzed = targets.some(isSourceAnalyzed);
+    const hasTimelineRefs = project.clips.some((c) => targetSet.has(c.source));
+    const hasCandidateRefs = project.montageCandidates.some((cand) =>
+      cand.clips.some((c) => targetSet.has(c.source))
+    );
+    if (targets.length > 1 || hasAnalyzed || hasTimelineRefs || hasCandidateRefs) {
+      setPendingRemoveSourceIDs(targets.map((s) => s.id));
+    } else {
+      void executeRemoveSources(targets.map((s) => s.id));
+    }
+  };
+
+  // Highlights list (either focusSource or all checked/sources)
+  const displayedHighlights: Array<{ source: Source; clip: Clip; index: number }> = [];
+  const highlightSources = highlightAllEpisodes
+    ? project.sources
+    : focusSource
+      ? [focusSource]
+      : [];
+  for (const s of highlightSources) {
+    (s.highlights ?? []).forEach((c, idx) => {
+      displayedHighlights.push({ source: s, clip: c, index: idx });
+    });
+  }
+
+  // Filtered dialogues
+  const filteredDialogues = (focusSource?.segments ?? []).map((seg, idx) => ({ seg, idx })).filter(({ seg }) => {
+    const q = dialogueSearch.trim().toLowerCase();
+    if (!q) return true;
+    const trans = (seg.translations[project.translationTarget] ?? '').toLowerCase();
+    return seg.text.toLowerCase().includes(q) || trans.includes(q);
+  });
+
+  const selectedDialogueIndices = Object.entries(checkedDialogues)
+    .filter(([, checked]) => checked)
+    .map(([k]) => Number(k))
+    .filter((idx) => focusSource && idx >= 0 && idx < focusSource.segments.length)
+    .sort((a, b) => a - b);
+
+  const handleAppendSelectedDialogues = async () => {
+    if (!focusSource || selectedDialogueIndices.length === 0) return;
+    const first = focusSource.segments[selectedDialogueIndices[0]];
+    const last = focusSource.segments[selectedDialogueIndices[selectedDialogueIndices.length - 1]];
+    const mergedText = selectedDialogueIndices
+      .map((i) => focusSource.segments[i].text)
+      .join(' ')
+      .slice(0, 60);
+    const clip: Clip = {
+      id: crypto.randomUUID().toUpperCase(),
+      source: focusSource.id,
+      audio: focusSource.audio ?? null,
+      pick: {
+        start: first.start,
+        end: Math.max(first.start + 0.5, last.end),
+        kind: '台词合选',
+        reason: mergedText || '台词合并选段',
+        score: 85,
+        role: 'conflict'
+      }
+    };
+    await runStudioAction(() => window.dramacut.appendClipsToTimeline([clip], '台词选段加入时间线'));
+    setCheckedDialogues({});
+  };
+
+  const handleAppendInlineMark = async () => {
+    if (!focusSource || markIn == null || markOut == null) return;
+    const a = Math.min(markIn, markOut);
+    const b = Math.max(markIn, markOut);
+    if (b - a < 0.4) return;
+    const clip: Clip = {
+      id: crypto.randomUUID().toUpperCase(),
+      source: focusSource.id,
+      audio: focusSource.audio ?? null,
+      pick: {
+        start: Number(a.toFixed(2)),
+        end: Number(b.toFixed(2)),
+        kind: '手动标记',
+        reason: '监视器入出点截取',
+        score: 88,
+        role: 'climax'
+      }
+    };
+    await runStudioAction(() => window.dramacut.appendClipsToTimeline([clip], '加入截取区间'));
+    setMarkIn(null);
+    setMarkOut(null);
+  };
+
+  const handleDragStartClip = (idx: number) => {
+    setDraggingClipIndex(idx);
+    setDragStartSnapshotClips([...project.clips]);
+    setDragPreviewClips([...project.clips]);
+  };
+
+  const handleDragOverClip = (overIdx: number) => {
+    if (draggingClipIndex === null || draggingClipIndex === overIdx) return;
+    const base = dragPreviewClips ?? project.clips;
+    const reordered = [...base];
+    const [moved] = reordered.splice(draggingClipIndex, 1);
+    reordered.splice(overIdx, 0, moved);
+    setDraggingClipIndex(overIdx);
+    setDragPreviewClips(reordered);
+  };
+
+  const handleDragEndClip = () => {
+    const finalClips = dragPreviewClips;
+    const initialClips = dragStartSnapshotClips;
+    setDraggingClipIndex(null);
+    setDragStartSnapshotClips(null);
+    setDragPreviewClips(null);
+    if (finalClips && initialClips && JSON.stringify(finalClips) !== JSON.stringify(initialClips)) {
+      void runStudioAction(() =>
+        window.dramacut.setTimelineClips(finalClips, '已调整片段顺序（可用 ⌘Z 撤销）。')
+      );
+    }
+  };
+
+  const mediaDramaFiles = snapshot.mediaLibrarySnapshot.drama.files.filter((f) => {
+    const q = libSearch.trim().toLowerCase();
+    return !q || f.fileName.toLowerCase().includes(q) || f.folderLabel.toLowerCase().includes(q);
+  });
+
+  return (
+    <div ref={bodyRef} style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex', overflow: 'hidden' }}>
+      {/* LEFT PANE: Sources + Highlights/Dialogues */}
+      <div
+        style={{
+          width: sideWidths.left,
+          flexShrink: 0,
+          display: 'flex',
+          flexDirection: 'column',
+          background: 'var(--panel)',
+          overflow: 'hidden'
+        }}
+      >
+        {/* Upper Switcher */}
+        <div
+          style={{
+            height: resolvedLeftUpperH,
+            flexShrink: 0,
+            display: 'flex',
+            flexDirection: 'column',
+            overflow: 'hidden'
+          }}
+        >
+          <div
+            style={{
+              padding: '8px 10px',
+              borderBottom: '1px solid var(--border)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 6
+            }}
+          >
+            <div style={{ display: 'flex', gap: 4 }}>
+              <button
+                className={`dc-btn dc-btn-xs ${upperTab === 'sources' ? 'dc-btn-primary' : ''}`}
+                onClick={() => setUpperTab('sources')}
+              >
+                当前剧集 ({project.sources.length})
+              </button>
+              <button
+                className={`dc-btn dc-btn-xs ${upperTab === 'library' ? 'dc-btn-primary' : ''}`}
+                onClick={() => setUpperTab('library')}
+              >
+                剧情素材 ({snapshot.mediaLibrarySnapshot.drama.files.length})
+              </button>
+            </div>
+          </div>
+
+          {upperTab === 'sources' ? (
+            <>
+              <div
+                style={{
+                  padding: '6px 10px',
+                  borderBottom: '1px solid var(--border)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 5,
+                  flexWrap: 'wrap'
+                }}
+              >
+                <button
+                  className="dc-btn dc-btn-xs"
+                  disabled={project.sources.length === 0}
+                  onClick={() =>
+                    setAllSourcesChecked(
+                      project.sources.map((s) => s.id),
+                      !allSourcesChecked
+                    )
+                  }
+                >
+                  {allSourcesChecked ? '取消全选' : '全选'}
+                </button>
+                <button
+                  className="dc-btn dc-btn-xs"
+                  disabled={project.sources.length === 0}
+                  onClick={() => void runStudioAction(() => window.dramacut.redetectEpisodes())}
+                >
+                  识别集数
+                </button>
+                <button
+                  className="dc-btn dc-btn-xs"
+                  disabled={project.sources.length === 0}
+                  onClick={() => setShowAnalysisModal(true)}
+                >
+                  重分析
+                </button>
+                <button
+                  className="dc-btn dc-btn-xs dc-btn-danger"
+                  disabled={checkedIDs.length === 0 || removeDisabled}
+                  title={
+                    removeDisabled
+                      ? '当前项目正在执行 AI 任务或已锁定，暂不可移除'
+                      : checkedIDs.length === 0
+                        ? '请先勾选要从当前项目移除的剧集'
+                        : `从当前项目移除已勾选的 ${checkedIDs.length} 集剧集（不删除原文件）`
+                  }
+                  onClick={() => requestRemoveSources(checkedIDs)}
+                >
+                  <Trash2 size={11} />
+                  {checkedIDs.length > 0 ? `移除 (${checkedIDs.length})` : '移除'}
+                </button>
+              </div>
+
+              <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 6, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                {project.sources.length === 0 ? (
+                  <div style={{ padding: 20, textAlign: 'center', color: 'var(--text-tertiary)', fontSize: 12 }}>
+                    拖入视频文件夹或点击右上角「导入素材」
+                  </div>
+                ) : (
+                  project.sources.map((src) => {
+                    const isFocused = focusSource?.id === src.id;
+                    const isChecked = checkedSourceMap[src.id] !== false;
+                    const analyzedCount = src.highlights?.length ?? 0;
+                    const pct =
+                      src.duration > 0 ? Math.min(100, Math.round((src.visualThrough / src.duration) * 100)) : 0;
+
+                    return (
+                      <div
+                        key={src.id}
+                        className="dc-source-card"
+                        onClick={() => {
+                          setFocusSourceID(src.id);
+                          playSourceRange(src.id, 0, Math.max(1, src.duration), 'source');
+                          setMontagePlaying(false);
+                        }}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          setContextMenu({ x: e.clientX, y: e.clientY, source: src });
+                        }}
+                        style={{
+                          padding: '6px 8px',
+                          borderRadius: 7,
+                          cursor: 'pointer',
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 7,
+                          background: isFocused
+                            ? 'color-mix(in srgb, var(--accent) 14%, transparent)'
+                            : 'var(--card)',
+                          border: isFocused
+                            ? '1px solid color-mix(in srgb, var(--accent) 45%, transparent)'
+                            : '1px solid var(--border)'
+                        }}
+                      >
+                        <button
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            setSourceChecked(src.id, !isChecked);
+                          }}
+                          style={{ color: isChecked ? 'var(--accent)' : 'var(--text-tertiary)', flexShrink: 0 }}
+                        >
+                          {isChecked ? <CheckSquare size={14} /> : <Square size={14} />}
+                        </button>
+
+                        <button
+                          className="dc-badge mono"
+                          title="点击修改集数"
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            setEditEpisodeSourceID(src.id);
+                          }}
+                          style={{
+                            background: 'var(--card-secondary)',
+                            color: 'var(--accent)',
+                            fontSize: 10.5
+                          }}
+                        >
+                          EP{String(src.episode).padStart(2, '0')}
+                        </button>
+
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div className="truncate" style={{ fontSize: 12, fontWeight: 500 }}>
+                            {SourceLanguageHelper.sourceDisplayName(src)}
+                          </div>
+                          <div style={{ fontSize: 10.5, color: 'var(--text-tertiary)', display: 'flex', gap: 6 }}>
+                            <span>{clock(src.duration)}</span>
+                            <span>{SourceLanguageHelper.displayLanguage(src)}</span>
+                            {src.error ? (
+                              <span style={{ color: 'var(--danger)' }}>异常</span>
+                            ) : src.highlights ? (
+                              <span style={{ color: 'var(--success)' }}>{analyzedCount} 高光</span>
+                            ) : pct > 0 ? (
+                              <span style={{ color: 'var(--processing)' }}>{pct}%</span>
+                            ) : (
+                              <span>待分析</span>
+                            )}
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          className="dc-source-remove-btn"
+                          disabled={removeDisabled}
+                          title={
+                            removeDisabled
+                              ? '当前项目正在执行 AI 任务或已锁定，暂不可移除'
+                              : '从当前项目移除此集（不删除原文件）'
+                          }
+                          aria-label={`移除 EP${String(src.episode).padStart(2, '0')}`}
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            requestRemoveSources([src.id]);
+                          }}
+                        >
+                          <X size={13} />
+                        </button>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </>
+          ) : (
+            <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', padding: 8, gap: 6 }}>
+              <div style={{ position: 'relative' }}>
+                <Search
+                  size={12}
+                  style={{ position: 'absolute', left: 8, top: 8, color: 'var(--text-tertiary)' }}
+                />
+                <input
+                  className="dc-input"
+                  style={{ paddingLeft: 24 }}
+                  placeholder="搜索素材库剧情视频…"
+                  value={libSearch}
+                  onChange={(e) => setLibSearch(e.target.value)}
+                />
+              </div>
+              <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 4 }}>
+                {mediaDramaFiles.slice(0, 60).map((f) => (
+                  <div
+                    key={f.id}
+                    style={{
+                      padding: '6px 8px',
+                      borderRadius: 6,
+                      background: 'var(--card)',
+                      border: '1px solid var(--border)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 6
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div className="truncate" style={{ fontSize: 11.5 }}>{f.fileName}</div>
+                      <div className="truncate" style={{ fontSize: 10, color: 'var(--text-tertiary)' }}>
+                        {f.folderLabel}
+                      </div>
+                    </div>
+                    <button
+                      className="dc-btn dc-btn-xs"
+                      onClick={() => void runStudioAction(() => window.dramacut.addSources([f.path]))}
+                    >
+                      <Plus size={11} />
+                      导入
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+
+        <HorizontalSplitHandle
+          onDragStart={() => {
+            dragAnchorRef.current.leftUpper = resolvedLeftUpperH;
+            latestSplitRef.current.leftUpper = resolvedLeftUpperH;
+          }}
+          onDragTotal={(dy) => {
+            const next = LayoutMetrics.clampVerticalSplitHeight({
+              startHeight: dragAnchorRef.current.leftUpper,
+              deltaY: dy,
+              minUpper: 150,
+              minLower: 180,
+              availableHeight: totalBodyHeight
+            });
+            latestSplitRef.current.leftUpper = next;
+            setLeftUpperH(next);
+          }}
+          onDragEnd={() => {
+            saveSplitNum('montageLeftUpperHeight', latestSplitRef.current.leftUpper);
+          }}
+          onReset={() => {
+            setLeftUpperH(265);
+            latestSplitRef.current.leftUpper = 265;
+            saveSplitNum('montageLeftUpperHeight', 265);
+          }}
+        />
+
+        {/* Lower Switcher: Highlights vs Dialogues */}
+        <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+          <div
+            style={{
+              padding: '6px 10px',
+              borderBottom: '1px solid var(--border)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between'
+            }}
+          >
+            <div style={{ display: 'flex', gap: 4 }}>
+              <button
+                className={`dc-btn dc-btn-xs ${lowerTab === 'highlights' ? 'dc-btn-primary' : ''}`}
+                onClick={() => setLowerTab('highlights')}
+              >
+                高光候选 ({displayedHighlights.length})
+              </button>
+              <button
+                className={`dc-btn dc-btn-xs ${lowerTab === 'dialogue' ? 'dc-btn-primary' : ''}`}
+                onClick={() => setLowerTab('dialogue')}
+              >
+                台词 ({focusSource?.segments.length ?? 0})
+              </button>
+            </div>
+
+            {lowerTab === 'highlights' && (
+              <button
+                className="dc-btn dc-btn-xs"
+                onClick={() => setHighlightAllEpisodes((v) => !v)}
+              >
+                {highlightAllEpisodes ? '全部集' : '当前集'}
+              </button>
+            )}
+          </div>
+
+          {lowerTab === 'highlights' ? (
+            <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {displayedHighlights.length === 0 ? (
+                <div style={{ padding: 20, textAlign: 'center', color: 'var(--text-tertiary)', fontSize: 12 }}>
+                  暂无 AI 高光候选，请点击右上角「开始分析」或使用监视器标记 `[ / ]` 手动剪辑
+                </div>
+              ) : (
+                displayedHighlights.map(({ source, clip, index }) => {
+                  const color = roleColor(clip.pick.role, palette);
+                  return (
+                    <div
+                      key={`${source.id}-${clip.id}-${index}`}
+                      onClick={() => playSourceRange(source.id, clip.pick.start, clip.pick.end, 'pick')}
+                      style={{
+                        padding: 8,
+                        borderRadius: 8,
+                        background: 'var(--card)',
+                        border: '1px solid var(--border)',
+                        cursor: 'pointer',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 5
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 4 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                          <span
+                            className="dc-badge"
+                            style={{ background: color, color: '#fff', fontSize: 10 }}
+                          >
+                            {NARRATIVE_ROLE_LABELS[clip.pick.role]}
+                          </span>
+                          <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
+                            EP{source.episode} · {clipLength(clip).toFixed(1)}s
+                          </span>
+                        </div>
+                        <span className="mono" style={{ fontSize: 11, fontWeight: 700, color: 'var(--accent)' }}>
+                          {clip.pick.score}分
+                        </span>
+                      </div>
+
+                      <div style={{ fontSize: 12, color: 'var(--text-primary)' }}>
+                        {clip.pick.reason}
+                      </div>
+
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 2 }}>
+                        <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-tertiary)' }}>
+                          {clock(clip.pick.start)} – {clock(clip.pick.end)}
+                        </span>
+                        <div style={{ display: 'flex', gap: 4 }}>
+                          <button
+                            className="dc-btn dc-btn-xs"
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              setTrimTarget({
+                                kind: 'pickEdit',
+                                sourceID: source.id,
+                                pickIndex: index,
+                                start: clip.pick.start,
+                                end: clip.pick.end
+                              });
+                            }}
+                          >
+                            精修
+                          </button>
+                          <button
+                            className="dc-btn dc-btn-xs dc-btn-primary"
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              const copy: Clip = { ...clip, id: crypto.randomUUID().toUpperCase() };
+                              void runStudioAction(() =>
+                                window.dramacut.appendClipsToTimeline([copy], '高光加入时间线')
+                              );
+                            }}
+                          >
+                            + 时间线
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          ) : (
+            <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+              <div style={{ padding: 8, borderBottom: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <div style={{ position: 'relative' }}>
+                  <Search size={12} style={{ position: 'absolute', left: 8, top: 8, color: 'var(--text-tertiary)' }} />
+                  <input
+                    className="dc-input"
+                    style={{ paddingLeft: 24 }}
+                    placeholder="搜索原声或译文台词…"
+                    value={dialogueSearch}
+                    onChange={(e) => setDialogueSearch(e.target.value)}
+                  />
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 4, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                    <select
+                      className="dc-select"
+                      style={{ fontSize: 11, padding: '3px 6px' }}
+                      value={project.translationTarget}
+                      onChange={(e) =>
+                        void runStudioAction(() =>
+                          window.dramacut.updateProject({ translationTarget: e.target.value })
+                        )
+                      }
+                    >
+                      {TranslationTarget.presets.map((p) => (
+                        <option key={p.code} value={p.code}>
+                          {p.label}
+                        </option>
+                      ))}
+                    </select>
+                    <label style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 11 }}>
+                      <input
+                        type="checkbox"
+                        checked={project.showTranslation}
+                        onChange={(e) =>
+                          void runStudioAction(() =>
+                            window.dramacut.updateProject({ showTranslation: e.target.checked })
+                          )
+                        }
+                      />
+                      译文
+                    </label>
+                  </div>
+                  <div style={{ display: 'flex', gap: 4 }}>
+                    <button
+                      className="dc-btn dc-btn-xs"
+                      disabled={!focusSource || focusSource.segments.length === 0 || locked}
+                      onClick={() => {
+                        if (!focusSource) return;
+                        void runStudioAction(() =>
+                          window.dramacut.translateEpisode(
+                            focusSource.id,
+                            project.translationTarget,
+                            TranslationTarget.displayLabel(project.translationTarget)
+                          )
+                        );
+                      }}
+                    >
+                      <Languages size={11} />
+                      译本集
+                    </button>
+                    <button
+                      className="dc-btn dc-btn-xs"
+                      disabled={locked}
+                      onClick={() =>
+                        void runStudioAction(() =>
+                          window.dramacut.translateAllTranscribed(
+                            project.translationTarget,
+                            TranslationTarget.displayLabel(project.translationTarget)
+                          )
+                        )
+                      }
+                    >
+                      全部译
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 6, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                {filteredDialogues.map(({ seg, idx }) => {
+                  const checked = Boolean(checkedDialogues[idx]);
+                  const trans = project.showTranslation ? seg.translations[project.translationTarget] : '';
+                  return (
+                    <div
+                      key={`${seg.start}-${idx}`}
+                      onClick={() => {
+                        if (focusSource) playSourceRange(focusSource.id, seg.start, seg.end + 0.4, 'pick');
+                      }}
+                      style={{
+                        padding: '6px 8px',
+                        borderRadius: 6,
+                        background: checked
+                          ? 'color-mix(in srgb, var(--accent) 12%, transparent)'
+                          : 'var(--card)',
+                        border: '1px solid var(--border)',
+                        display: 'flex',
+                        alignItems: 'flex-start',
+                        gap: 6,
+                        cursor: 'pointer'
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onClick={(ev) => ev.stopPropagation()}
+                        onChange={(ev) =>
+                          setCheckedDialogues((prev) => ({ ...prev, [idx]: ev.target.checked }))
+                        }
+                        style={{ marginTop: 3 }}
+                      />
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div className="mono" style={{ fontSize: 10, color: 'var(--text-tertiary)' }}>
+                          {clock(seg.start)} – {clock(seg.end)}
+                        </div>
+                        <div style={{ fontSize: 11.5 }}>{seg.text}</div>
+                        {trans && <div style={{ fontSize: 11, color: 'var(--accent)', marginTop: 2 }}>{trans}</div>}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {selectedDialogueIndices.length > 0 && (
+                <div
+                  style={{
+                    padding: '8px 10px',
+                    borderTop: '1px solid var(--border)',
+                    background: 'var(--surface)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between'
+                  }}
+                >
+                  <span style={{ fontSize: 11.5 }}>已选 {selectedDialogueIndices.length} 句台词</span>
+                  <button
+                    className="dc-btn dc-btn-primary dc-btn-xs"
+                    onClick={() => void handleAppendSelectedDialogues()}
+                  >
+                    合并加入时间线
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+
+      <VerticalSplitHandle
+        onDragStart={beginLeftResize}
+        onDragTotal={dragLeftTotal}
+        onDragEnd={finishSideResize}
+        onReset={() => {
+          setLeftW(280);
+          latestSplitRef.current.left = 280;
+          saveSplitNum('montageLeftWidth', 280);
+        }}
+      />
+
+      {/* CENTER PANE: Video Theater + Inline I/O Controls */}
+      <div
+        style={{
+          flex: 1,
+          minWidth: minCenterW,
+          display: 'flex',
+          flexDirection: 'column',
+          background: 'var(--window-bg)',
+          padding: 10,
+          gap: 8,
+          overflow: 'hidden'
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+            <span className="dc-badge" style={{ background: 'var(--card)', color: 'var(--accent)', flexShrink: 0 }}>
+              {montagePlayback.mode === 'timeline'
+                ? `时间线连播 (${montagePlayback.clipIndex + 1}/${Math.max(1, project.clips.length)})`
+                : montagePlayback.mode === 'pick'
+                  ? '高光单段试看'
+                  : '原片监视'}
+            </span>
+            <span className="truncate" style={{ fontSize: 12, fontWeight: 600 }}>
+              {focusSource ? `EP${String(focusSource.episode).padStart(2, '0')} · ${SourceLanguageHelper.sourceDisplayName(focusSource)}` : '未选择原片'}
+            </span>
+          </div>
+
+          <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+            <button
+              className="dc-btn dc-btn-xs"
+              title={isTightVideoFit ? '恢复默认分栏比例' : '收窄播放区至紧贴视频宽度，消除两侧黑边'}
+              onClick={isTightVideoFit ? resetCenterWidths : snapCenterToVideo}
+            >
+              {isTightVideoFit ? <Maximize2 size={11} /> : <Minimize2 size={11} />}
+              {isTightVideoFit ? '还原比例' : '紧贴视频'}
+            </button>
+            <button
+              className="dc-btn dc-btn-xs"
+              disabled={!focusSource}
+              onClick={() => focusSource && setEditEpisodeSourceID(focusSource.id)}
+            >
+              素材设置
+            </button>
+            <button
+              className="dc-btn dc-btn-xs"
+              disabled={!focusSource}
+              onClick={() => {
+                if (!focusSource) return;
+                const a = markIn ?? Math.max(0, montagePlayback.playhead - 2);
+                const b = markOut ?? Math.min(focusSource.duration, a + 6);
+                setTrimTarget({
+                  kind: 'appendFromSource',
+                  sourceID: focusSource.id,
+                  start: Math.min(a, b),
+                  end: Math.max(a, b),
+                  initialPlayhead: montagePlayback.playhead
+                });
+              }}
+            >
+              <Scissors size={11} />
+              精修入出点
+            </button>
+          </div>
+        </div>
+
+        {/* Video Container (directly resizable via left/right edges, protected from shrinking below video width) */}
+        <div
+          ref={stageRef}
+          style={{
+            position: 'relative',
+            flex: 1,
+            minHeight: 0,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            background: 'var(--stage-bg)',
+            borderRadius: 10,
+            border: '1px solid var(--border)',
+            overflow: 'hidden',
+            padding: 6
+          }}
+        >
+          <StageEdgeHandle
+            side="left"
+            onDragStart={beginLeftResize}
+            onDragTotal={dragLeftTotal}
+            onDragEnd={finishSideResize}
+            onDoubleClick={snapCenterToVideo}
+          />
+          <StageEdgeHandle
+            side="right"
+            onDragStart={beginRightResize}
+            onDragTotal={dragRightTotal}
+            onDragEnd={finishSideResize}
+            onDoubleClick={snapCenterToVideo}
+          />
+          <div
+            style={
+              fittedVideoSize
+                ? { width: fittedVideoSize.width, height: fittedVideoSize.height, flexShrink: 0 }
+                : { height: '100%', aspectRatio: String(videoAspect), maxWidth: '100%', maxHeight: '100%' }
+            }
+          >
+            <SequencePlayer
+              segments={playerSegments}
+              isPlaying={montagePlayback.isPlaying}
+              seekTime={seekTarget}
+              seekToken={seekToken}
+              emptyText="导入剧情素材后，可在此实时播放原片或 0 秒无缝连播时间线"
+              onPlayheadUpdate={(t, idx) => setMontagePlayhead(t, idx)}
+              onEnded={() => setMontagePlaying(false)}
+              onVideoDimensions={(w, h) => {
+                setLiveVideoSize((prev) =>
+                  prev && prev.sourceID === activeSourceKey && prev.w === w && prev.h === h
+                    ? prev
+                    : { sourceID: activeSourceKey, w, h }
+                );
+              }}
+              onRequestFallbackProxy={async () => {
+                if (montagePlayback.mode === 'timeline' && project.clips.length > 0) {
+                  return window.dramacut.renderCompatibleTimelinePreview(
+                    project.clips,
+                    snapshot.displaySettings.exportResolution
+                  );
+                }
+                return null;
+              }}
+            />
+          </div>
+        </div>
+
+        {/* Transport & Mark In/Out Bar */}
+        <div
+          style={{
+            padding: '8px 10px',
+            borderRadius: 8,
+            background: 'var(--surface)',
+            border: '1px solid var(--border)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 6
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <button
+              className="dc-btn dc-btn-primary dc-btn-xs"
+              disabled={playerSegments.length === 0}
+              onClick={() => setMontagePlaying(!montagePlayback.isPlaying)}
+            >
+              {montagePlayback.isPlaying ? <Pause size={12} /> : <Play size={12} fill="currentColor" />}
+            </button>
+
+            <span className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)', minWidth: 88, flexShrink: 0 }}>
+              {clock(montagePlayback.playhead)} / {clock(totalPlayerDuration)}
+            </span>
+
+            <input
+              type="range"
+              className="dc-slider"
+              style={{ flex: 1, minWidth: 40 }}
+              min={0}
+              max={Math.max(0.1, totalPlayerDuration)}
+              step={0.05}
+              value={Math.min(totalPlayerDuration, montagePlayback.playhead)}
+              onChange={(e) => {
+                const t = Number(e.target.value);
+                setSeekTarget(t);
+                setSeekToken((n) => n + 1);
+                setMontagePlayhead(t);
+              }}
+            />
+          </div>
+
+          {focusSource && montagePlayback.mode !== 'timeline' && (
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 4, fontSize: 11 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
+                <button
+                  className="dc-btn dc-btn-xs"
+                  onClick={() => setMarkIn(Number(montagePlayback.playhead.toFixed(2)))}
+                >
+                  [ 设起点 {markIn != null ? clock(markIn) : ''}
+                </button>
+                <button
+                  className="dc-btn dc-btn-xs"
+                  onClick={() => setMarkOut(Number(montagePlayback.playhead.toFixed(2)))}
+                >
+                  ] 设终点 {markOut != null ? clock(markOut) : ''}
+                </button>
+                {(markIn != null || markOut != null) && (
+                  <button
+                    className="dc-btn dc-btn-xs"
+                    onClick={() => {
+                      setMarkIn(null);
+                      setMarkOut(null);
+                    }}
+                  >
+                    清空 (Esc)
+                  </button>
+                )}
+              </div>
+              {markIn != null && markOut != null && Math.abs(markOut - markIn) >= 0.4 && (
+                <button
+                  className="dc-btn dc-btn-primary dc-btn-xs"
+                  onClick={() => void handleAppendInlineMark()}
+                >
+                  Enter 加入时间线 ({Math.abs(markOut - markIn).toFixed(1)}s)
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+
+      <VerticalSplitHandle
+        onDragStart={beginRightResize}
+        onDragTotal={dragRightTotal}
+        onDragEnd={finishSideResize}
+        onReset={() => {
+          setRightW(350);
+          latestSplitRef.current.right = 350;
+          saveSplitNum('montageRightWidth', 350);
+        }}
+      />
+
+      {/* RIGHT PANE: Candidates + Rough Timeline */}
+      <div
+        style={{
+          width: sideWidths.right,
+          flexShrink: 0,
+          display: 'flex',
+          flexDirection: 'column',
+          background: 'var(--panel)',
+          overflow: 'hidden'
+        }}
+      >
+        {/* Top half: Montage Candidates */}
+        <div
+          style={{
+            height: resolvedRightUpperH,
+            flexShrink: 0,
+            display: 'flex',
+            flexDirection: 'column',
+            overflow: 'hidden'
+          }}
+        >
+          <div style={{ padding: '8px 10px', borderBottom: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+              <strong style={{ fontSize: 12.5 }}>候选方案 ({project.montageCandidates.length})</strong>
+              <div style={{ display: 'flex', gap: 4 }}>
+                <button
+                  className="dc-btn dc-btn-xs"
+                  disabled={locked || isProjectDirecting || isProjectAnalyzing}
+                  title="0 秒免费本地规则重排候选方案"
+                  onClick={() =>
+                    void runStudioAction(() =>
+                      window.dramacut.refreshLocalCandidates({
+                        checkedIDs,
+                        incrementSeed: true
+                      })
+                    )
+                  }
+                >
+                  <RefreshCw size={11} />
+                  秒换一批
+                </button>
+                <button
+                  className="dc-btn dc-btn-primary dc-btn-xs"
+                  disabled={locked || project.sources.length === 0 || isProjectDirecting}
+                  title={
+                    isProjectDirecting
+                      ? isDirectingRunning
+                        ? 'AI 总编导正在编排方案，请稍候…'
+                        : `已加入后台队列，前方还有 ${directingJobIndex} 个任务`
+                      : '调用大模型理解高光剧情，按投流节奏智能编排方案'
+                  }
+                  onClick={() =>
+                    void runStudioAction(() => window.dramacut.requestAIMontageDirection(checkedIDs))
+                  }
+                >
+                  {isProjectDirecting ? (
+                    <Loader2 size={11} style={{ animation: 'spin 1s linear infinite' }} />
+                  ) : (
+                    <Sparkles size={11} />
+                  )}
+                  {isProjectDirecting ? (isDirectingRunning ? '编排中…' : '排队中…') : 'AI 编排'}
+                </button>
+              </div>
+            </div>
+
+            {/* Target Duration + Scope + Cut Style */}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
+              {[30, 45, 60, 90, 120].map((sec) => (
+                <button
+                  key={sec}
+                  className={`dc-btn dc-btn-xs ${Math.round(project.target) === sec ? 'dc-btn-primary' : ''}`}
+                  onClick={() =>
+                    void runStudioAction(() =>
+                      window.dramacut.refreshLocalCandidates({
+                        checkedIDs,
+                        incrementSeed: false,
+                        newTarget: sec
+                      })
+                    )
+                  }
+                >
+                  {sec}s
+                </button>
+              ))}
+              <input
+                className="dc-input mono"
+                style={{ width: 52, padding: '2px 5px', fontSize: 11 }}
+                placeholder={`${Math.round(project.target)}s`}
+                value={customTargetInput}
+                onChange={(e) => setCustomTargetInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    const v = Number(customTargetInput);
+                    if (Number.isFinite(v) && v >= 10 && v <= 600) {
+                      void runStudioAction(() =>
+                        window.dramacut.refreshLocalCandidates({
+                          checkedIDs,
+                          incrementSeed: false,
+                          newTarget: v
+                        })
+                      );
+                      setCustomTargetInput('');
+                    }
+                  }
+                }}
+              />
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                {CANDIDATE_SCOPE_MODES.map((m) => (
+                  <button
+                    key={m}
+                    className={`dc-btn dc-btn-xs ${project.candidateScope === m ? 'dc-btn-primary' : ''}`}
+                    onClick={() =>
+                      void runStudioAction(() =>
+                        window.dramacut.refreshLocalCandidates({
+                          checkedIDs,
+                          incrementSeed: false,
+                          newScope: m
+                        })
+                      )
+                    }
+                  >
+                    {m}
+                  </button>
+                ))}
+                {CUT_STYLES.map((st) => (
+                  <button
+                    key={st}
+                    className={`dc-btn dc-btn-xs ${project.preferredCutStyle === st ? 'dc-btn-primary' : ''}`}
+                    onClick={() =>
+                      void runStudioAction(() =>
+                        window.dramacut.refreshLocalCandidates({
+                          checkedIDs,
+                          incrementSeed: false,
+                          newCutStyle: st
+                        })
+                      )
+                    }
+                  >
+                    {st}
+                  </button>
+                ))}
+              </div>
+              {project.montageCandidates.length > 0 && (
+                <button
+                  className="dc-btn dc-btn-xs"
+                  onClick={() => setShowBatchExportModal(true)}
+                >
+                  批量导出
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div
+            ref={candidatesListRef}
+            style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 8, display: 'flex', flexDirection: 'column', gap: 6 }}
+          >
+            {isProjectDirecting && directingJob && (
+              <div
+                style={{
+                  padding: '8px 10px',
+                  borderRadius: 8,
+                  background: 'color-mix(in srgb, var(--processing) 12%, transparent)',
+                  border: '1px solid color-mix(in srgb, var(--processing) 36%, transparent)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  flexShrink: 0
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                  <Loader2
+                    size={14}
+                    color="var(--processing)"
+                    style={{ animation: 'spin 1s linear infinite', flexShrink: 0 }}
+                  />
+                  <div style={{ minWidth: 0 }}>
+                    <div className="truncate" style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-primary)' }}>
+                      {isDirectingRunning
+                        ? snapshot.activeJobPhase || 'AI 总编导正在编排方案…'
+                        : `AI 编排排队中（前方 ${directingJobIndex} 个任务）`}
+                    </div>
+                    <div className="truncate" style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 1 }}>
+                      {isDirectingRunning
+                        ? '正在调用大模型重组高光剧情顺序，请稍候'
+                        : `当前执行：${snapshot.taskQueue[0]?.title ?? '后台任务'}`}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  className="dc-btn dc-btn-xs dc-btn-danger"
+                  style={{ flexShrink: 0 }}
+                  onClick={() => void runStudioAction(() => window.dramacut.cancelJob(directingJob.id))}
+                >
+                  取消
+                </button>
+              </div>
+            )}
+
+            {!isProjectDirecting && aiDirectDoneNotice && (
+              <div
+                style={{
+                  padding: '6px 10px',
+                  borderRadius: 8,
+                  background: 'color-mix(in srgb, var(--success) 12%, transparent)',
+                  border: '1px solid color-mix(in srgb, var(--success) 35%, transparent)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  flexShrink: 0
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                  <CheckCircle2 size={13} color="var(--success)" style={{ flexShrink: 0 }} />
+                  <span className="truncate" style={{ fontSize: 11.5, color: 'var(--text-primary)' }}>
+                    {aiDirectDoneNotice}
+                  </span>
+                </div>
+                <button
+                  onClick={() => setAiDirectDoneNotice(null)}
+                  style={{ color: 'var(--text-tertiary)', display: 'inline-flex', flexShrink: 0 }}
+                  title="关闭提示"
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            )}
+
+            {project.montageCandidates.length === 0 ? (
+              !isProjectDirecting && (
+                <div style={{ padding: 20, textAlign: 'center', color: 'var(--text-tertiary)', fontSize: 12 }}>
+                  分析完成后将自动生成多种节奏的候选成片方案
+                </div>
+              )
+            ) : (
+              project.montageCandidates.map((cand) => {
+                const isActive = project.activeCandidateID === cand.id;
+                const dur = candidateDuration(cand);
+                const badgeText = cand.badge?.trim() || '';
+                const showBadge = Boolean(badgeText) && badgeText !== cand.style;
+                const isAIBadge = /ai/i.test(badgeText);
+                return (
+                  <div
+                    key={cand.id}
+                    onClick={() => void runStudioAction(() => window.dramacut.applyCandidate(cand.id))}
+                    style={{
+                      padding: 8,
+                      borderRadius: 8,
+                      cursor: 'pointer',
+                      background: isActive
+                        ? 'color-mix(in srgb, var(--accent) 14%, transparent)'
+                        : 'var(--card)',
+                      border: isActive
+                        ? '1px solid var(--accent)'
+                        : '1px solid var(--border)',
+                      opacity: isProjectDirecting ? 0.72 : 1,
+                      transition: 'opacity 0.15s ease'
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
+                        <span
+                          className="dc-badge"
+                          style={{
+                            background: cand.style === '顺剪' ? 'color-mix(in srgb, var(--processing) 20%, transparent)' : 'color-mix(in srgb, var(--warning) 20%, transparent)',
+                            color: cand.style === '顺剪' ? 'var(--processing)' : 'var(--warning)',
+                            fontSize: 10
+                          }}
+                        >
+                          {cand.style}
+                        </span>
+                        <span className="truncate" style={{ fontSize: 12, fontWeight: 600 }}>
+                          {cand.title}
+                        </span>
+                      </div>
+                      <span className="mono" style={{ fontSize: 11, color: 'var(--accent)', fontWeight: 700 }}>
+                        {clock(dur)}
+                      </span>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', marginTop: 4 }}>
+                      {showBadge && (
+                        <span
+                          className="dc-badge"
+                          style={{
+                            padding: '1px 6px',
+                            fontSize: 10,
+                            background: isAIBadge
+                              ? 'color-mix(in srgb, var(--accent) 18%, transparent)'
+                              : 'var(--card-secondary)',
+                            color: isAIBadge ? 'var(--accent)' : 'var(--text-secondary)',
+                            border: isAIBadge
+                              ? '1px solid color-mix(in srgb, var(--accent) 35%, transparent)'
+                              : '1px solid var(--border)'
+                          }}
+                        >
+                          {isAIBadge && <Sparkles size={9} />}
+                          {badgeText}
+                        </span>
+                      )}
+                      <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                        {cand.subtitle} · {cand.clips.length}段 · {cand.score}分
+                      </span>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+
+        <HorizontalSplitHandle
+          onDragStart={() => {
+            dragAnchorRef.current.rightUpper = resolvedRightUpperH;
+            latestSplitRef.current.rightUpper = resolvedRightUpperH;
+          }}
+          onDragTotal={(dy) => {
+            const next = LayoutMetrics.clampVerticalSplitHeight({
+              startHeight: dragAnchorRef.current.rightUpper,
+              deltaY: dy,
+              minUpper: 180,
+              minLower: 220,
+              availableHeight: totalBodyHeight
+            });
+            latestSplitRef.current.rightUpper = next;
+            setRightUpperH(next);
+          }}
+          onDragEnd={() => {
+            saveSplitNum('montageRightUpperHeight', latestSplitRef.current.rightUpper);
+          }}
+          onReset={() => {
+            setRightUpperH(330);
+            latestSplitRef.current.rightUpper = 330;
+            saveSplitNum('montageRightUpperHeight', 330);
+          }}
+        />
+
+        {/* Bottom half: Rough Timeline */}
+        <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+          <div
+            style={{
+              padding: '8px 10px',
+              borderBottom: '1px solid var(--border)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 6,
+              position: 'relative'
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <strong style={{ fontSize: 12.5 }}>初剪时间线 ({project.clips.length})</strong>
+              <span className="mono" style={{ fontSize: 11, color: 'var(--accent)' }}>
+                {clock(projectDuration(project.clips))}
+              </span>
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+              <button
+                className="dc-btn dc-btn-primary dc-btn-xs"
+                disabled={project.clips.length === 0}
+                onClick={() => {
+                  playTimelineFromIndex(project.clips, 0, 0);
+                  setSeekTarget(0);
+                  setSeekToken((n) => n + 1);
+                }}
+              >
+                <Play size={11} fill="currentColor" />
+                0秒连播
+              </button>
+              <button
+                className="dc-btn dc-btn-xs"
+                disabled={project.clips.length === 0}
+                title="保存当前时间线快照"
+                onClick={() => void runStudioAction(() => window.dramacut.saveTimelineVersion())}
+              >
+                存快照
+              </button>
+              <button
+                className="dc-btn dc-btn-xs"
+                disabled={project.versions.length === 0}
+                title="恢复历史版本"
+                onClick={() => setVersionsOpen((v) => !v)}
+              >
+                <History size={12} />
+              </button>
+            </div>
+
+            {versionsOpen && (
+              <div
+                className="dc-context-menu"
+                style={{ top: '100%', right: 10, width: 220, maxHeight: 220, overflowY: 'auto' }}
+              >
+                {project.versions.map((ver, i) => (
+                  <button
+                    key={ver.id}
+                    className="dc-context-item"
+                    onClick={() => {
+                      setVersionsOpen(false);
+                      void runStudioAction(() => window.dramacut.restoreTimelineVersion(ver.id));
+                    }}
+                  >
+                    <span>版本 #{project.versions.length - i}</span>
+                    <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-tertiary)' }}>
+                      {ver.clips.length}段 · {clock(projectDuration(ver.clips))}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 8, display: 'flex', flexDirection: 'column', gap: 5 }}>
+            {project.clips.length === 0 ? (
+              <div style={{ padding: 24, textAlign: 'center', color: 'var(--text-tertiary)', fontSize: 12 }}>
+                点击高光「+ 时间线」或应用候选方案即可开始排片
+              </div>
+            ) : (
+              (dragPreviewClips ?? project.clips).map((clip, idx) => {
+                const src = sourceByID.get(clip.source);
+                const thumbKey = `${clip.source}:${Math.round(clip.pick.start * 10)}`;
+                const thumbUrl = clipThumbs[thumbKey];
+                const isSelected = activeTimelineClipID === clip.id;
+
+                return (
+                  <div
+                    key={clip.id}
+                    draggable
+                    onDragStart={() => handleDragStartClip(idx)}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      handleDragOverClip(idx);
+                    }}
+                    onDragEnd={handleDragEndClip}
+                    onClick={() => {
+                      setActiveTimelineClipID(clip.id);
+                      let offset = 0;
+                      for (let k = 0; k < idx; k++) offset += clipLength(project.clips[k]);
+                      playTimelineFromIndex(project.clips, idx, 0);
+                      setSeekTarget(offset);
+                      setSeekToken((n) => n + 1);
+                    }}
+                    style={{
+                      padding: 6,
+                      borderRadius: 7,
+                      background: isSelected
+                        ? 'color-mix(in srgb, var(--accent) 14%, transparent)'
+                        : 'var(--card)',
+                      border: isSelected ? '1px solid var(--accent)' : '1px solid var(--border)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 8,
+                      cursor: 'grab'
+                    }}
+                  >
+                    <div
+                      style={{
+                        width: 32,
+                        height: 44,
+                        borderRadius: 4,
+                        background: '#080B10',
+                        overflow: 'hidden',
+                        flexShrink: 0,
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center'
+                      }}
+                    >
+                      {thumbUrl ? (
+                        <img src={thumbUrl} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                      ) : (
+                        <Film size={13} color="var(--text-tertiary)" />
+                      )}
+                    </div>
+
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                        <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-tertiary)' }}>
+                          #{idx + 1}
+                        </span>
+                        <span
+                          className="dc-badge"
+                          style={{ background: roleColor(clip.pick.role, palette), color: '#fff', fontSize: 9.5 }}
+                        >
+                          {NARRATIVE_ROLE_LABELS[clip.pick.role]}
+                        </span>
+                        <span style={{ fontSize: 11, fontWeight: 600 }}>
+                          EP{src?.episode ?? '?'} · {clipLength(clip).toFixed(1)}s
+                        </span>
+                      </div>
+                      <div className="truncate" style={{ fontSize: 11.5, marginTop: 2 }}>
+                        {clip.pick.reason}
+                      </div>
+                      <div className="mono" style={{ fontSize: 10, color: 'var(--text-tertiary)' }}>
+                        {clock(clip.pick.start)} – {clock(clip.pick.end)}
+                      </div>
+                    </div>
+
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                      <button
+                        className="dc-btn dc-btn-xs"
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          setTrimTarget({
+                            kind: 'timelineClip',
+                            clipID: clip.id,
+                            sourceID: clip.source,
+                            start: clip.pick.start,
+                            end: clip.pick.end
+                          });
+                        }}
+                      >
+                        精修
+                      </button>
+                      <button
+                        className="dc-btn dc-btn-xs dc-btn-danger"
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          const next = project.clips.filter((c) => c.id !== clip.id);
+                          void runStudioAction(() => window.dramacut.setTimelineClips(next, '移除片段'));
+                        }}
+                      >
+                        删除
+                      </button>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          {/* Export Actions Footer */}
+          <div
+            style={{
+              padding: 10,
+              borderTop: '1px solid var(--border)',
+              background: 'var(--surface)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 6
+            }}
+          >
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button
+                className="dc-btn dc-btn-primary"
+                style={{ flex: 1 }}
+                disabled={project.clips.length === 0}
+                onClick={() => void runStudioAction(() => window.dramacut.exportSingle())}
+              >
+                <Download size={13} />
+                导出成品
+              </button>
+              <button
+                className="dc-btn"
+                disabled={project.clips.length === 0}
+                onClick={async () => {
+                  const activeCand = project.montageCandidates.find(
+                    (c) => c.id === project.activeCandidateID
+                  );
+                  const stem = buildMontageExportStem({
+                    projectName: project.name,
+                    clips: project.clips,
+                    sources: project.sources,
+                    candidateTitle: activeCand?.title ?? null,
+                    cutStyle: project.preferredCutStyle ?? '顺剪',
+                    durationSeconds: projectDuration(project.clips),
+                    includeProjectName: Boolean(snapshot.displaySettings.includeProjectNameInExport)
+                  });
+                  const defaultDir = getModuleExportDirPreview(
+                    snapshot.displaySettings.exportFolderPath || snapshot.defaultExportFolderPath,
+                    project.name,
+                    'montage'
+                  );
+                  const dest = await window.dramacut.pickSavePath(`${stem}.mp4`, defaultDir);
+                  if (dest) {
+                    await runStudioAction(() => window.dramacut.exportSingle(dest));
+                  }
+                }}
+              >
+                另存…
+              </button>
+            </div>
+            <button
+              className="dc-btn"
+              disabled={project.clips.length === 0}
+              title="保存混剪成片至 01_高光混剪 并送入特效台（同内容未改动时 0 秒复用）"
+              onClick={async () => {
+                await runStudioAction(() => window.dramacut.sendMontageToEffects());
+                setActiveModule('effects');
+              }}
+            >
+              <Wand2 size={13} />
+              导出并送入特效台
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Source Context Menu */}
+      {contextMenu && (
+        <div
+          className="dc-context-menu"
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <button
+            className="dc-context-item"
+            onClick={() => {
+              const s = contextMenu.source;
+              setContextMenu(null);
+              void runStudioAction(() => window.dramacut.reanalyzeSingle(s.id, false));
+            }}
+          >
+            重新分析此集
+          </button>
+          <button
+            className="dc-context-item"
+            onClick={() => {
+              const s = contextMenu.source;
+              setContextMenu(null);
+              void runStudioAction(() => window.dramacut.reanalyzeSingle(s.id, true));
+            }}
+          >
+            保留台词重选高光
+          </button>
+          <button
+            className="dc-context-item"
+            onClick={() => {
+              const s = contextMenu.source;
+              setContextMenu(null);
+              setEditEpisodeSourceID(s.id);
+            }}
+          >
+            编辑集数与语言…
+          </button>
+          <button
+            className="dc-context-item"
+            onClick={() => {
+              const s = contextMenu.source;
+              setContextMenu(null);
+              void runStudioAction(() => window.dramacut.relocateSource(s.id));
+            }}
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+              <FolderOpen size={12} />
+              重新定位原片…
+            </span>
+          </button>
+          <div className="dc-context-sep" />
+          <button
+            className="dc-context-item danger"
+            disabled={removeDisabled}
+            onClick={() => {
+              const s = contextMenu.source;
+              setContextMenu(null);
+              requestRemoveSources([s.id]);
+            }}
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+              <Trash2 size={12} />
+              从项目移除
+            </span>
+          </button>
+        </div>
+      )}
+
+      {/* Confirm Remove Sources Modal */}
+      {pendingRemoveSourceIDs && pendingRemoveSourceIDs.length > 0 && (
+        <ConfirmRemoveSourcesModal
+          sourceIDs={pendingRemoveSourceIDs}
+          disabled={removeDisabled}
+          onClose={() => setPendingRemoveSourceIDs(null)}
+          onConfirm={async (ids) => {
+            await executeRemoveSources(ids);
+            setPendingRemoveSourceIDs(null);
+          }}
+        />
+      )}
+
+      {/* Batch Export Candidates Modal */}
+      {showBatchExportModal && (
+        <BatchExportModal onClose={() => setShowBatchExportModal(false)} />
+      )}
+
+      {/* Edit Episode Modal */}
+      {editEpisodeSourceID && (
+        <EditEpisodeModal
+          sourceID={editEpisodeSourceID}
+          onClose={() => setEditEpisodeSourceID(null)}
+        />
+      )}
+    </div>
+  );
+};
+
+const BatchExportModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
+  const snapshot = useStudioStore((s) => s.snapshot);
+  const project = getCurrentProject(snapshot);
+  const [selectedIDs, setSelectedIDs] = useState<Record<string, boolean>>(() => {
+    const init: Record<string, boolean> = {};
+    for (const c of project?.montageCandidates ?? []) init[c.id] = true;
+    return init;
+  });
+  const [resolution, setResolution] = useState<ExportResolution>(
+    snapshot?.displaySettings.exportResolution ?? '沿用首段画幅'
+  );
+  const [customParentDir, setCustomParentDir] = useState('');
+  const [customBatchName, setCustomBatchName] = useState('');
+
+  if (!project || !snapshot) return null;
+  const chosenCands = project.montageCandidates.filter((c) => selectedIDs[c.id]);
+  const chosen = chosenCands.map((c) => c.id);
+  const exportRoot =
+    snapshot.displaySettings.exportFolderPath || snapshot.defaultExportFolderPath;
+  const defaultParentDir = getModuleExportDirPreview(exportRoot, project.name, 'montage');
+  const activeParentDir = customParentDir.trim() || defaultParentDir;
+  const defaultBatchName = buildMontageBatchFolderName({
+    scope: project.candidateScope,
+    candidates: chosenCands.length > 0 ? chosenCands : project.montageCandidates,
+    sources: project.sources
+  });
+  const effectiveBatchName = sanitizeNameSegment(
+    customBatchName.trim() || defaultBatchName,
+    64,
+    defaultBatchName
+  );
+  const previewFolderPath = joinDisplayPath(activeParentDir, effectiveBatchName);
+  const firstSampleFile =
+    chosenCands.length > 0
+      ? `${buildMontageExportStem({
+          projectName: project.name,
+          clips: chosenCands[0].clips,
+          sources: project.sources,
+          candidateTitle: chosenCands[0].title,
+          cutStyle: chosenCands[0].style,
+          durationSeconds: candidateDuration(chosenCands[0]),
+          batchIndex: 1,
+          includeProjectName: Boolean(snapshot.displaySettings.includeProjectNameInExport)
+        })}.mp4`
+      : '';
+
+  return (
+    <div className="dc-modal-backdrop" onClick={onClose}>
+      <div className="dc-modal" onClick={(e) => e.stopPropagation()} style={{ width: 520, padding: 16, gap: 12 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <strong style={{ fontSize: 14 }}>批量导出候选成片</strong>
+          <button onClick={onClose}><X size={16} /></button>
+        </div>
+
+        <div style={{ maxHeight: 220, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6 }}>
+          {project.montageCandidates.map((c) => (
+            <label
+              key={c.id}
+              style={{
+                padding: '7px 10px',
+                borderRadius: 7,
+                background: 'var(--card)',
+                border: '1px solid var(--border)',
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+                cursor: 'pointer'
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={Boolean(selectedIDs[c.id])}
+                onChange={(e) => setSelectedIDs((p) => ({ ...p, [c.id]: e.target.checked }))}
+              />
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ fontSize: 12, fontWeight: 600 }}>{c.title}</div>
+                <div style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
+                  {c.style} · {clock(candidateDuration(c))} · {c.clips.length}段
+                </div>
+              </div>
+            </label>
+          ))}
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+          <span style={{ fontSize: 12 }}>输出画幅</span>
+          <select
+            className="dc-select"
+            value={resolution}
+            onChange={(e) => setResolution(e.target.value as ExportResolution)}
+          >
+            {EXPORT_RESOLUTIONS.map((r) => (
+              <option key={r} value={r}>{r}</option>
+            ))}
+          </select>
+        </div>
+
+        {/* Export Destination & Batch Folder Preview */}
+        <div
+          style={{
+            padding: 10,
+            borderRadius: 8,
+            background: 'var(--card)',
+            border: '1px solid var(--border)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 7
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+            <span style={{ fontSize: 11.5, fontWeight: 600 }}>导出位置与批次目录</span>
+            <div style={{ display: 'flex', gap: 4 }}>
+              <button
+                className="dc-btn dc-btn-xs"
+                onClick={async () => {
+                  const picked = await window.dramacut.pickFilesOrFolders({
+                    title: '选择本次批量导出父目录',
+                    multiple: false,
+                    directories: true
+                  });
+                  if (picked[0]) setCustomParentDir(picked[0]);
+                }}
+              >
+                <FolderOpen size={11} />
+                换目录…
+              </button>
+              {customParentDir && (
+                <button
+                  className="dc-btn dc-btn-xs"
+                  title="恢复默认目录"
+                  onClick={() => setCustomParentDir('')}
+                >
+                  恢复默认
+                </button>
+              )}
+            </div>
+          </div>
+
+          <input
+            className="dc-input"
+            style={{ fontSize: 11.5 }}
+            placeholder={`批次文件夹名（默认：${defaultBatchName}）`}
+            value={customBatchName}
+            onChange={(e) => setCustomBatchName(e.target.value)}
+          />
+
+          <div
+            className="mono"
+            style={{
+              fontSize: 10.5,
+              color: 'var(--text-tertiary)',
+              lineHeight: 1.45,
+              wordBreak: 'break-all'
+            }}
+          >
+            <div>保存至：{previewFolderPath}</div>
+            {firstSampleFile && <div>首条示例：{firstSampleFile}</div>}
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+          <button className="dc-btn" onClick={onClose}>取消</button>
+          <button
+            className="dc-btn dc-btn-primary"
+            disabled={chosen.length === 0}
+            onClick={async () => {
+              await runStudioAction(() =>
+                window.dramacut.enqueueBatchExport(chosen, resolution, {
+                  customParentDir: customParentDir.trim() || null,
+                  batchName: customBatchName.trim() || null
+                })
+              );
+              onClose();
+            }}
+          >
+            加入导出队列 ({chosen.length})
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+const EditEpisodeModal: React.FC<{ sourceID: string; onClose: () => void }> = ({ sourceID, onClose }) => {
+  const snapshot = useStudioStore((s) => s.snapshot);
+  const project = getCurrentProject(snapshot);
+  const source = project?.sources.find((s) => s.id === sourceID);
+
+  const [episode, setEpisode] = useState(String(source?.episode ?? 1));
+  const [audio, setAudio] = useState<string>(source?.audio != null ? String(source.audio) : 'none');
+  const [forcedLanguage, setForcedLanguage] = useState(source?.forcedLanguage ?? '');
+
+  if (!source) return null;
+
+  return (
+    <div className="dc-modal-backdrop" onClick={onClose}>
+      <div className="dc-modal" onClick={(e) => e.stopPropagation()} style={{ width: 420, padding: 16, gap: 12 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <strong style={{ fontSize: 14 }}>编辑素材信息</strong>
+          <button onClick={onClose}><X size={16} /></button>
+        </div>
+
+        <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }} className="truncate">
+          {SourceLanguageHelper.sourceDisplayName(source)}
+        </div>
+
+        <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+          <span>集数 (EP)</span>
+          <input
+            type="number"
+            min={1}
+            className="dc-input"
+            value={episode}
+            onChange={(e) => setEpisode(e.target.value)}
+          />
+        </label>
+
+        <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+          <span>音轨选择</span>
+          <select className="dc-select" value={audio} onChange={(e) => setAudio(e.target.value)}>
+            <option value="none">无音轨 / 跳过语音识别</option>
+            {source.tracks.map((tr) => (
+              <option key={tr.index} value={String(tr.index)}>
+                音轨 #{tr.index} {tr.name ? `· ${tr.name}` : ''} {tr.isDefault ? '(默认)' : ''}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+          <span>识别语言（留空自动识别）</span>
+          <select
+            className="dc-select"
+            value={forcedLanguage}
+            onChange={(e) => setForcedLanguage(e.target.value)}
+          >
+            {SourceLanguageHelper.forcedLanguageOptions.map((code) => (
+              <option key={code} value={code}>
+                {SourceLanguageHelper.labels[code] ?? code}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        {(source.through > 0 || source.visualThrough > 0) && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, color: 'var(--warning)' }}>
+            <AlertTriangle size={13} />
+            若修改音轨或语言并清空旧转录，需重新执行分析
+          </div>
+        )}
+
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+          <button className="dc-btn" onClick={onClose}>取消</button>
+          <button
+            className="dc-btn dc-btn-primary"
+            onClick={async () => {
+              const ep = Math.max(1, Number.parseInt(episode, 10) || 1);
+              const audioIdx = audio === 'none' ? null : Number.parseInt(audio, 10);
+              const changedAudioOrLang =
+                audioIdx !== (source.audio ?? null) || forcedLanguage !== source.forcedLanguage;
+              await runStudioAction(() =>
+                window.dramacut.updateSource(
+                  source.id,
+                  { episode: ep, audio: Number.isFinite(audioIdx as number) ? audioIdx : null, forcedLanguage },
+                  changedAudioOrLang
+                )
+              );
+              onClose();
+            }}
+          >
+            保存设置
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+const ConfirmRemoveSourcesModal: React.FC<{
+  sourceIDs: string[];
+  disabled: boolean;
+  onClose: () => void;
+  onConfirm: (ids: string[]) => Promise<void>;
+}> = ({ sourceIDs, disabled, onClose, onConfirm }) => {
+  const snapshot = useStudioStore((s) => s.snapshot);
+  const project = getCurrentProject(snapshot);
+  const [submitting, setSubmitting] = useState(false);
+
+  if (!project || !snapshot) return null;
+
+  const idSet = new Set(sourceIDs);
+  const targets = project.sources.filter((s) => idSet.has(s.id));
+  if (targets.length === 0) return null;
+
+  const targetSet = new Set(targets.map((s) => s.id));
+  const analyzedCount = targets.filter(isSourceAnalyzed).length;
+  const affectedClipCount = project.clips.filter((c) => targetSet.has(c.source)).length;
+  const affectedCandidateCount = project.montageCandidates.filter((cand) =>
+    cand.clips.some((c) => targetSet.has(c.source))
+  ).length;
+  const modKey = modShortcutLabel(snapshot.platform);
+
+  const handleConfirm = async () => {
+    if (submitting || disabled) return;
+    setSubmitting(true);
+    try {
+      await onConfirm(targets.map((s) => s.id));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="dc-modal-backdrop" onClick={onClose}>
+      <div
+        className="dc-modal"
+        onClick={(e) => e.stopPropagation()}
+        style={{ width: 440, padding: 16, gap: 12 }}
+      >
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <strong style={{ fontSize: 14, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <Trash2 size={15} color="var(--danger)" />
+            确认从项目移除剧集
+          </strong>
+          <button onClick={onClose} aria-label="关闭">
+            <X size={16} />
+          </button>
+        </div>
+
+        <div style={{ fontSize: 12.5, color: 'var(--text-primary)', lineHeight: 1.5 }}>
+          确定要从当前项目移除以下 <strong>{targets.length}</strong> 集剧集吗？
+        </div>
+
+        <div
+          style={{
+            maxHeight: 180,
+            overflowY: 'auto',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 5,
+            padding: 8,
+            borderRadius: 8,
+            background: 'var(--card)',
+            border: '1px solid var(--border)'
+          }}
+        >
+          {targets.map((src) => {
+            const analyzed = isSourceAnalyzed(src);
+            const clipRefs = project.clips.filter((c) => c.source === src.id).length;
+            return (
+              <div
+                key={src.id}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  fontSize: 12
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                  <span
+                    className="dc-badge mono"
+                    style={{
+                      background: 'var(--card-secondary)',
+                      color: 'var(--accent)',
+                      fontSize: 10.5
+                    }}
+                  >
+                    EP{String(src.episode).padStart(2, '0')}
+                  </span>
+                  <span className="truncate">{SourceLanguageHelper.sourceDisplayName(src)}</span>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+                  {analyzed && (
+                    <span
+                      className="dc-badge"
+                      style={{
+                        background: 'color-mix(in srgb, var(--warning) 16%, transparent)',
+                        color: 'var(--warning)',
+                        fontSize: 10
+                      }}
+                    >
+                      已分析
+                    </span>
+                  )}
+                  {clipRefs > 0 && (
+                    <span
+                      className="dc-badge"
+                      style={{
+                        background: 'color-mix(in srgb, var(--danger) 14%, transparent)',
+                        color: 'var(--danger)',
+                        fontSize: 10
+                      }}
+                    >
+                      时间线 {clipRefs} 段
+                    </span>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {(analyzedCount > 0 || affectedClipCount > 0 || affectedCandidateCount > 0) && (
+          <div
+            style={{
+              padding: '8px 10px',
+              borderRadius: 8,
+              background: 'color-mix(in srgb, var(--warning) 12%, transparent)',
+              border: '1px solid color-mix(in srgb, var(--warning) 35%, transparent)',
+              color: 'var(--warning)',
+              fontSize: 11.5,
+              display: 'flex',
+              alignItems: 'flex-start',
+              gap: 7,
+              lineHeight: 1.5
+            }}
+          >
+            <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 2 }} />
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+              {analyzedCount > 0 && (
+                <span>其中 {analyzedCount} 集已有 AI 分析/台词数据，移出后将从当前项目一并移除。</span>
+              )}
+              {affectedClipCount > 0 && (
+                <span>当前时间线中关联的 {affectedClipCount} 个片段将被同步清理。</span>
+              )}
+              {affectedCandidateCount > 0 && (
+                <span>关联的 {affectedCandidateCount} 套混剪候选方案也将同步更新或清理。</span>
+              )}
+            </div>
+          </div>
+        )}
+
+        <div style={{ fontSize: 11.5, color: 'var(--text-tertiary)', lineHeight: 1.5 }}>
+          仅从当前项目移除，不会删除本地或素材库中的原视频文件；误删后可按{' '}
+          <span className="mono">{modKey}Z</span> 撤销恢复（含台词与高光）。
+        </div>
+
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+          <button className="dc-btn" disabled={submitting} onClick={onClose}>
+            取消
+          </button>
+          <button
+            className="dc-btn dc-btn-danger"
+            disabled={submitting || disabled}
+            onClick={() => void handleConfirm()}
+          >
+            <Trash2 size={12} />
+            {submitting ? '移除中…' : `确认移除 (${targets.length} 集)`}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};

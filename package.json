@@ -1,0 +1,42 @@
+{
+  "name": "dramacut-studio",
+  "productName": "幕剪",
+  "version": "1.0.0",
+  "description": "幕剪 · 跨平台竖屏短剧剪辑台（混剪台 · 特效台 · 拼接台 · 素材库 · 我的项目）",
+  "main": "./out/main/index.js",
+  "author": "DramaCut Studio",
+  "license": "MIT",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "preview": "electron-vite preview",
+    "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
+    "test": "vitest run",
+    "setup:assets": "node scripts/setup-local-assets.mjs",
+    "generate:icons": "node scripts/generate-icons.mjs",
+    "fetch:runtime": "node scripts/fetch-runtime.mjs",
+    "dist:mac": "npm run build && electron-builder --mac dmg zip",
+    "dist:mac:all": "npm run build && electron-builder --mac dmg zip --arm64 --x64",
+    "dist:win": "npm run build && electron-builder --win nsis portable",
+    "dist:linux": "npm run build && electron-builder --linux AppImage deb",
+    "dist:dir": "npm run build && electron-builder --dir -c.electronDist=node_modules/electron/dist"
+  },
+  "dependencies": {
+    "chokidar": "^4.0.1",
+    "lucide-react": "^0.460.0",
+    "zustand": "^5.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.9.0",
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^4.3.3",
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8",
+    "electron-vite": "^2.3.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "typescript": "^5.6.3",
+    "vitest": "^2.1.5"
+  }
+}
