@@ -25,7 +25,8 @@ export const EXPORT_MODULE_LABELS: Record<ExportModuleKind, string> = {
 
 export const EXPORT_MODULE_ORDER: ExportModuleKind[] = ['montage', 'effects', 'stitch'];
 
-const GENERIC_FOLDER_NAMES = new Set([
+// OS/library root containers: never climb above these to grandparent (which is typically `/Users/<username>`)
+const ROOT_BOUNDARY_FOLDERS = new Set([
   'desktop',
   'downloads',
   'documents',
@@ -37,14 +38,6 @@ const GENERIC_FOLDER_NAMES = new Set([
   'temp',
   'users',
   'home',
-  'raw',
-  'clips',
-  'episodes',
-  'video',
-  'media',
-  'assets',
-  'ep',
-  'eps',
   'new folder',
   'untitled folder',
   '桌面',
@@ -57,6 +50,21 @@ const GENERIC_FOLDER_NAMES = new Set([
   '幕剪素材库',
   '幕剪成品',
   '新建文件夹',
+  '01_高光混剪',
+  '02_特效包装',
+  '03_拼接投放'
+]);
+
+// Sub-containers that commonly live INSIDE a drama folder (e.g. `千金归来/正片/EP01.mp4`)
+const SUBCONTAINER_GENERIC_FOLDERS = new Set([
+  'raw',
+  'clips',
+  'episodes',
+  'video',
+  'media',
+  'assets',
+  'ep',
+  'eps',
   '全集',
   '正片',
   '成片',
@@ -64,10 +72,12 @@ const GENERIC_FOLDER_NAMES = new Set([
   '素材',
   '分集',
   '视频素材',
-  '短剧',
-  '01_高光混剪',
-  '02_特效包装',
-  '03_拼接投放'
+  '短剧'
+]);
+
+const GENERIC_FOLDER_NAMES = new Set([
+  ...ROOT_BOUNDARY_FOLDERS,
+  ...SUBCONTAINER_GENERIC_FOLDERS
 ]);
 
 const VIDEO_EXT_RE = /\.(mp4|mov|m4v|webm|mkv|avi)$/i;
@@ -543,6 +553,12 @@ function longestCommonPrefix(strings: string[]): string {
   return prefix.replace(/[\s_\-·.\d]+$/g, '').trim();
 }
 
+function isUserHomeSegment(parts: string[], index: number): boolean {
+  if (index <= 0) return false;
+  const above = (parts[index - 1] ?? '').trim().toLowerCase();
+  return above === 'users' || above === 'home';
+}
+
 /**
  * Infer a clean human-readable drama title from imported directories or video paths.
  */
@@ -550,16 +566,23 @@ export function inferDramaNameFromPaths(params: {
   droppedDirs?: string[];
   videoPaths: string[];
 }): string | null {
-  // 1. If user explicitly selected/dropped a single directory, prefer its folder name (or parent if generic)
+  // 1. If user explicitly selected/dropped a single directory, prefer its folder name
+  //    (climb 1 level only if it's a drama sub-container like `正片` and parent isn't a user home dir)
   const dirs = (params.droppedDirs ?? []).filter(Boolean);
   if (dirs.length === 1) {
     const parts = splitPathParts(dirs[0]);
     const leaf = parts[parts.length - 1] ?? '';
-    if (leaf && !isGenericFolderName(leaf)) {
+    if (leaf && !isGenericFolderName(leaf) && !isUserHomeSegment(parts, parts.length - 1)) {
       return leaf.slice(0, 40).trim();
     }
-    const parent = parts[parts.length - 2] ?? '';
-    if (parent && !isGenericFolderName(parent)) {
+    const parentIdx = parts.length - 2;
+    const parent = parts[parentIdx] ?? '';
+    if (
+      SUBCONTAINER_GENERIC_FOLDERS.has(leaf.trim().toLowerCase()) &&
+      parent &&
+      !isGenericFolderName(parent) &&
+      !isUserHomeSegment(parts, parentIdx)
+    ) {
       return parent.slice(0, 40).trim();
     }
   }
@@ -570,20 +593,35 @@ export function inferDramaNameFromPaths(params: {
 
   const parentSets = videos.map((vp) => {
     const parts = splitPathParts(vp);
+    const parentIdx = parts.length - 2;
+    const grandIdx = parts.length - 3;
     return {
-      parent: parts[parts.length - 2] ?? '',
-      grandParent: parts[parts.length - 3] ?? '',
+      parent: parts[parentIdx] ?? '',
+      parentIsUserHome: isUserHomeSegment(parts, parentIdx),
+      grandParent: parts[grandIdx] ?? '',
+      grandIsUserHome: isUserHomeSegment(parts, grandIdx),
       stem: (parts[parts.length - 1] ?? '').replace(VIDEO_EXT_RE, '')
     };
   });
 
   const uniqueParents = Array.from(new Set(parentSets.map((p) => p.parent).filter(Boolean)));
-  if (uniqueParents.length === 1 && !isGenericFolderName(uniqueParents[0])) {
+  if (
+    uniqueParents.length === 1 &&
+    !isGenericFolderName(uniqueParents[0]) &&
+    !parentSets[0].parentIsUserHome
+  ) {
     return uniqueParents[0].slice(0, 40).trim();
   }
-  if (uniqueParents.length === 1 && isGenericFolderName(uniqueParents[0])) {
+  if (
+    uniqueParents.length === 1 &&
+    SUBCONTAINER_GENERIC_FOLDERS.has(uniqueParents[0].trim().toLowerCase())
+  ) {
     const uniqueGrand = Array.from(new Set(parentSets.map((p) => p.grandParent).filter(Boolean)));
-    if (uniqueGrand.length === 1 && !isGenericFolderName(uniqueGrand[0])) {
+    if (
+      uniqueGrand.length === 1 &&
+      !isGenericFolderName(uniqueGrand[0]) &&
+      !parentSets[0].grandIsUserHome
+    ) {
       return uniqueGrand[0].slice(0, 40).trim();
     }
   }
