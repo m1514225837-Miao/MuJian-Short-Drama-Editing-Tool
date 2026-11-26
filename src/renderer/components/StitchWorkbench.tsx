@@ -71,7 +71,7 @@ import {
   stitchItemEffectiveRange,
   stitchItemRawDuration
 } from '@shared/stitch-combiner';
-import { getCurrentProject, runStudioAction, useStudioStore } from '../store/useStudioStore';
+import { formatIPCError, getCurrentProject, runStudioAction, useStudioStore } from '../store/useStudioStore';
 import {
   StageEdgeHandle,
   VerticalSplitHandle,
@@ -137,11 +137,9 @@ export const StitchWorkbench: React.FC = () => {
   const [templateMenuOpen, setTemplateMenuOpen] = useState(false);
   const [customExportParentDir, setCustomExportParentDir] = useState('');
   const [customBatchName, setCustomBatchName] = useState('');
-
-  useEffect(() => {
-    setCustomExportParentDir('');
-    setCustomBatchName('');
-  }, [project?.id]);
+  const [randomCountDraft, setRandomCountDraft] = useState(() =>
+    String(project?.stitch.randomCount ?? 10)
+  );
   const [assetPickerTab, setAssetPickerTab] = useState<'pool' | 'library'>('pool');
   const [assetPickerCategory, setAssetPickerCategory] = useState<string>('全部');
   const [templateEditorState, setTemplateEditorState] = useState<{
@@ -154,6 +152,24 @@ export const StitchWorkbench: React.FC = () => {
     | null
   >(null);
   const [dragOverSlotID, setDragOverSlotID] = useState<string | null>(null);
+
+  useEffect(() => {
+    setCustomExportParentDir('');
+    setCustomBatchName('');
+    setAddingCustomSlot(false);
+    setNewSlotName('');
+    setEditingSlotMetaID(null);
+    setTemplateMenuOpen(false);
+    setTemplateEditorState(null);
+    setPendingTemplateSwitch(null);
+    setDragOverSlotID(null);
+  }, [project?.id]);
+
+  useEffect(() => {
+    if (project) {
+      setRandomCountDraft(String(project.stitch.randomCount));
+    }
+  }, [project?.id, project?.stitch.randomCount]);
 
   const slotCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const templateMenuWrapRef = useRef<HTMLDivElement | null>(null);
@@ -442,14 +458,19 @@ export const StitchWorkbench: React.FC = () => {
   };
 
   const pickLocalVideosForSlot = async (slot: StitchSlot) => {
-    const paths = await window.dramacut.pickFilesOrFolders({
-      title: `按要求选择视频导入到「${slot.name}」`,
-      multiple: true,
-      directories: true
-    });
-    if (paths.length > 0) {
-      setSelectedSlotID(slot.id);
-      await runStudioAction(() => window.dramacut.importPathsToStitchSlot(paths, slot.id));
+    try {
+      const paths = await window.dramacut.pickFilesOrFolders({
+        title: `按要求选择视频导入到「${slot.name}」`,
+        multiple: true,
+        directories: true
+      });
+      if (paths.length > 0) {
+        setSelectedSlotID(slot.id);
+        await runStudioAction(() => window.dramacut.importPathsToStitchSlot(paths, slot.id));
+      }
+    } catch (err) {
+      const errSnap = await window.dramacut.setStatusMessage(formatIPCError(err)).catch(() => null);
+      if (errSnap) useStudioStore.getState().setSnapshot(errSnap);
     }
   };
 
@@ -1243,7 +1264,7 @@ export const StitchWorkbench: React.FC = () => {
                           setEditMetaDraft((d) => ({ ...d, name: e.target.value }))
                         }
                         onKeyDown={(e) => {
-                          if (e.key === 'Enter') void commitEditSlotMeta(slot.id);
+                          if (e.key === 'Enter' && !e.nativeEvent.isComposing) void commitEditSlotMeta(slot.id);
                           if (e.key === 'Escape') setEditingSlotMetaID(null);
                         }}
                         placeholder="槽位名称"
@@ -1256,7 +1277,7 @@ export const StitchWorkbench: React.FC = () => {
                           setEditMetaDraft((d) => ({ ...d, requirement: e.target.value }))
                         }
                         onKeyDown={(e) => {
-                          if (e.key === 'Enter') void commitEditSlotMeta(slot.id);
+                          if (e.key === 'Enter' && !e.nativeEvent.isComposing) void commitEditSlotMeta(slot.id);
                           if (e.key === 'Escape') setEditingSlotMetaID(null);
                         }}
                         placeholder="视频内容要求提示（可选）"
@@ -1555,7 +1576,7 @@ export const StitchWorkbench: React.FC = () => {
                 value={newSlotName}
                 onChange={(e) => setNewSlotName(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' && newSlotName.trim()) {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing && newSlotName.trim()) {
                     void runStudioAction(() => window.dramacut.addStitchSlot(newSlotName.trim()));
                     setNewSlotName('');
                     setAddingCustomSlot(false);
@@ -1839,15 +1860,25 @@ export const StitchWorkbench: React.FC = () => {
                 style={{ width: 68 }}
                 min={1}
                 max={300}
-                value={stitch.randomCount}
-                onChange={(e) =>
-                  void runStudioAction(() =>
-                    window.dramacut.updateStitchSettings(
-                      { randomCount: Math.max(1, Math.min(300, Number(e.target.value))) },
-                      false
-                    )
-                  )
-                }
+                value={randomCountDraft}
+                onChange={(e) => setRandomCountDraft(e.target.value)}
+                onBlur={() => {
+                  const parsed = Math.round(Number(randomCountDraft));
+                  const next = Number.isFinite(parsed)
+                    ? Math.max(1, Math.min(300, parsed))
+                    : stitch.randomCount;
+                  setRandomCountDraft(String(next));
+                  if (next !== stitch.randomCount) {
+                    void runStudioAction(() =>
+                      window.dramacut.updateStitchSettings({ randomCount: next }, false)
+                    );
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                    (e.currentTarget as HTMLInputElement).blur();
+                  }
+                }}
               />
             )}
           </div>
@@ -2116,12 +2147,19 @@ export const StitchWorkbench: React.FC = () => {
                     className="dc-btn dc-btn-xs"
                     title="临时更改本次拼接导出目录"
                     onClick={async () => {
-                      const picked = await window.dramacut.pickFilesOrFolders({
-                        title: '选择本次拼接批量导出父目录',
-                        multiple: false,
-                        directories: true
-                      });
-                      if (picked[0]) setCustomExportParentDir(picked[0]);
+                      try {
+                        const picked = await window.dramacut.pickFilesOrFolders({
+                          title: '选择本次拼接批量导出父目录',
+                          multiple: false,
+                          directories: true
+                        });
+                        if (picked[0]) setCustomExportParentDir(picked[0]);
+                      } catch (err) {
+                        const errSnap = await window.dramacut
+                          .setStatusMessage(formatIPCError(err))
+                          .catch(() => null);
+                        if (errSnap) useStudioStore.getState().setSnapshot(errSnap);
+                      }
                     }}
                   >
                     <FolderOpen size={11} />
@@ -2283,12 +2321,22 @@ const StitchTrimModal: React.FC<{ slotID: string; itemID: string; onClose: () =>
 
   const [trimStart, setTrimStart] = useState(eff.start);
   const [trimEnd, setTrimEnd] = useState(eff.end);
+  const [submitting, setSubmitting] = useState(false);
   const videoRef = useRef<HTMLVideoElement>(null);
 
   useEffect(() => {
     setTrimStart(eff.start);
     setTrimEnd(eff.end);
-  }, [slotID, itemID, eff.start, eff.end]);
+    setSubmitting(false);
+  }, [slotID, itemID]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !submitting) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [submitting, onClose]);
 
   if (!item || !project) return null;
 
@@ -2371,14 +2419,21 @@ const StitchTrimModal: React.FC<{ slotID: string; itemID: string; onClose: () =>
             还原完整时长
           </button>
           <div style={{ display: 'flex', gap: 8 }}>
-            <button className="dc-btn" onClick={onClose}>取消</button>
+            <button className="dc-btn" disabled={submitting} onClick={onClose}>取消</button>
             <button
               className="dc-btn dc-btn-primary"
+              disabled={submitting}
               onClick={async () => {
-                await runStudioAction(() =>
-                  window.dramacut.updateStitchItemTrim(slotID, itemID, trimStart, trimEnd)
-                );
-                onClose();
+                if (submitting) return;
+                setSubmitting(true);
+                try {
+                  const snap = await runStudioAction(() =>
+                    window.dramacut.updateStitchItemTrim(slotID, itemID, trimStart, trimEnd)
+                  );
+                  if (snap) onClose();
+                } finally {
+                  setSubmitting(false);
+                }
               }}
             >
               {isDraftTrimmed
@@ -2401,6 +2456,16 @@ const StitchMontagePickerModal: React.FC<{ slotID: string; onClose: () => void }
   const snapshot = useStudioStore((s) => s.snapshot);
   const project = getCurrentProject(snapshot);
   const [picked, setPicked] = useState<Record<string, boolean>>({});
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !submitting) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [submitting, onClose]);
+
   if (!project) return null;
 
   const entries: Array<{ id: string; title: string; clips: typeof project.clips }> = [];
@@ -2464,18 +2529,24 @@ const StitchMontagePickerModal: React.FC<{ slotID: string; onClose: () => void }
           )}
         </div>
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-          <button className="dc-btn" onClick={onClose}>取消</button>
+          <button className="dc-btn" disabled={submitting} onClick={onClose}>取消</button>
           <button
             className="dc-btn dc-btn-primary"
-            disabled={selected.length === 0}
+            disabled={submitting || selected.length === 0}
             onClick={async () => {
-              await runStudioAction(() =>
-                window.dramacut.addMontageCandidatesToStitchSlot(
-                  selected.map((s) => ({ title: s.title, clips: s.clips })),
-                  slotID
-                )
-              );
-              onClose();
+              if (submitting) return;
+              setSubmitting(true);
+              try {
+                const snap = await runStudioAction(() =>
+                  window.dramacut.addMontageCandidatesToStitchSlot(
+                    selected.map((s) => ({ title: s.title, clips: s.clips })),
+                    slotID
+                  )
+                );
+                if (snap) onClose();
+              } finally {
+                setSubmitting(false);
+              }
             }}
           >
             加入槽位 ({selected.length})
@@ -2492,6 +2563,16 @@ const StitchExportPickerModal: React.FC<{ slotID: string; exports: ExportRecord[
   onClose
 }) => {
   const [picked, setPicked] = useState<Record<string, boolean>>({});
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !submitting) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [submitting, onClose]);
+
   const selected = exports.filter((e) => picked[e.id]);
   return (
     <div className="dc-modal-backdrop" onClick={onClose}>
@@ -2528,13 +2609,21 @@ const StitchExportPickerModal: React.FC<{ slotID: string; exports: ExportRecord[
           ))}
         </div>
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-          <button className="dc-btn" onClick={onClose}>取消</button>
+          <button className="dc-btn" disabled={submitting} onClick={onClose}>取消</button>
           <button
             className="dc-btn dc-btn-primary"
-            disabled={selected.length === 0}
+            disabled={submitting || selected.length === 0}
             onClick={async () => {
-              await runStudioAction(() => window.dramacut.importExportsToStitchSlot(selected, slotID));
-              onClose();
+              if (submitting) return;
+              setSubmitting(true);
+              try {
+                const snap = await runStudioAction(() =>
+                  window.dramacut.importExportsToStitchSlot(selected, slotID)
+                );
+                if (snap) onClose();
+              } finally {
+                setSubmitting(false);
+              }
             }}
           >
             加入槽位 ({selected.length})
@@ -2575,6 +2664,20 @@ const StitchAssetPickerModal: React.FC<{
     setTab(initialTab);
     setCategory(initialCategory || '全部');
   }, [slotID, initialTab, initialCategory]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (
+        e.key === 'Escape' &&
+        !submitting &&
+        !useStudioStore.getState().stitchSharedPoolImportOpen
+      ) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [submitting, onClose]);
 
   const cleanQ = q.trim().toLowerCase();
   const filteredPool = poolItems.filter((p) => {
@@ -2829,24 +2932,28 @@ const StitchAssetPickerModal: React.FC<{
               : '支持勾选多项批量加入槽位'}
           </span>
           <div style={{ display: 'flex', gap: 8 }}>
-            <button className="dc-btn" onClick={onClose}>取消</button>
+            <button className="dc-btn" disabled={submitting} onClick={onClose}>取消</button>
             <button
               className="dc-btn dc-btn-primary"
               disabled={totalSelected === 0 || submitting}
               onClick={async () => {
+                if (submitting) return;
                 setSubmitting(true);
                 try {
+                  let allOk = true;
                   for (const preset of selectedPool) {
-                    await runStudioAction(() =>
+                    const snap = await runStudioAction(() =>
                       window.dramacut.insertSharedPoolItemToSlot(preset.id, slotID)
                     );
+                    if (!snap) allOk = false;
                   }
                   if (selectedFiles.length > 0) {
-                    await runStudioAction(() =>
+                    const snap = await runStudioAction(() =>
                       window.dramacut.importMediaFilesToStitchSlot(selectedFiles, slotID)
                     );
+                    if (!snap) allOk = false;
                   }
-                  onClose();
+                  if (allOk) onClose();
                 } finally {
                   setSubmitting(false);
                 }
@@ -2875,15 +2982,24 @@ const StitchSaveToPoolModal: React.FC<{ slotID: string; itemID: string; onClose:
     slot?.recommendedPoolCategory ?? '主妇口播'
   );
   const [note, setNote] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !submitting) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [submitting, onClose]);
 
   if (!item) return null;
 
   return (
-    <div className="dc-modal-backdrop" onClick={onClose}>
+    <div className="dc-modal-backdrop" onClick={() => { if (!submitting) onClose(); }}>
       <div className="dc-modal" onClick={(e) => e.stopPropagation()} style={{ width: 400, padding: 16, gap: 12 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <strong style={{ fontSize: 14 }}>保存到跨项目公共素材池</strong>
-          <button onClick={onClose}><X size={16} /></button>
+          <button disabled={submitting} onClick={onClose}><X size={16} /></button>
         </div>
         <input className="dc-input" value={name} onChange={(e) => setName(e.target.value)} placeholder="展示名称" />
         <select className="dc-select" value={category} onChange={(e) => setCategory(e.target.value as StitchPoolCategory)}>
@@ -2893,15 +3009,21 @@ const StitchSaveToPoolModal: React.FC<{ slotID: string; itemID: string; onClose:
         </select>
         <input className="dc-input" value={note} onChange={(e) => setNote(e.target.value)} placeholder="备注（如适用区域/人群）" />
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-          <button className="dc-btn" onClick={onClose}>取消</button>
+          <button className="dc-btn" disabled={submitting} onClick={onClose}>取消</button>
           <button
             className="dc-btn dc-btn-primary"
-            disabled={!name.trim()}
+            disabled={submitting || !name.trim()}
             onClick={async () => {
-              await runStudioAction(() =>
-                window.dramacut.saveStitchItemToPool(slotID, itemID, name.trim(), category, note.trim())
-              );
-              onClose();
+              if (submitting) return;
+              setSubmitting(true);
+              try {
+                const snap = await runStudioAction(() =>
+                  window.dramacut.saveStitchItemToPool(slotID, itemID, name.trim(), category, note.trim())
+                );
+                if (snap) onClose();
+              } finally {
+                setSubmitting(false);
+              }
             }}
           >
             保存入池
@@ -2918,12 +3040,22 @@ const StitchSharedPoolImportModal: React.FC<{
 }> = ({ defaultCategory, onClose }) => {
   const [category, setCategory] = useState<StitchPoolCategory>(defaultCategory ?? '下载引导');
   const [note, setNote] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !submitting) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [submitting, onClose]);
+
   return (
-    <div className="dc-modal-backdrop" style={{ zIndex: 1050 }} onClick={onClose}>
+    <div className="dc-modal-backdrop" style={{ zIndex: 1050 }} onClick={() => { if (!submitting) onClose(); }}>
       <div className="dc-modal" onClick={(e) => e.stopPropagation()} style={{ width: 400, padding: 16, gap: 12 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <strong style={{ fontSize: 14 }}>批量入库到公共素材池</strong>
-          <button onClick={onClose}><X size={16} /></button>
+          <button disabled={submitting} onClick={onClose}><X size={16} /></button>
         </div>
         <select className="dc-select" value={category} onChange={(e) => setCategory(e.target.value as StitchPoolCategory)}>
           {STITCH_POOL_CATEGORIES.map((c) => (
@@ -2932,21 +3064,32 @@ const StitchSharedPoolImportModal: React.FC<{
         </select>
         <input className="dc-input" value={note} onChange={(e) => setNote(e.target.value)} placeholder="统一备注（可选）" />
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-          <button className="dc-btn" onClick={onClose}>取消</button>
+          <button className="dc-btn" disabled={submitting} onClick={onClose}>取消</button>
           <button
             className="dc-btn dc-btn-primary"
+            disabled={submitting}
             onClick={async () => {
-              const paths = await window.dramacut.pickFilesOrFolders({
-                title: '选择视频加入公共素材池',
-                multiple: true,
-                directories: true
-              });
-              if (paths.length > 0) {
-                await runStudioAction(() =>
+              if (submitting) return;
+              setSubmitting(true);
+              try {
+                const paths = await window.dramacut.pickFilesOrFolders({
+                  title: '选择视频加入公共素材池',
+                  multiple: true,
+                  directories: true
+                });
+                if (paths.length === 0) return;
+                const snap = await runStudioAction(() =>
                   window.dramacut.importPathsToSharedPool(paths, category, note.trim())
                 );
+                if (snap) onClose();
+              } catch (err) {
+                const errSnap = await window.dramacut
+                  .setStatusMessage(formatIPCError(err))
+                  .catch(() => null);
+                if (errSnap) useStudioStore.getState().setSnapshot(errSnap);
+              } finally {
+                setSubmitting(false);
               }
-              onClose();
             }}
           >
             选择视频文件…

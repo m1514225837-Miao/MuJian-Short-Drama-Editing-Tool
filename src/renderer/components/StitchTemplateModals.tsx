@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   ArrowDown,
@@ -114,6 +114,14 @@ export const StitchTemplateEditorModal: React.FC<StitchTemplateEditorModalProps>
   const [preserveMatching, setPreserveMatching] = useState(true);
   const [saving, setSaving] = useState(false);
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !saving) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [saving, onClose]);
+
   const sanitizedSpecs = useMemo(
     () =>
       sanitizeTemplateSlotSpecs(
@@ -203,7 +211,7 @@ export const StitchTemplateEditorModal: React.FC<StitchTemplateEditorModalProps>
         : '创建自定义槽位模版';
 
   return (
-    <div className="dc-modal-backdrop" onClick={onClose}>
+    <div className="dc-modal-backdrop" onClick={() => { if (!saving) onClose(); }}>
       <div
         className="dc-modal"
         onClick={(e) => e.stopPropagation()}
@@ -214,7 +222,7 @@ export const StitchTemplateEditorModal: React.FC<StitchTemplateEditorModalProps>
             <LayoutTemplate size={16} color="var(--accent)" />
             <strong style={{ fontSize: 14.5 }}>{modalTitle}</strong>
           </div>
-          <button onClick={onClose} title="关闭">
+          <button disabled={saving} onClick={() => { if (!saving) onClose(); }} title="关闭">
             <X size={16} />
           </button>
         </div>
@@ -553,6 +561,14 @@ export const StitchSwitchTemplateConfirmModal: React.FC<StitchSwitchTemplateConf
 }) => {
   const totalItems = currentSlots.reduce((sum, s) => sum + s.items.length, 0);
   const matchInfo = countMatchingSlotItems(currentSlots, target.template.slots);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
 
   return (
     <div className="dc-modal-backdrop" onClick={onClose}>

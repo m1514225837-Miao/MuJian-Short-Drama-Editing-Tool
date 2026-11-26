@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Check, CheckCircle2, Pencil, Plus, RotateCcw, Tag, Trash2, X } from 'lucide-react';
 import {
   EFFECTS_TAG_GROUPS,
@@ -10,7 +10,7 @@ import {
   EFFECTS_TAG_COLOR_SWATCHES,
   normalizeEffectsPoolMeta
 } from '@shared/effects-v2';
-import { runStudioAction } from '../store/useStudioStore';
+import { formatIPCError, runStudioAction, useStudioStore } from '../store/useStudioStore';
 
 // ============================================================================
 // 1. Tag Catalog Manager Modal (Built-in + Custom Tag Rename / Recolor / CRUD)
@@ -33,6 +33,22 @@ export const TagCatalogManagerModal: React.FC<{
   const [editColor, setEditColor] = useState('#10B981');
   const [colorPickerForId, setColorPickerForId] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (editingId) {
+        setEditingId(null);
+      } else if (colorPickerForId) {
+        setColorPickerForId(null);
+      } else {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [editingId, colorPickerForId, onClose]);
 
   const grouped = useMemo(() => {
     return EFFECTS_TAG_GROUPS.map((g) => ({
@@ -51,41 +67,47 @@ export const TagCatalogManagerModal: React.FC<{
   };
 
   const commitEdit = async (tag: EffectsTagDef) => {
+    if (busy) return;
     const clean = editName.trim();
     if (!clean) {
       setErrMsg('标签名不能为空。');
       return;
     }
+    setBusy(true);
     try {
       setErrMsg('');
-      await runStudioAction(() =>
-        window.dramacut.updateEffectsTag(tag.id, {
-          name: clean,
-          group: editGroup,
-          color: editColor
-        })
-      );
+      const snap = await window.dramacut.updateEffectsTag(tag.id, {
+        name: clean,
+        group: editGroup,
+        color: editColor
+      });
+      useStudioStore.getState().setSnapshot(snap);
       setEditingId(null);
     } catch (err) {
-      setErrMsg(err instanceof Error ? err.message : '更新标签失败');
+      setErrMsg(formatIPCError(err) || '更新标签失败');
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleCreate = async () => {
+    if (busy) return;
     const clean = newName.trim();
     if (!clean) return;
+    setBusy(true);
     try {
       setErrMsg('');
-      await runStudioAction(() =>
-        window.dramacut.createEffectsTag({
-          name: clean,
-          group: newGroup,
-          color: newColor
-        })
-      );
+      const snap = await window.dramacut.createEffectsTag({
+        name: clean,
+        group: newGroup,
+        color: newColor
+      });
+      useStudioStore.getState().setSnapshot(snap);
       setNewName('');
     } catch (err) {
-      setErrMsg(err instanceof Error ? err.message : '新建标签失败');
+      setErrMsg(formatIPCError(err) || '新建标签失败');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -131,7 +153,7 @@ export const TagCatalogManagerModal: React.FC<{
               value={newName}
               onChange={(e) => setNewName(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter') void handleCreate();
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) void handleCreate();
               }}
             />
             <select
@@ -147,7 +169,7 @@ export const TagCatalogManagerModal: React.FC<{
             </select>
             <button
               className="dc-btn dc-btn-primary"
-              disabled={!newName.trim()}
+              disabled={busy || !newName.trim()}
               onClick={() => void handleCreate()}
             >
               <Plus size={13} />
@@ -247,8 +269,11 @@ export const TagCatalogManagerModal: React.FC<{
                                   value={editName}
                                   onChange={(e) => setEditName(e.target.value)}
                                   onKeyDown={(e) => {
-                                    if (e.key === 'Enter') void commitEdit(tag);
-                                    if (e.key === 'Escape') setEditingId(null);
+                                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) void commitEdit(tag);
+                                    if (e.key === 'Escape') {
+                                      e.stopPropagation();
+                                      setEditingId(null);
+                                    }
                                   }}
                                 />
                                 <select
@@ -361,7 +386,7 @@ export const TagCatalogManagerModal: React.FC<{
                                   height: 16,
                                   borderRadius: '50%',
                                   background: c,
-                                  outline: tag.color === c ? '2px solid var(--text-primary)' : 'none',
+                                  outline: (isEditing ? editColor : tag.color) === c ? '2px solid var(--text-primary)' : 'none',
                                   outlineOffset: 2
                                 }}
                               />
@@ -411,6 +436,15 @@ export const BatchTagAssetsModal: React.FC<{
   const [addTags, setAddTags] = useState<string[]>([]);
   const [removeTags, setRemoveTags] = useState<string[]>([]);
   const [customInput, setCustomInput] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !saving) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [saving, onClose]);
 
   const toggleAdd = (name: string) => {
     setRemoveTags((prev) => prev.filter((x) => x !== name));
@@ -458,7 +492,7 @@ export const BatchTagAssetsModal: React.FC<{
               value={customInput}
               onChange={(e) => setCustomInput(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter') appendCustom();
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) appendCustom();
               }}
             />
             <button className="dc-btn dc-btn-xs dc-btn-primary" onClick={appendCustom}>
@@ -541,21 +575,27 @@ export const BatchTagAssetsModal: React.FC<{
         )}
 
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, paddingTop: 8, borderTop: '1px solid var(--border)' }}>
-          <button className="dc-btn" onClick={onClose}>
+          <button className="dc-btn" disabled={saving} onClick={onClose}>
             取消
           </button>
           <button
             className="dc-btn dc-btn-primary"
-            disabled={addTags.length === 0 && removeTags.length === 0}
+            disabled={saving || (addTags.length === 0 && removeTags.length === 0)}
             onClick={async () => {
-              await runStudioAction(() =>
-                window.dramacut.batchUpdateEffectsAssetTags({
-                  assetKeys,
-                  addTags,
-                  removeTags
-                })
-              );
-              onClose();
+              if (saving) return;
+              setSaving(true);
+              try {
+                const snap = await runStudioAction(() =>
+                  window.dramacut.batchUpdateEffectsAssetTags({
+                    assetKeys,
+                    addTags,
+                    removeTags
+                  })
+                );
+                if (snap) onClose();
+              } finally {
+                setSaving(false);
+              }
             }}
           >
             应用到已选 {assetKeys.length} 项素材
@@ -589,6 +629,15 @@ export const SingleAssetTagModal: React.FC<{
   const [tags, setTags] = useState<string[]>(currentTags);
   const [newTag, setNewTag] = useState('');
   const [isVerified, setIsVerified] = useState(verified);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !saving) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [saving, onClose]);
 
   const addTag = (raw: string) => {
     const clean = raw.trim();
@@ -678,7 +727,7 @@ export const SingleAssetTagModal: React.FC<{
               value={newTag}
               onChange={(e) => setNewTag(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter') addTag(newTag);
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) addTag(newTag);
               }}
             />
             <button className="dc-btn dc-btn-xs dc-btn-primary" onClick={() => addTag(newTag)}>
@@ -739,19 +788,30 @@ export const SingleAssetTagModal: React.FC<{
         </label>
 
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-          <button className="dc-btn" onClick={onClose}>
+          <button className="dc-btn" disabled={saving} onClick={onClose}>
             取消
           </button>
           <button
             className="dc-btn dc-btn-primary"
+            disabled={saving}
             onClick={async () => {
-              await runStudioAction(() => window.dramacut.setEffectsPoolAssetTags(assetKey, tags));
-              if (isVerified !== verified) {
-                await runStudioAction(() =>
-                  window.dramacut.toggleEffectsPoolAssetVerified(assetKey)
+              if (saving) return;
+              setSaving(true);
+              try {
+                const snap1 = await runStudioAction(() =>
+                  window.dramacut.setEffectsPoolAssetTags(assetKey, tags)
                 );
+                if (!snap1) return;
+                if (isVerified !== verified) {
+                  const snap2 = await runStudioAction(() =>
+                    window.dramacut.toggleEffectsPoolAssetVerified(assetKey)
+                  );
+                  if (!snap2) return;
+                }
+                onClose();
+              } finally {
+                setSaving(false);
               }
-              onClose();
             }}
           >
             保存标签

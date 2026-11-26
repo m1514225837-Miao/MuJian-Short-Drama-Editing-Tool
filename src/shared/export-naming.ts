@@ -81,6 +81,26 @@ const GENERIC_FOLDER_NAMES = new Set([
 ]);
 
 const VIDEO_EXT_RE = /\.(mp4|mov|m4v|webm|mkv|avi)$/i;
+const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+
+function truncateCodePoints(str: string, maxChars: number): string {
+  if (maxChars <= 0) return str;
+  const chars = Array.from(str);
+  if (chars.length <= maxChars) return str;
+  return chars.slice(0, maxChars).join('');
+}
+
+function cleanRawToken(raw: string): string {
+  let clean = (raw ?? '').trim().replace(VIDEO_EXT_RE, '');
+  // Strip ASCII control characters (0x00-0x1F, 0x7F)
+  clean = clean.replace(/[\x00-\x1f\x7f]+/g, '');
+  // Replace OS-illegal characters, middle dots, bullets and whitespace with underscore
+  clean = clean.replace(/[\\/:?%*|"<>·•\s]+/g, '_');
+  // Collapse repeated underscores and trim edges (including trailing dots/spaces on Windows)
+  clean = clean.replace(/_+/g, '_').replace(/^[_\-.\s]+|[_\-.\s]+$/g, '');
+  if (clean === '.' || clean === '..') clean = '';
+  return clean;
+}
 
 /**
  * Pure cross-platform path joiner for UI display previews (no node:path required).
@@ -88,12 +108,26 @@ const VIDEO_EXT_RE = /\.(mp4|mov|m4v|webm|mkv|avi)$/i;
 export function joinDisplayPath(base: string, ...segments: string[]): string {
   const cleanBase = base.trim();
   const sep = cleanBase.includes('\\') && !cleanBase.includes('/') ? '\\' : '/';
-  const normalizedBase = cleanBase.replace(/[\\/]+$/, '');
+  const isPosixRoot = cleanBase === '/' || /^\/+$/.test(cleanBase);
+  const driveRootMatch = cleanBase.match(/^([a-zA-Z]:)[\\/]*$/);
+  const normalizedBase = isPosixRoot
+    ? '/'
+    : driveRootMatch
+      ? `${driveRootMatch[1]}${sep}`
+      : cleanBase.replace(/[\\/]+$/, '');
   const parts = segments
-    .map((s) => s.trim().replace(/^[\\/]+|[\\/]+$/g, ''))
+    .map((s) =>
+      s
+        .trim()
+        .replace(/[\\/]+/g, sep)
+        .replace(new RegExp(`^\\${sep}+|\\${sep}+$`, 'g'), '')
+    )
     .filter(Boolean);
   if (!normalizedBase) return parts.join(sep);
   if (parts.length === 0) return normalizedBase;
+  if (normalizedBase.endsWith(sep)) {
+    return `${normalizedBase}${parts.join(sep)}`;
+  }
   return [normalizedBase, ...parts].join(sep);
 }
 
@@ -106,15 +140,20 @@ export function sanitizeNameSegment(
   maxChars = 36,
   fallback = '成片'
 ): string {
-  let clean = (raw ?? '').trim().replace(VIDEO_EXT_RE, '');
-  // Replace OS-illegal characters, middle dots, bullets and whitespace with underscore
-  clean = clean.replace(/[\\/:?%*|"<>·•\s]+/g, '_');
-  // Collapse repeated underscores/hyphens and trim edges
-  clean = clean.replace(/_+/g, '_').replace(/^[_\-.]+|[_\-.]+$/g, '');
-  if (!clean) clean = fallback;
-  if (maxChars > 0 && clean.length > maxChars) {
-    clean = clean.slice(0, maxChars).replace(/[_\-.]+$/g, '');
-    if (!clean) clean = fallback.slice(0, maxChars) || '成片';
+  let clean = cleanRawToken(raw);
+  const safeFallback = fallback === '' ? '' : cleanRawToken(fallback) || '成片';
+  if (!clean) clean = safeFallback;
+  if (clean && maxChars > 0) {
+    clean = truncateCodePoints(clean, maxChars).replace(/[_\-.\s]+$/g, '');
+    if (!clean) {
+      clean = safeFallback ? truncateCodePoints(safeFallback, maxChars).replace(/[_\-.\s]+$/g, '') || '成片' : '';
+    }
+  }
+  if (clean && WINDOWS_RESERVED_NAME_RE.test(clean)) {
+    clean = `_${clean}`;
+    if (maxChars > 0) {
+      clean = truncateCodePoints(clean, maxChars).replace(/[_\-.\s]+$/g, '') || '_file';
+    }
   }
   return clean;
 }
@@ -158,7 +197,13 @@ export function stripExportDecorations(
   const cleanProj = options?.projectName
     ? sanitizeNameSegment(options.projectName, 48, '')
     : '';
+  const shortProj = options?.projectName
+    ? sanitizeNameSegment(options.projectName, 18, '')
+    : '';
   const rawProj = (options?.projectName ?? '').trim();
+  const projectPrefixes = Array.from(
+    new Set([cleanProj, shortProj, rawProj].filter(Boolean))
+  ).sort((a, b) => b.length - a.length);
   const extraClean = (options?.extraSuffixes ?? [])
     .map((x) => sanitizeNameSegment(x, 32, ''))
     .filter(Boolean);
@@ -167,9 +212,8 @@ export function stripExportDecorations(
     const before = s;
     s = s.replace(/^[_\-\s]+|[_\-\s]+$/g, '');
 
-    // Strip leading project name prefix (raw or sanitized)
-    for (const prefix of [cleanProj, rawProj]) {
-      if (!prefix) continue;
+    // Strip leading project name prefix (raw, 48-char, or 18-char truncated)
+    for (const prefix of projectPrefixes) {
       const re = new RegExp(`^${escapeRegExp(prefix)}[\\s_\\-·]+`, 'i');
       if (re.test(s) && s.replace(re, '').trim().length >= 2) {
         s = s.replace(re, '');
@@ -528,7 +572,10 @@ function stripEpisodeMarkersFromStem(rawStem: string): string {
       /(?:[\s_\-·.]+(?:第\s*\d+\s*[集话回期]|S\d{1,2}E\d{1,3}|EP?\s*\d{1,4}|\d{1,3}\s*[集话回]|[\(\[（【]\d{1,3}[\)\]）】]|\d{1,3}))+$/i,
       ''
     )
-    .replace(/(?:第\s*\d+\s*[集话回期]|S\d{1,2}E\d{1,3}|EP?\s*\d{1,4})$/i, '')
+    .replace(
+      /(?:第\s*\d+\s*[集话回期]|(?<![A-Za-z0-9])S\d{1,2}E\d{1,3}|(?<![A-Za-z0-9])EP?\s*\d{1,4})$/i,
+      ''
+    )
     .trim();
   // Strip leading episode tokens like `EP01_` or `第01集_`
   s = s

@@ -45,7 +45,6 @@ export const SequencePlayer: React.FC<SequencePlayerProps> = ({
   const videoBRef = useRef<HTMLVideoElement>(null);
 
   const [activeSlot, setActiveSlot] = useState<0 | 1>(0);
-  const [slotUrls, setSlotUrls] = useState<[string, string]>(['', '']);
   const [fallbackProxyPath, setFallbackProxyPath] = useState<string | null>(null);
   const [isGeneratingProxy, setIsGeneratingProxy] = useState(false);
 
@@ -54,9 +53,26 @@ export const SequencePlayer: React.FC<SequencePlayerProps> = ({
   const isPlayingRef = useRef(isPlaying);
   const slotUrlsRef = useRef<[string, string]>(['', '']);
   const proxyAttemptedRef = useRef(false);
+  const mountedRef = useRef(true);
+  const segmentsKeyRef = useRef('');
 
   isPlayingRef.current = isPlaying;
   activeSlotRef.current = activeSlot;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      for (const el of [videoARef.current, videoBRef.current]) {
+        if (!el) continue;
+        el.onloadedmetadata = null;
+        el.pause();
+        el.removeAttribute('src');
+        el.load();
+      }
+      slotUrlsRef.current = ['', ''];
+    };
+  }, []);
 
   const effectiveSegments = useMemo<SequenceSegment[]>(() => {
     if (fallbackProxyPath && segments.length > 0) {
@@ -88,6 +104,7 @@ export const SequencePlayer: React.FC<SequencePlayerProps> = ({
     () => segments.map((s) => `${s.id}:${s.path}:${s.start.toFixed(2)}-${s.end.toFixed(2)}:${s.muted ? 1 : 0}`).join('|'),
     [segments]
   );
+  segmentsKeyRef.current = segmentsKey;
 
   // Reset proxy when segment composition changes
   useEffect(() => {
@@ -99,6 +116,10 @@ export const SequencePlayer: React.FC<SequencePlayerProps> = ({
 
   const onVideoDimensionsRef = useRef(onVideoDimensions);
   onVideoDimensionsRef.current = onVideoDimensions;
+  const onPlayheadUpdateRef = useRef(onPlayheadUpdate);
+  onPlayheadUpdateRef.current = onPlayheadUpdate;
+  const onEndedRef = useRef(onEnded);
+  onEndedRef.current = onEnded;
 
   const reportActiveDimensions = (el: HTMLVideoElement | null) => {
     if (!el || el.videoWidth <= 0 || el.videoHeight <= 0) return;
@@ -112,7 +133,9 @@ export const SequencePlayer: React.FC<SequencePlayerProps> = ({
     el.muted = Boolean(seg.muted) || !shouldPlay;
 
     const currentUrl = slotUrlsRef.current[slot];
+    const hasDomSrc = Boolean(el.getAttribute('src'));
     const applySeek = () => {
+      const wantPlay = isPlayingRef.current && slot === activeSlotRef.current;
       if (slot === activeSlotRef.current) {
         reportActiveDimensions(el);
       }
@@ -125,18 +148,17 @@ export const SequencePlayer: React.FC<SequencePlayerProps> = ({
         }
       }
       el.muted = Boolean(seg.muted);
-      if (shouldPlay) {
+      if (wantPlay) {
         void el.play().catch(() => undefined);
       } else {
         el.pause();
       }
     };
 
-    if (currentUrl !== url) {
+    if (currentUrl !== url || !hasDomSrc) {
       const nextUrls: [string, string] = [...slotUrlsRef.current] as [string, string];
       nextUrls[slot] = url;
       slotUrlsRef.current = nextUrls;
-      setSlotUrls(nextUrls);
       el.src = url;
       el.onloadedmetadata = () => {
         el.onloadedmetadata = null;
@@ -158,6 +180,7 @@ export const SequencePlayer: React.FC<SequencePlayerProps> = ({
     if (meta.length === 0) {
       videoARef.current?.pause();
       videoBRef.current?.pause();
+      slotUrlsRef.current = ['', ''];
       return;
     }
 
@@ -211,6 +234,11 @@ export const SequencePlayer: React.FC<SequencePlayerProps> = ({
       const activeEl = getVideoEl(slot);
       if (!m || !activeEl) return;
 
+      if (activeEl.seeking || activeEl.readyState < 2) {
+        raf = requestAnimationFrame(tick);
+        return;
+      }
+
       const t = activeEl.currentTime;
       if (t >= m.seg.end - 0.04 || activeEl.ended) {
         const nextIdx = idx + 1;
@@ -223,7 +251,12 @@ export const SequencePlayer: React.FC<SequencePlayerProps> = ({
           setActiveSlot(nextSlot);
 
           const nextEl = getVideoEl(nextSlot);
-          if (nextEl && slotUrlsRef.current[nextSlot] === toMediaURL(nextM.seg.path)) {
+          if (
+            nextEl &&
+            nextEl.readyState >= 1 &&
+            slotUrlsRef.current[nextSlot] === toMediaURL(nextM.seg.path) &&
+            Boolean(nextEl.getAttribute('src'))
+          ) {
             reportActiveDimensions(nextEl);
             if (Math.abs(nextEl.currentTime - nextM.seg.start) > 0.08) {
               try {
@@ -242,16 +275,16 @@ export const SequencePlayer: React.FC<SequencePlayerProps> = ({
           if (meta[nextIdx + 1]) {
             loadSlotMedia(slot, meta[nextIdx + 1].seg, meta[nextIdx + 1].seg.start, false);
           }
-          onPlayheadUpdate(nextM.offset, nextIdx);
+          onPlayheadUpdateRef.current(nextM.offset, nextIdx);
         } else {
           activeEl.pause();
-          onPlayheadUpdate(m.offset + m.duration, idx);
-          onEnded();
+          onPlayheadUpdateRef.current(m.offset + m.duration, idx);
+          onEndedRef.current();
           return;
         }
       } else {
         const rel = Math.max(0, Math.min(m.duration, t - m.seg.start));
-        onPlayheadUpdate(m.offset + rel, idx);
+        onPlayheadUpdateRef.current(m.offset + rel, idx);
       }
 
       raf = requestAnimationFrame(tick);
@@ -259,19 +292,24 @@ export const SequencePlayer: React.FC<SequencePlayerProps> = ({
 
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [isPlaying, meta, onEnded, onPlayheadUpdate]);
+  }, [isPlaying, meta]);
 
   const handleVideoError = () => {
     if (!onRequestFallbackProxy || proxyAttemptedRef.current || isGeneratingProxy) return;
     proxyAttemptedRef.current = true;
+    const reqKey = segmentsKeyRef.current;
     setIsGeneratingProxy(true);
     void onRequestFallbackProxy()
+      .catch(() => null)
       .then((proxyPath) => {
+        if (!mountedRef.current || segmentsKeyRef.current !== reqKey) return;
         if (proxyPath) {
           setFallbackProxyPath(proxyPath);
         }
       })
-      .finally(() => setIsGeneratingProxy(false));
+      .finally(() => {
+        if (mountedRef.current) setIsGeneratingProxy(false);
+      });
   };
 
   if (segments.length === 0) {

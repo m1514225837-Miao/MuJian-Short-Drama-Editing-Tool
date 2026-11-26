@@ -106,15 +106,17 @@ export function sourceEpisodesInCandidate(
 
 export function formatEpisodeRangeBadge(episodes: number[]): string {
   if (episodes.length === 0) return '';
+  const sorted = Array.from(new Set(episodes.filter((n) => Number.isFinite(n)))).sort((a, b) => a - b);
+  if (sorted.length === 0) return '';
   const fmt = (n: number) => `EP${String(n).padStart(2, '0')}`;
-  if (episodes.length === 1) return `仅 ${fmt(episodes[0])}`;
-  if (episodes.length <= 4) return episodes.map(fmt).join('·');
-  const first = episodes[0];
-  const last = episodes[episodes.length - 1];
-  if (last - first + 1 === episodes.length) {
+  if (sorted.length === 1) return `仅 ${fmt(sorted[0])}`;
+  if (sorted.length <= 4) return sorted.map(fmt).join('·');
+  const first = sorted[0];
+  const last = sorted[sorted.length - 1];
+  if (last - first + 1 === sorted.length) {
     return `${fmt(first)}–${fmt(last)}`;
   }
-  return `${episodes.slice(0, 3).map(fmt).join('·')} 等${episodes.length}集`;
+  return `${sorted.slice(0, 3).map(fmt).join('·')} 等${sorted.length}集`;
 }
 
 export function candidateExportTitle(candidate: MontageCandidate, sources: Source[]): string {
@@ -158,8 +160,26 @@ export function activeAnalyzedSources(
     });
 }
 
+function cloneClipFresh(c: Clip): Clip {
+  return {
+    ...c,
+    id: makeUUID(),
+    pick: { ...c.pick }
+  };
+}
+
+function normalizeSeed(seed: number): number {
+  return Number.isFinite(seed) ? Math.abs(Math.trunc(seed)) : 0;
+}
+
+function normalizeTargetSeconds(target: number): number {
+  return Number.isFinite(target) && target > 0 ? Math.max(1, target) : 30;
+}
+
 function packBalancedClips(pool: Clip[], limit: number, seed: number): Clip[] {
   if (pool.length === 0) return [];
+  const safeSeed = normalizeSeed(seed);
+  const safeLimit = normalizeTargetSeconds(limit);
   const rankByID = new Map(pool.map((c, idx) => [c.id, idx]));
 
   const distinctSources: string[] = [];
@@ -172,7 +192,7 @@ function packBalancedClips(pool: Clip[], limit: number, seed: number): Clip[] {
   }
 
   let selected: Clip[] = [];
-  let usedIDs = new Set<string>();
+  const usedIDs = new Set<string>();
   let total = 0;
 
   if (distinctSources.length >= 2) {
@@ -180,40 +200,40 @@ function packBalancedClips(pool: Clip[], limit: number, seed: number): Clip[] {
     distinctSources.forEach((srcID, groupIdx) => {
       const group = pool.filter((c) => c.source === srcID);
       if (group.length > 0) {
-        const pickIdx = seed > 0 ? (seed + groupIdx) % group.length : 0;
+        const pickIdx = safeSeed > 0 ? (safeSeed + groupIdx) % group.length : 0;
         reps.push(group[pickIdx]);
       }
     });
     reps.sort((a, b) => (rankByID.get(a.id) ?? 0) - (rankByID.get(b.id) ?? 0));
     for (const c of reps) {
       const len = clipLength(c);
-      if (total + len <= limit + 0.05) {
+      if (total + len <= safeLimit + 0.05) {
         selected.push(c);
         usedIDs.add(c.id);
         total += len;
       }
     }
-  } else if (seed > 0 && pool.length > 1) {
-    const shift = seed % pool.length;
+  } else if (safeSeed > 0 && pool.length > 1) {
+    const shift = safeSeed % pool.length;
     const rotated = [...pool.slice(shift), ...pool.slice(0, shift)];
     for (const c of rotated) {
       const len = clipLength(c);
-      if (total + len <= limit + 0.05) {
+      if (total + len <= safeLimit + 0.05) {
         selected.push(c);
         usedIDs.add(c.id);
         total += len;
       }
     }
     if (selected.length === 0) {
-      return [{ ...rotated[0], id: makeUUID() }];
+      return [cloneClipFresh(rotated[0])];
     }
-    return selected.map((c) => ({ ...c, id: makeUUID() }));
+    return selected.map(cloneClipFresh);
   }
 
   for (const c of pool) {
     if (usedIDs.has(c.id)) continue;
     const len = clipLength(c);
-    if (total + len <= limit + 0.05) {
+    if (total + len <= safeLimit + 0.05) {
       selected.push(c);
       usedIDs.add(c.id);
       total += len;
@@ -223,7 +243,7 @@ function packBalancedClips(pool: Clip[], limit: number, seed: number): Clip[] {
   if (selected.length === 0) {
     selected = [pool[0]];
   }
-  return selected.map((c) => ({ ...c, id: makeUUID() }));
+  return selected.map(cloneClipFresh);
 }
 
 function clipSignature(clips: Clip[]): string {
@@ -245,13 +265,14 @@ function buildStyleVariantCandidates(
   seed: number,
   singleEpisodePrefix?: string
 ): MontageCandidate[] {
+  const safeSeed = normalizeSeed(seed);
   const episodeByID = new Map(active.map((s) => [s.id, s.episode]));
   const allClips = active.flatMap((s) => s.highlights ?? []);
   if (allClips.length === 0) return [];
 
   const nonResolution = allClips.filter((c) => c.pick.role !== 'resolution');
   const teaserPool = nonResolution.length > 0 ? nonResolution : allClips;
-  const target = Math.max(1, project.target);
+  const target = normalizeTargetSeconds(project.target);
   const seenSignatures = new Set<string>();
   const candidates: MontageCandidate[] = [];
   const prefix = singleEpisodePrefix ?? '';
@@ -263,14 +284,14 @@ function buildStyleVariantCandidates(
     if (sa !== sb) return sb - sa;
     return a.pick.start - b.pick.start;
   });
-  let v1Clips = sortChronological(packBalancedClips(ranked1, target, seed), episodeByID);
+  const v1Clips = sortChronological(packBalancedClips(ranked1, target, safeSeed), episodeByID);
   if (v1Clips.length > 1) {
     const openers = v1Clips
       .map((c, idx) => ({ c, idx }))
       .filter(({ c }) => c.pick.role === 'hook' || c.pick.role === 'climax');
     const chosenOpener =
       openers.length > 0
-        ? openers[seed % openers.length].idx
+        ? openers[safeSeed % openers.length].idx
         : v1Clips.reduce((best, cur, idx, arr) => (cur.pick.score > arr[best].pick.score ? idx : best), 0);
     if (chosenOpener !== 0) {
       const [item] = v1Clips.splice(chosenOpener, 1);
@@ -293,7 +314,7 @@ function buildStyleVariantCandidates(
       id: makeUUID(),
       title: `${prefix}投流悬念留钩版`,
       subtitle: prefix ? '本集强钩子开场 · 悬念卡点收尾不剧透' : '前3秒强钩子开场 · 悬念卡点收尾不剧透',
-      badge: seed > 0 ? '新生成' : '投流推荐',
+      badge: safeSeed > 0 ? '新生成' : '投流推荐',
       style: '混剪',
       score: Math.round(v1Clips.reduce((s, c) => s + c.pick.score, 0) / v1Clips.length),
       clips: v1Clips,
@@ -309,7 +330,7 @@ function buildStyleVariantCandidates(
     if (a.pick.score !== b.pick.score) return b.pick.score - a.pick.score;
     return a.pick.start - b.pick.start;
   });
-  const v2Clips = sortChronological(packBalancedClips(ranked2, target, seed + 1), episodeByID);
+  const v2Clips = sortChronological(packBalancedClips(ranked2, target, safeSeed + 1), episodeByID);
   if (v2Clips.length > 1) {
     const firstSig = v1Clips[0] ? `${v1Clips[0].source}:${v1Clips[0].pick.start}` : '';
     const altIdx = v2Clips.findIndex((c) => `${c.source}:${c.pick.start}` !== firstSig);
@@ -340,7 +361,7 @@ function buildStyleVariantCandidates(
     return db - da;
   });
   const compactLimit = Math.max(Math.min(target, 12.0), target * 0.78);
-  const v3Clips = packBalancedClips(ranked3, compactLimit, seed + 2);
+  const v3Clips = packBalancedClips(ranked3, compactLimit, safeSeed + 2);
   const sig3 = clipSignature(v3Clips);
   if (v3Clips.length > 0 && !seenSignatures.has(sig3)) {
     seenSignatures.add(sig3);
@@ -383,7 +404,7 @@ export function buildChronologicalCandidate(
   });
 
   const packed = sortChronological(
-    packBalancedClips(ranked, Math.max(1, project.target), 0),
+    packBalancedClips(ranked, normalizeTargetSeconds(project.target), 0),
     episodeByID
   );
   if (packed.length === 0) return null;
@@ -445,7 +466,7 @@ export function buildMontageCandidates(
 export function applyCandidateToProject(project: Project, candidate: MontageCandidate): void {
   project.activeCandidateID = candidate.id;
   project.preferredCutStyle = candidate.style;
-  project.clips = candidate.clips.map((c) => ({ ...c, id: makeUUID() }));
+  project.clips = candidate.clips.map(cloneClipFresh);
   project.updatedAt = Date.now();
 }
 
@@ -455,7 +476,11 @@ export function assembleProjectCandidates(
 ): void {
   const candidates = buildMontageCandidates(project, project.variationCounter, allowedSourceIDs);
   if (project.clips.length > 0) {
-    project.versions.push({ id: makeUUID(), date: Date.now(), clips: project.clips });
+    project.versions.push({
+      id: makeUUID(),
+      date: Date.now(),
+      clips: structuredClone(project.clips)
+    });
   }
   project.montageCandidates = candidates;
   const activeSources = activeAnalyzedSources(project, allowedSourceIDs);

@@ -20,7 +20,19 @@ export default defineConfig({
     }
   },
   renderer: {
-    plugins: [react()],
+    plugins: [
+      react(),
+      {
+        name: 'dramacut-dev-csp',
+        apply: 'serve',
+        transformIndexHtml(html) {
+          return html.replace(
+            "script-src 'self';",
+            "script-src 'self' 'unsafe-inline';"
+          );
+        }
+      }
+    ],
     resolve: {
       alias: {
         '@shared': resolve('src/shared'),

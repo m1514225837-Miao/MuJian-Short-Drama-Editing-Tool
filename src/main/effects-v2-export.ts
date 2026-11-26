@@ -32,12 +32,18 @@ import {
 import { pathBasename } from '../shared/theme';
 import { createTempWorkDir } from './disk-and-secrets';
 import { detectActiveSoundSpans, ensureBuiltinSFXFile } from './effects-export';
-import { getPreferredHardwareVideoArgs, runFFmpeg, softwareVideoArgs } from './media-engine';
+import {
+  getPreferredHardwareVideoArgs,
+  invalidateHardwareEncoderCache,
+  runFFmpeg,
+  softwareVideoArgs
+} from './media-engine';
 
 export type EffectsLayerPNGRenderer = (params: {
   width: number;
   height: number;
   layer: EffectsLayer;
+  signal?: AbortSignal;
 }) => Promise<Uint8Array | null>;
 
 export type EffectsSubtitlePNGRenderer = (params: {
@@ -45,6 +51,7 @@ export type EffectsSubtitlePNGRenderer = (params: {
   height: number;
   cue: SubtitleCue;
   config: EffectsSubtitleConfig;
+  signal?: AbortSignal;
 }) => Promise<Uint8Array | null>;
 
 // ============================================================================
@@ -107,12 +114,34 @@ function encodeRGBAToPNG(width: number, height: number, rgba: Uint8Array): Buffe
   ]);
 }
 
+function normalizeFFmpegHexColor(raw: string | undefined, fallback: string): string {
+  const cleaned = (raw ?? '').trim().replace(/^#|^0x/i, '');
+  if (/^[0-9a-fA-F]{6}$/.test(cleaned)) {
+    return `0x${cleaned.toUpperCase()}`;
+  }
+  if (/^[0-9a-fA-F]{3}$/.test(cleaned)) {
+    const exp = cleaned
+      .split('')
+      .map((c) => c + c)
+      .join('');
+    return `0x${exp.toUpperCase()}`;
+  }
+  return fallback;
+}
+
 function parseHexRGB(hex: string | undefined, fallback: [number, number, number]): [number, number, number] {
-  const clean = (hex || '').replace('#', '');
-  if (clean.length === 6) {
-    const r = parseInt(clean.slice(0, 2), 16);
-    const g = parseInt(clean.slice(2, 4), 16);
-    const b = parseInt(clean.slice(4, 6), 16);
+  const clean = (hex || '').trim().replace('#', '');
+  const full =
+    clean.length === 3
+      ? clean
+          .split('')
+          .map((c) => c + c)
+          .join('')
+      : clean;
+  if (full.length === 6) {
+    const r = parseInt(full.slice(0, 2), 16);
+    const g = parseInt(full.slice(2, 4), 16);
+    const b = parseInt(full.slice(4, 6), 16);
     if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) return [r, g, b];
   }
   return fallback;
@@ -209,6 +238,7 @@ async function decodePCM48kStereo(params: {
   duration?: number;
   playbackRate?: number;
   tempFile: string;
+  signal?: AbortSignal;
 }): Promise<Int16Array | null> {
   if (!fs.existsSync(params.filePath)) return null;
   const args: string[] = ['-y'];
@@ -243,11 +273,13 @@ async function decodePCM48kStereo(params: {
     params.tempFile
   );
   try {
-    await runFFmpeg(args);
+    await runFFmpeg(args, { signal: params.signal });
     if (!fs.existsSync(params.tempFile)) return null;
     const raw = fs.readFileSync(params.tempFile);
-    return new Int16Array(raw.buffer, raw.byteOffset, Math.floor(raw.byteLength / 2));
-  } catch {
+    const aligned = raw.byteOffset % 2 === 0 ? raw : Buffer.from(raw);
+    return new Int16Array(aligned.buffer, aligned.byteOffset, Math.floor(aligned.byteLength / 2));
+  } catch (err) {
+    if ((err as Error)?.name === 'AbortError' || params.signal?.aborted) throw err;
     return null;
   }
 }
@@ -360,7 +392,8 @@ export async function exportEffectsV2MultiLayer(params: {
   if (!fs.existsSync(videoItem.path)) {
     throw new Error(`底层视频不存在：${pathBasename(videoItem.path)}`);
   }
-  if (path.resolve(videoItem.path) === path.resolve(destination)) {
+  const destResolved = path.resolve(destination);
+  if (path.resolve(videoItem.path) === destResolved) {
     throw new Error('不能覆盖原片文件。请更换导出位置。');
   }
 
@@ -383,6 +416,12 @@ export async function exportEffectsV2MultiLayer(params: {
     .sort((a, b) => a.zIndex - b.zIndex);
 
   for (const layer of sortedAll) {
+    if (layer.mediaPath && path.resolve(layer.mediaPath) === destResolved) {
+      throw new Error('不能覆盖特效图层源素材文件。请更换导出位置。');
+    }
+    if (layer.audioPath && path.resolve(layer.audioPath) === destResolved) {
+      throw new Error('不能覆盖音效源素材文件。请更换导出位置。');
+    }
     const rng = resolveLayerTimeRange(layer, videoItem);
     if (rng.outOfBounds || rng.duration < 0.05) continue;
     if (layer.kind === 'audio') {
@@ -405,6 +444,7 @@ export async function exportEffectsV2MultiLayer(params: {
     if (originalVolume > 0.001 && videoItem.audioTrack != null) {
       let frameCursor = 0;
       for (let i = 0; i < segments.length; i++) {
+        if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
         const seg = segments[i];
         const rawSegLen = Math.max(0.05, seg.end - seg.start);
         const segRate = normalizePlaybackRate(seg.playbackRate);
@@ -418,7 +458,8 @@ export async function exportEffectsV2MultiLayer(params: {
             sourceDuration: rawSegLen,
             duration: effSegLen,
             playbackRate: segRate,
-            tempFile: path.join(tempDir, `base_seg_${i}.pcm`)
+            tempFile: path.join(tempDir, `base_seg_${i}.pcm`),
+            signal
           });
           if (pcm) {
             const count = Math.min(pcm.length, (totalFrames - frameCursor) * 2);
@@ -436,6 +477,7 @@ export async function exportEffectsV2MultiLayer(params: {
     // Mix unmuted media video layer audio
     let audioFileIdx = 0;
     for (const entry of activeVisualLayers) {
+      if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
       const l = entry.layer;
       if (
         l.kind === 'media' &&
@@ -446,9 +488,14 @@ export async function exportEffectsV2MultiLayer(params: {
         (l.mediaVolume ?? 1) > 0.001 &&
         l.mediaAudioTrack != null
       ) {
-        const trimStart = Math.max(0, l.mediaTrimStart ?? 0);
-        const rawDur = Math.max(0.1, l.mediaDuration ?? entry.duration);
-        const trimEnd = l.mediaTrimEnd != null ? Math.min(rawDur, l.mediaTrimEnd) : rawDur;
+        const rawDur = Number.isFinite(l.mediaDuration)
+          ? Math.max(0.1, l.mediaDuration!)
+          : Math.max(0.1, entry.duration);
+        const rawTrimStart = Number.isFinite(l.mediaTrimStart) ? l.mediaTrimStart! : 0;
+        const trimStart = Math.max(0, Math.min(Math.max(0, rawDur - 0.1), rawTrimStart));
+        const rawTrimEnd =
+          l.mediaTrimEnd != null && Number.isFinite(l.mediaTrimEnd) ? l.mediaTrimEnd : rawDur;
+        const trimEnd = Math.max(Math.min(rawDur, trimStart + 0.1), Math.min(rawDur, rawTrimEnd));
         const clipLen = Math.max(0.1, trimEnd - trimStart);
         const rate = normalizePlaybackRate(l.playbackRate);
         const isLoop = l.playbackMode === '循环铺满（跟随高光）';
@@ -461,7 +508,8 @@ export async function exportEffectsV2MultiLayer(params: {
           sourceDuration: sourceDur,
           duration: outDur,
           playbackRate: rate,
-          tempFile: path.join(tempDir, `ov_audio_${audioFileIdx++}.pcm`)
+          tempFile: path.join(tempDir, `ov_audio_${audioFileIdx++}.pcm`),
+          signal
         });
         if (pcm) {
           const gain = (l.mediaVolume ?? 1) / 32768.0;
@@ -482,7 +530,8 @@ export async function exportEffectsV2MultiLayer(params: {
               l.mediaPath,
               l.mediaAudioTrack,
               trimStart,
-              sourceDur
+              sourceDur,
+              signal
             );
             let duckBase = entry.start;
             while (duckBase < entry.end - 0.02) {
@@ -503,6 +552,7 @@ export async function exportEffectsV2MultiLayer(params: {
 
     // Mix independent Audio / SFX layers
     for (const entry of activeAudioLayers) {
+      if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
       const l = entry.layer;
       const vol = l.audioVolume ?? 0.9;
       if (vol <= 0.001) continue;
@@ -518,7 +568,8 @@ export async function exportEffectsV2MultiLayer(params: {
         filePath: resolvedPath,
         duration: entry.duration,
         playbackRate: rate,
-        tempFile: path.join(tempDir, `sfx_audio_${audioFileIdx++}.pcm`)
+        tempFile: path.join(tempDir, `sfx_audio_${audioFileIdx++}.pcm`),
+        signal
       });
       if (pcm) {
         const gain = vol / 32768.0;
@@ -596,7 +647,75 @@ export async function exportEffectsV2MultiLayer(params: {
     let curLabel = 'v0';
     let stepIdx = 0;
 
+    // 2A. Original burned-in subtitle cover masks (applied ONLY to base video, BEFORE all visual effect layers!)
+    const subCfg = rawSubtitleConfig ? normalizeEffectsSubtitleConfig(rawSubtitleConfig) : null;
+    const rawSubCues = Array.isArray(videoItem.subtitleCues) ? videoItem.subtitleCues : [];
+    if (subCfg?.enabled && rawSubCues.length > 0) {
+      const coverGroups = new Map<
+        string,
+        {
+          rect: { x: number; y: number; width: number; height: number };
+          spans: Array<{ start: number; end: number }>;
+        }
+      >();
+      for (const cue of rawSubCues) {
+        if (!cue.enabled || !cue.coverOriginal) continue;
+        const s = Math.max(0, Math.min(totalDuration, cue.start));
+        const e = Math.max(0, Math.min(totalDuration, cue.end));
+        if (e - s < 0.02) continue;
+        const box = resolveSubtitleCoverBox(cue, subCfg);
+        const rect = resolveSubtitleCoverPixelRect(box, width, height);
+        const key = `${rect.x}:${rect.y}:${rect.width}:${rect.height}`;
+        let grp = coverGroups.get(key);
+        if (!grp) {
+          grp = { rect, spans: [] };
+          coverGroups.set(key, grp);
+        }
+        grp.spans.push({ start: s, end: e });
+      }
+
+      const coverStyle = subCfg.coverStyle;
+      const coverOpacity = Math.max(0.2, Math.min(1, subCfg.coverOpacity));
+      const CHUNK_SIZE = 40;
+      for (const grp of coverGroups.values()) {
+        const { x: bx, y: by, width: bw, height: bh } = grp.rect;
+        if (bw < 4 || bh < 4) continue;
+        for (let off = 0; off < grp.spans.length; off += CHUNK_SIZE) {
+          const chunk = grp.spans.slice(off, off + CHUNK_SIZE);
+          const enableExpr = chunk
+            .map((sp) => `between(t,${sp.start.toFixed(3)},${sp.end.toFixed(3)})`)
+            .join('+');
+          const nextLabel = `v${++stepIdx}`;
+          if (coverStyle === 'solid') {
+            const hex = normalizeFFmpegHexColor(subCfg.coverColor, '0x0B101A');
+            filterSteps.push(
+              `[${curLabel}]drawbox=x=${bx}:y=${by}:w=${bw}:h=${bh}:color=${hex}@${coverOpacity.toFixed(2)}:t=fill:enable='${enableExpr}'[${nextLabel}]`
+            );
+          } else if (coverStyle === 'blur') {
+            const sigma = Math.max(2, Math.min(36, Math.round(subCfg.coverIntensity)));
+            const alphaStep =
+              coverOpacity < 0.99 ? `,format=rgba,colorchannelmixer=aa=${coverOpacity.toFixed(3)}` : '';
+            filterSteps.push(
+              `[${curLabel}]split=2[${curLabel}_ca][${curLabel}_cb];[${curLabel}_cb]crop=${bw}:${bh}:${bx}:${by},gblur=sigma=${sigma}${alphaStep}[${curLabel}_cm];[${curLabel}_ca][${curLabel}_cm]overlay=x=${bx}:y=${by}:enable='${enableExpr}'[${nextLabel}]`
+            );
+          } else {
+            const block = Math.max(4, Math.min(40, Math.round(subCfg.coverIntensity)));
+            const sw = Math.max(2, Math.floor(bw / block));
+            const sh = Math.max(2, Math.floor(bh / block));
+            const alphaStep =
+              coverOpacity < 0.99 ? `,format=rgba,colorchannelmixer=aa=${coverOpacity.toFixed(3)}` : '';
+            filterSteps.push(
+              `[${curLabel}]split=2[${curLabel}_ca][${curLabel}_cb];[${curLabel}_cb]crop=${bw}:${bh}:${bx}:${by},scale=${sw}:${sh}:flags=neighbor,scale=${bw}:${bh}:flags=neighbor${alphaStep}[${curLabel}_cm];[${curLabel}_ca][${curLabel}_cm]overlay=x=${bx}:y=${by}:enable='${enableExpr}'[${nextLabel}]`
+            );
+          }
+          curLabel = nextLabel;
+        }
+      }
+    }
+
+    // 2B. Composite all visual effect layers ABOVE the base cover mask
     for (const entry of activeVisualLayers) {
+      if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
       const l = entry.layer;
       const t0 = entry.start;
       const t1 = entry.end;
@@ -608,6 +727,7 @@ export async function exportEffectsV2MultiLayer(params: {
       if (l.kind === 'mosaicMask') {
         const nextLabel = `v${++stepIdx}`;
         const style = l.maskStyle ?? 'mosaic';
+        const alphaMod = opacity < 0.99 ? `,format=rgba,colorchannelmixer=aa=${opacity.toFixed(3)}` : '';
 
         if (!motion.animated) {
           const bx = Math.max(0, Math.min(width - 4, Math.round(rect.x)));
@@ -618,21 +738,21 @@ export async function exportEffectsV2MultiLayer(params: {
           const bh = Math.max(4, Math.floor((y1 - by) / 2) * 2);
 
           if (style === 'solid') {
-            const hex = (l.maskColor || '#0F172A').replace('#', '0x');
+            const hex = normalizeFFmpegHexColor(l.maskColor, '0x0F172A');
             filterSteps.push(
               `[${curLabel}]drawbox=x=${bx}:y=${by}:w=${bw}:h=${bh}:color=${hex}@${opacity.toFixed(2)}:t=fill:enable='${enableExpr}'[${nextLabel}]`
             );
           } else if (style === 'blur') {
             const sigma = Math.max(2, Math.min(36, Math.round(l.maskIntensity ?? 14)));
             filterSteps.push(
-              `[${curLabel}]split=2[${curLabel}_a][${curLabel}_b];[${curLabel}_b]crop=${bw}:${bh}:${bx}:${by},gblur=sigma=${sigma}[${curLabel}_m];[${curLabel}_a][${curLabel}_m]overlay=x=${bx}:y=${by}:enable='${enableExpr}'[${nextLabel}]`
+              `[${curLabel}]split=2[${curLabel}_a][${curLabel}_b];[${curLabel}_b]crop=${bw}:${bh}:${bx}:${by},gblur=sigma=${sigma}${alphaMod}[${curLabel}_m];[${curLabel}_a][${curLabel}_m]overlay=x=${bx}:y=${by}:enable='${enableExpr}'[${nextLabel}]`
             );
           } else {
             const block = Math.max(4, Math.min(40, Math.round(l.maskIntensity ?? 14)));
             const sw = Math.max(2, Math.floor(bw / block));
             const sh = Math.max(2, Math.floor(bh / block));
             filterSteps.push(
-              `[${curLabel}]split=2[${curLabel}_a][${curLabel}_b];[${curLabel}_b]crop=${bw}:${bh}:${bx}:${by},scale=${sw}:${sh}:flags=neighbor,scale=${bw}:${bh}:flags=neighbor[${curLabel}_m];[${curLabel}_a][${curLabel}_m]overlay=x=${bx}:y=${by}:enable='${enableExpr}'[${nextLabel}]`
+              `[${curLabel}]split=2[${curLabel}_a][${curLabel}_b];[${curLabel}_b]crop=${bw}:${bh}:${bx}:${by},scale=${sw}:${sh}:flags=neighbor,scale=${bw}:${bh}:flags=neighbor${alphaMod}[${curLabel}_m];[${curLabel}_a][${curLabel}_m]overlay=x=${bx}:y=${by}:enable='${enableExpr}'[${nextLabel}]`
             );
           }
         } else {
@@ -655,21 +775,21 @@ export async function exportEffectsV2MultiLayer(params: {
           const fadeSuffix = maskFadeParts.length > 0 ? `,${maskFadeParts.join(',')}` : '';
 
           if (style === 'solid') {
-            const hex = (l.maskColor || '#0F172A').replace('#', '0x');
+            const hex = normalizeFFmpegHexColor(l.maskColor, '0x0F172A');
             filterSteps.push(
               `color=c=${hex}:s=${bw}x${bh}:r=30:d=${totalDuration.toFixed(3)},format=rgba,colorchannelmixer=aa=${opacity.toFixed(3)}${fadeSuffix}[${curLabel}_m];[${curLabel}][${curLabel}_m]overlay=x='${bxExpr}':y='${byExpr}':shortest=1:enable='${enableExpr}'[${nextLabel}]`
             );
           } else if (style === 'blur') {
             const sigma = Math.max(2, Math.min(36, Math.round(l.maskIntensity ?? 14)));
             filterSteps.push(
-              `[${curLabel}]split=2[${curLabel}_a][${curLabel}_b];[${curLabel}_b]crop=w=${bw}:h=${bh}:x='${bxExpr}':y='${byExpr}',gblur=sigma=${sigma},format=rgba${fadeSuffix}[${curLabel}_m];[${curLabel}_a][${curLabel}_m]overlay=x='${bxExpr}':y='${byExpr}':enable='${enableExpr}'[${nextLabel}]`
+              `[${curLabel}]split=2[${curLabel}_a][${curLabel}_b];[${curLabel}_b]crop=w=${bw}:h=${bh}:x='${bxExpr}':y='${byExpr}',gblur=sigma=${sigma},format=rgba${opacity < 0.99 ? `,colorchannelmixer=aa=${opacity.toFixed(3)}` : ''}${fadeSuffix}[${curLabel}_m];[${curLabel}_a][${curLabel}_m]overlay=x='${bxExpr}':y='${byExpr}':enable='${enableExpr}'[${nextLabel}]`
             );
           } else {
             const block = Math.max(4, Math.min(40, Math.round(l.maskIntensity ?? 14)));
             const sw = Math.max(2, Math.floor(bw / block));
             const sh = Math.max(2, Math.floor(bh / block));
             filterSteps.push(
-              `[${curLabel}]split=2[${curLabel}_a][${curLabel}_b];[${curLabel}_b]crop=w=${bw}:h=${bh}:x='${bxExpr}':y='${byExpr}',scale=${sw}:${sh}:flags=neighbor,scale=${bw}:${bh}:flags=neighbor,format=rgba${fadeSuffix}[${curLabel}_m];[${curLabel}_a][${curLabel}_m]overlay=x='${bxExpr}':y='${byExpr}':enable='${enableExpr}'[${nextLabel}]`
+              `[${curLabel}]split=2[${curLabel}_a][${curLabel}_b];[${curLabel}_b]crop=w=${bw}:h=${bh}:x='${bxExpr}':y='${byExpr}',scale=${sw}:${sh}:flags=neighbor,scale=${bw}:${bh}:flags=neighbor,format=rgba${opacity < 0.99 ? `,colorchannelmixer=aa=${opacity.toFixed(3)}` : ''}${fadeSuffix}[${curLabel}_m];[${curLabel}_a][${curLabel}_m]overlay=x='${bxExpr}':y='${byExpr}':enable='${enableExpr}'[${nextLabel}]`
             );
           }
         }
@@ -678,14 +798,21 @@ export async function exportEffectsV2MultiLayer(params: {
       }
 
       if (l.kind === 'text' || l.kind === 'dynamicBanner') {
-        const renderLayerForPNG: EffectsLayer = motion.animated
+        const useTransform = motion.needsTransform;
+        const renderLayerForPNG: EffectsLayer = useTransform
           ? { ...l, x: 50, y: 50 }
           : l;
         let pngBytes: Uint8Array | null = null;
         if (layerPNGRenderer) {
           try {
-            pngBytes = await layerPNGRenderer({ width, height, layer: renderLayerForPNG });
-          } catch {
+            pngBytes = await layerPNGRenderer({
+              width,
+              height,
+              layer: renderLayerForPNG,
+              signal
+            });
+          } catch (err) {
+            if ((err as Error)?.name === 'AbortError' || signal?.aborted) throw err;
             pngBytes = null;
           }
         }
@@ -704,7 +831,7 @@ export async function exportEffectsV2MultiLayer(params: {
         const fadeIn = Math.max(textFades.fadeIn, motion.fadeInDur);
         const fadeOut = Math.max(textFades.fadeOut, motion.fadeOutDur);
         const hasFade = fadeIn > 0 || fadeOut > 0;
-        if (hasFade || motion.animated) {
+        if (hasFade || useTransform) {
           inputArgs.push('-loop', '1', '-framerate', '30', '-i', pngPath);
         } else {
           inputArgs.push('-loop', '1', '-i', pngPath);
@@ -712,11 +839,19 @@ export async function exportEffectsV2MultiLayer(params: {
         const nextLabel = `v${++stepIdx}`;
         const ovChain: string[] = ['format=rgba'];
 
-        if (motion.animated) {
+        if (useTransform) {
           const centeredRect = resolveLayerPixelRect(renderLayerForPNG, width, height);
-          const pad = Math.round(Math.max(16, width * 0.04));
-          const halfW = Math.min(Math.floor(width / 2), Math.ceil(centeredRect.width / 2 + pad));
-          const halfH = Math.min(Math.floor(height / 2), Math.ceil(centeredRect.height / 2 + pad));
+          const padX = Math.round(Math.max(32, width * 0.08));
+          const minTextHalfH =
+            l.kind === 'text'
+              ? Math.round(((l.fontSize ?? 42) / 1080) * width * 4.0)
+              : 0;
+          const padY = Math.round(Math.max(36, width * 0.08));
+          const halfW = Math.min(Math.floor(width / 2), Math.ceil(centeredRect.width / 2 + padX));
+          const halfH = Math.min(
+            Math.floor(height / 2),
+            Math.ceil(Math.max(centeredRect.height / 2, minTextHalfH) + padY)
+          );
           const sw = Math.max(4, Math.floor((halfW * 2) / 2) * 2);
           const sh = Math.max(4, Math.floor((halfH * 2) / 2) * 2);
           const sx = Math.max(0, Math.floor((width - sw) / 2));
@@ -737,7 +872,7 @@ export async function exportEffectsV2MultiLayer(params: {
           ovChain.push(`fade=t=out:st=${outStart.toFixed(3)}:d=${fadeOut.toFixed(3)}:alpha=1`);
         }
 
-        if (motion.animated) {
+        if (useTransform) {
           filterSteps.push(
             `[${inIdx}:v]${ovChain.join(',')}[${curLabel}_ov];[${curLabel}][${curLabel}_ov]overlay=x='(${motion.cxExpr})-overlay_w/2':y='(${motion.cyExpr})-overlay_h/2':shortest=1:enable='${enableExpr}'[${nextLabel}]`
           );
@@ -813,9 +948,14 @@ export async function exportEffectsV2MultiLayer(params: {
         }
 
         // Video media overlay
-        const trimStart = Math.max(0, l.mediaTrimStart ?? 0);
-        const rawDur = Math.max(0.1, l.mediaDuration ?? entry.duration);
-        const trimEnd = l.mediaTrimEnd != null ? Math.min(rawDur, l.mediaTrimEnd) : rawDur;
+        const rawDur = Number.isFinite(l.mediaDuration)
+          ? Math.max(0.1, l.mediaDuration!)
+          : Math.max(0.1, entry.duration);
+        const rawTrimStart = Number.isFinite(l.mediaTrimStart) ? l.mediaTrimStart! : 0;
+        const trimStart = Math.max(0, Math.min(Math.max(0, rawDur - 0.1), rawTrimStart));
+        const rawTrimEnd =
+          l.mediaTrimEnd != null && Number.isFinite(l.mediaTrimEnd) ? l.mediaTrimEnd : rawDur;
+        const trimEnd = Math.max(Math.min(rawDur, trimStart + 0.1), Math.min(rawDur, rawTrimEnd));
         const clipLen = Math.max(0.1, trimEnd - trimStart);
         const isLoop = l.playbackMode === '循环铺满（跟随高光）';
         const rate = normalizePlaybackRate(l.playbackRate);
@@ -879,87 +1019,24 @@ export async function exportEffectsV2MultiLayer(params: {
       }
     }
 
-    // 3. Subtitle Track: Per-Cue Original Cover Masks + O(1) ffconcat Subtitle Overlay
-    const subCfg = rawSubtitleConfig ? normalizeEffectsSubtitleConfig(rawSubtitleConfig) : null;
-    const rawSubCues = Array.isArray(videoItem.subtitleCues) ? videoItem.subtitleCues : [];
+    // 3. Subtitle Track: O(1) ffconcat Subtitle Text Overlay on Top
     if (subCfg?.enabled && rawSubCues.length > 0) {
-      // 3A. Original burned-in subtitle cover masks (only for cues with enabled && coverOriginal)
-      const coverGroups = new Map<
-        string,
-        {
-          rect: { x: number; y: number; width: number; height: number };
-          spans: Array<{ start: number; end: number }>;
-        }
-      >();
-      for (const cue of rawSubCues) {
-        if (!cue.enabled || !cue.coverOriginal) continue;
-        const s = Math.max(0, Math.min(totalDuration, cue.start));
-        const e = Math.max(0, Math.min(totalDuration, cue.end));
-        if (e - s < 0.02) continue;
-        const box = resolveSubtitleCoverBox(cue, subCfg);
-        const rect = resolveSubtitleCoverPixelRect(box, width, height);
-        const key = `${rect.x}:${rect.y}:${rect.width}:${rect.height}`;
-        let grp = coverGroups.get(key);
-        if (!grp) {
-          grp = { rect, spans: [] };
-          coverGroups.set(key, grp);
-        }
-        grp.spans.push({ start: s, end: e });
-      }
-
-      const coverStyle = subCfg.coverStyle;
-      const coverOpacity = Math.max(0.2, Math.min(1, subCfg.coverOpacity));
-      const CHUNK_SIZE = 40;
-      for (const grp of coverGroups.values()) {
-        const { x: bx, y: by, width: bw, height: bh } = grp.rect;
-        if (bw < 4 || bh < 4) continue;
-        for (let off = 0; off < grp.spans.length; off += CHUNK_SIZE) {
-          const chunk = grp.spans.slice(off, off + CHUNK_SIZE);
-          const enableExpr = chunk
-            .map((sp) => `between(t,${sp.start.toFixed(3)},${sp.end.toFixed(3)})`)
-            .join('+');
-          const nextLabel = `v${++stepIdx}`;
-          if (coverStyle === 'solid') {
-            const hex = (subCfg.coverColor || '#0B101A').replace('#', '0x');
-            filterSteps.push(
-              `[${curLabel}]drawbox=x=${bx}:y=${by}:w=${bw}:h=${bh}:color=${hex}@${coverOpacity.toFixed(2)}:t=fill:enable='${enableExpr}'[${nextLabel}]`
-            );
-          } else if (coverStyle === 'blur') {
-            const sigma = Math.max(2, Math.min(36, Math.round(subCfg.coverIntensity)));
-            const alphaStep =
-              coverOpacity < 0.99 ? `,format=rgba,colorchannelmixer=aa=${coverOpacity.toFixed(3)}` : '';
-            filterSteps.push(
-              `[${curLabel}]split=2[${curLabel}_ca][${curLabel}_cb];[${curLabel}_cb]crop=${bw}:${bh}:${bx}:${by},gblur=sigma=${sigma}${alphaStep}[${curLabel}_cm];[${curLabel}_ca][${curLabel}_cm]overlay=x=${bx}:y=${by}:enable='${enableExpr}'[${nextLabel}]`
-            );
-          } else {
-            const block = Math.max(4, Math.min(40, Math.round(subCfg.coverIntensity)));
-            const sw = Math.max(2, Math.floor(bw / block));
-            const sh = Math.max(2, Math.floor(bh / block));
-            const alphaStep =
-              coverOpacity < 0.99 ? `,format=rgba,colorchannelmixer=aa=${coverOpacity.toFixed(3)}` : '';
-            filterSteps.push(
-              `[${curLabel}]split=2[${curLabel}_ca][${curLabel}_cb];[${curLabel}_cb]crop=${bw}:${bh}:${bx}:${by},scale=${sw}:${sh}:flags=neighbor,scale=${bw}:${bh}:flags=neighbor${alphaStep}[${curLabel}_cm];[${curLabel}_ca][${curLabel}_cm]overlay=x=${bx}:y=${by}:enable='${enableExpr}'[${nextLabel}]`
-            );
-          }
-          curLabel = nextLabel;
-        }
-      }
-
-      // 3B. Subtitle text burn-in via ONE ffconcat RGBA PNG stream (O(1) FFmpeg inputs)
+      // Subtitle text burn-in via ONE ffconcat RGBA PNG stream (O(1) FFmpeg inputs)
       const concatSegs = buildSubtitleConcatTimeline(rawSubCues, subCfg, totalDuration);
       const hasAnyCueSeg = concatSegs.some((s) => s.kind === 'cue');
       if (hasAnyCueSeg) {
         onProgress?.(0.14, '正在渲染字幕图层…');
-        const emptyPNGPath = path.join(tempDir, 'sub_empty.png');
+        const emptyPNGName = 'sub_empty.png';
+        const emptyPNGPath = path.join(tempDir, emptyPNGName);
         fs.writeFileSync(emptyPNGPath, encodeRGBAToPNG(width, height, new Uint8Array(width * height * 4)));
 
-        const escapeConcatPath = (p: string) => p.replace(/'/g, `'\\''`);
         const concatLines: string[] = ['ffconcat version 1.0'];
-        let lastFilePath = emptyPNGPath;
+        let lastFileName = emptyPNGName;
         let cueFileIdx = 0;
 
         for (const seg of concatSegs) {
-          let frameFile = emptyPNGPath;
+          if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
+          let frameName = emptyPNGName;
           if (seg.kind === 'cue' && seg.cue) {
             let pngBytes: Uint8Array | null = null;
             if (subtitlePNGRenderer) {
@@ -968,13 +1045,16 @@ export async function exportEffectsV2MultiLayer(params: {
                   width,
                   height,
                   cue: seg.cue,
-                  config: subCfg
+                  config: subCfg,
+                  signal
                 });
-              } catch {
+              } catch (err) {
+                if ((err as Error)?.name === 'AbortError' || signal?.aborted) throw err;
                 pngBytes = null;
               }
             }
-            frameFile = path.join(tempDir, `sub_cue_${cueFileIdx++}.png`);
+            frameName = `sub_cue_${cueFileIdx++}.png`;
+            const frameFile = path.join(tempDir, frameName);
             if (pngBytes && pngBytes.byteLength > 0) {
               fs.writeFileSync(frameFile, pngBytes);
             } else {
@@ -984,18 +1064,18 @@ export async function exportEffectsV2MultiLayer(params: {
               );
             }
           }
-          concatLines.push(`file '${escapeConcatPath(frameFile)}'`);
+          concatLines.push(`file '${frameName}'`);
           concatLines.push(`duration ${Math.max(0.02, seg.duration).toFixed(3)}`);
-          lastFilePath = frameFile;
+          lastFileName = frameName;
         }
         // ffconcat requires repeating the final file without a duration line
-        concatLines.push(`file '${escapeConcatPath(lastFilePath)}'`);
+        concatLines.push(`file '${lastFileName}'`);
 
         const concatTxtPath = path.join(tempDir, 'subs_concat.txt');
         fs.writeFileSync(concatTxtPath, concatLines.join('\n'), 'utf8');
 
         const subInIdx = nextInputIdx++;
-        inputArgs.push('-f', 'concat', '-safe', '0', '-i', concatTxtPath);
+        inputArgs.push('-f', 'concat', '-safe', '1', '-i', concatTxtPath);
         const nextLabel = `v${++stepIdx}`;
         filterSteps.push(
           `[${subInIdx}:v]fps=30,format=rgba[${curLabel}_sub];[${curLabel}][${curLabel}_sub]overlay=0:0:eof_action=pass:shortest=0[${nextLabel}]`
@@ -1053,22 +1133,34 @@ export async function exportEffectsV2MultiLayer(params: {
       );
     };
 
+    let moved = false;
     try {
-      await encode(Boolean(hwArgs));
-    } catch (err) {
-      if ((err as Error)?.name === 'AbortError' || signal?.aborted) {
+      try {
+        await encode(Boolean(hwArgs));
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError' || signal?.aborted) {
+          throw err;
+        }
         fs.rmSync(staging, { force: true });
-        throw err;
+        if (hwArgs) {
+          await encode(false);
+          invalidateHardwareEncoderCache();
+        } else {
+          throw err;
+        }
       }
-      fs.rmSync(staging, { force: true });
-      if (hwArgs) {
-        await encode(false);
-      } else {
-        throw err;
+
+      fs.renameSync(staging, destination);
+      moved = true;
+    } finally {
+      if (!moved) {
+        try {
+          fs.rmSync(staging, { force: true });
+        } catch {
+          // ignore cleanup error
+        }
       }
     }
-
-    fs.renameSync(staging, destination);
     onProgress?.(1.0, '导出完成');
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });

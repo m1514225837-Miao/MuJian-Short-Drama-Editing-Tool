@@ -79,7 +79,8 @@ export const StatusBar: React.FC = () => {
           <Loader2
             size={12}
             color="var(--processing)"
-            style={{ animation: 'spin 1s linear infinite', flexShrink: 0 }}
+            className="dc-spin"
+            style={{ flexShrink: 0 }}
           />
         )}
         <span className="truncate">
@@ -97,10 +98,9 @@ export const StatusBar: React.FC = () => {
             }}
             title={lastExportTarget.path}
             onClick={() =>
-              void window.dramacut.openInFileManager(
-                lastExportTarget.path,
-                !lastExportTarget.isDirectory
-              )
+              void window.dramacut
+                .openInFileManager(lastExportTarget.path, !lastExportTarget.isDirectory)
+                .catch(() => {})
             }
           >
             <FolderOpen size={11} />
@@ -210,8 +210,6 @@ export const StatusBar: React.FC = () => {
 
         <span style={{ color: 'var(--text-tertiary)' }}>{summaryText}</span>
       </div>
-
-      <style>{`@keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }`}</style>
     </footer>
   );
 };

@@ -120,19 +120,78 @@ export function stripCodeFence(raw: string): string {
 
 export function decodeJSONObject<T>(raw: string): T | null {
   const stripped = stripCodeFence(raw);
-  try {
-    return JSON.parse(stripped) as T;
-  } catch {
-    const start = stripped.indexOf('{');
-    const end = stripped.lastIndexOf('}');
-    if (start >= 0 && end >= start) {
-      try {
-        return JSON.parse(stripped.slice(start, end + 1)) as T;
-      } catch {
-        return null;
+  const parsePlain = (text: string): T | null => {
+    try {
+      const val: unknown = JSON.parse(text);
+      if (val && typeof val === 'object' && !Array.isArray(val)) {
+        return val as T;
       }
+      return null;
+    } catch {
+      return null;
     }
-    return null;
+  };
+  const direct = parsePlain(stripped);
+  if (direct) return direct;
+  const start = stripped.indexOf('{');
+  const end = stripped.lastIndexOf('}');
+  if (start >= 0 && end >= start) {
+    return parsePlain(stripped.slice(start, end + 1));
+  }
+  return null;
+}
+
+function parseJSONResponse<T>(buf: Buffer, serviceLabel: string): T {
+  const text = buf.toString('utf8');
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new Error(`${serviceLabel} 返回了非 JSON 响应，请检查接口地址或代理配置。`);
+  }
+}
+
+function redactSensitive(raw: string): string {
+  return raw
+    .replace(/(Bearer\s+)[A-Za-z0-9._\-+/=]{6,}/gi, '$1***')
+    .replace(/\b(sk-[A-Za-z0-9_-]{6,})\b/g, 'sk-***')
+    .replace(/(https?:\/\/)([^/@\s]+):([^/@\s]+)@/gi, '$1***:***@')
+    .replace(/([?&](?:api[_-]?key|token|key|secret|signature)=)[^&\s]+/gi, '$1***');
+}
+
+function isReasoningOpenAIModel(model: string): boolean {
+  return /^(?:o[134](?:[-.]|$)|gpt-5(?:[-.]|$))/i.test(model.trim());
+}
+
+async function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException('已取消', 'AbortError'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function isContentInspectionBody(bodyText: string): boolean {
+  try {
+    const obj = JSON.parse(bodyText) as Record<string, unknown>;
+    const errObj = obj.error as Record<string, unknown> | undefined;
+    const rawCode = String(errObj?.code ?? obj.code ?? '');
+    const rawMsg = String(errObj?.message ?? obj.message ?? '');
+    const combined = `${rawCode} ${rawMsg}`.toLowerCase();
+    return (
+      combined.includes('data_inspection_failed') ||
+      combined.includes('datainspectionfailed') ||
+      combined.includes('inappropriate content')
+    );
+  } catch {
+    const lower = bodyText.toLowerCase();
+    return lower.includes('data_inspection_failed') || lower.includes('datainspectionfailed');
   }
 }
 
@@ -143,20 +202,26 @@ export function voiceResultToDialogue(
 ): { lines: Dialogue[]; languages: string[] } {
   const lines: Dialogue[] = [];
   const langs: string[] = [];
-  if (result.language) langs.push(result.language);
+  if (typeof result.language === 'string' && result.language.trim()) langs.push(result.language);
+  const safeOffset = Number.isFinite(offset) ? offset : 0;
+  const safeLength = Number.isFinite(length) ? Math.max(0, length) : 0;
 
-  for (const item of result.segments) {
-    if (item.language) langs.push(item.language);
+  for (const item of Array.isArray(result.segments) ? result.segments : []) {
+    if (!item || typeof item !== 'object') continue;
+    if (typeof item.language === 'string' && item.language.trim()) langs.push(item.language);
     if ((item.no_speech_prob ?? 0) > 0.65 && (item.avg_logprob ?? -2) < -0.6) {
       continue;
     }
-    const start = Math.max(0, item.start);
-    const end = Math.min(length, item.end);
-    const text = item.text.trim();
+    const rawStart = Number(item.start);
+    const rawEnd = Number(item.end);
+    if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) continue;
+    const start = Math.max(0, rawStart);
+    const end = Math.min(safeLength, rawEnd);
+    const text = typeof item.text === 'string' ? item.text.trim() : '';
     if (end <= start || !text) continue;
     lines.push({
-      start: offset + start,
-      end: offset + end,
+      start: safeOffset + start,
+      end: safeOffset + end,
       text,
       translations: {}
     });
@@ -164,23 +229,35 @@ export function voiceResultToDialogue(
   return { lines, languages: langs };
 }
 
-function hydratePick(raw: {
-  start: number;
-  end: number;
-  kind: string;
-  reason: string;
-  score: number;
-  role?: string;
-}): Pick {
-  const rounded = Math.round(raw.score);
+function hydratePick(raw: unknown): Pick | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const start = Number(obj.start);
+  const end = Number(obj.end);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return null;
+  const rawScore = Number(obj.score);
+  const rounded = Number.isFinite(rawScore) ? Math.max(1, Math.min(100, Math.round(rawScore))) : 80;
+  const kind = String(obj.kind ?? '').trim();
+  const reason = String(obj.reason ?? '').trim();
+  const roleStr = typeof obj.role === 'string' ? obj.role : undefined;
   return {
-    start: raw.start,
-    end: raw.end,
-    kind: raw.kind,
-    reason: raw.reason,
+    start,
+    end,
+    kind,
+    reason,
     score: rounded,
-    role: NarrativeRoleResolver.resolve(raw.role, raw.kind, raw.reason, rounded)
+    role: NarrativeRoleResolver.resolve(roleStr, kind, reason, rounded)
   };
+}
+
+function hydratePicks(rawPicks: unknown): Pick[] {
+  if (!Array.isArray(rawPicks)) return [];
+  const out: Pick[] = [];
+  for (const item of rawPicks) {
+    const p = hydratePick(item);
+    if (p) out.push(p);
+  }
+  return out;
 }
 
 // ============================================================================
@@ -319,8 +396,9 @@ export function resolveOpenAIEndpoint(baseURL: string, route: string, label = 'O
 export function validateOpenAISettings(openAI: OpenAISettings): void {
   const prefersChat = openAI.baseURL.trim().toLowerCase().replace(/\/+$/, '').endsWith('/chat/completions');
   resolveOpenAIEndpoint(openAI.baseURL, prefersChat ? 'chat/completions' : 'responses', 'OpenAI');
-  if (!(openAI.model.trim() || 'gpt-5.4-mini')) {
-    throw new Error('请在「接口设置」填写 OpenAI 模型名称（例如 gpt-5.4-mini）。');
+  const trimmedModel = (openAI.model ?? '').trim();
+  if (/[\x00-\x1f\x7f\s]/.test(trimmedModel)) {
+    throw new Error('OpenAI 模型名称包含非法空白或控制字符（例如应填写 gpt-5.4-mini）。');
   }
 }
 
@@ -364,91 +442,104 @@ export class AIService {
 
   async send(
     url: string,
-    init: RequestInit & { timeoutMs?: number; service?: string; signal?: AbortSignal }
-  ): Promise<Buffer> {
-    const { timeoutMs = 45000, service = '接口', signal, ...fetchInit } = init;
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(new Error('timeout')), timeoutMs);
-    const onExtAbort = () => ctrl.abort(signal?.reason ?? new DOMException('已取消', 'AbortError'));
-    if (signal) {
-      if (signal.aborted) onExtAbort();
-      else signal.addEventListener('abort', onExtAbort, { once: true });
+    init: RequestInit & {
+      timeoutMs?: number;
+      service?: string;
+      signal?: AbortSignal;
+      noRetry?: boolean;
     }
+  ): Promise<Buffer> {
+    const { timeoutMs = 45000, service = '接口', signal, noRetry = false, ...fetchInit } = init;
+    const maxAttempts = noRetry ? 1 : 2;
 
-    let resp: Response;
-    let bodyBuf: Buffer;
-    try {
-      resp = await this.transport(url, { ...fetchInit, signal: ctrl.signal });
-      const arr = await resp.arrayBuffer();
-      bodyBuf = Buffer.from(arr);
-    } catch (err) {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onExtAbort);
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
       if (signal?.aborted) {
         throw new DOMException('已取消', 'AbortError');
       }
-      if ((err as Error)?.name === 'AbortError' || ctrl.signal.aborted) {
-        throw new Error(`请求${service}超时，请检查网络后再试。`);
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(new Error('timeout')), timeoutMs);
+      const onExtAbort = () => ctrl.abort(signal?.reason ?? new DOMException('已取消', 'AbortError'));
+      if (signal) {
+        if (signal.aborted) onExtAbort();
+        else signal.addEventListener('abort', onExtAbort, { once: true });
       }
-      throw new Error(`无法连接${service}，请检查网络或配置。\n${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onExtAbort);
-    }
 
-    if (resp.status >= 200 && resp.status < 300) {
-      return bodyBuf;
-    }
-
-    if (resp.status === 400) {
+      let resp: Response;
+      let bodyBuf: Buffer;
       try {
-        const obj = JSON.parse(bodyBuf.toString('utf8')) as Record<string, unknown>;
-        const errObj = obj.error as Record<string, unknown> | undefined;
-        const rawCode = String(errObj?.code ?? obj.code ?? '');
-        const rawMsg = String(errObj?.message ?? obj.message ?? '');
-        const combined = `${rawCode} ${rawMsg}`.toLowerCase();
-        if (
-          combined.includes('data_inspection_failed') ||
-          combined.includes('datainspectionfailed') ||
-          combined.includes('inappropriate content')
-        ) {
-          throw new ContentInspectionError('该窗口内存在触发模型内容安全审核的台词或画面');
+        resp = await this.transport(url, { ...fetchInit, signal: ctrl.signal });
+        const arr = await resp.arrayBuffer();
+        bodyBuf = Buffer.from(arr);
+      } catch (err) {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onExtAbort);
+        if (signal?.aborted) {
+          throw new DOMException('已取消', 'AbortError');
         }
-      } catch (e) {
-        if (e instanceof ContentInspectionError) throw e;
+        if ((err as Error)?.name === 'AbortError' || ctrl.signal.aborted) {
+          throw new Error(`请求${service}超时，请检查网络后再试。`);
+        }
+        const detail = redactSensitive(err instanceof Error ? err.message : String(err));
+        throw new Error(`无法连接${service}，请检查网络或配置。\n${detail}`);
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onExtAbort);
       }
+
+      if (resp.status >= 200 && resp.status < 300) {
+        return bodyBuf;
+      }
+
+      const retryableStatus =
+        resp.status === 429 || resp.status === 502 || resp.status === 503 || resp.status === 504;
+      if (retryableStatus && attempt + 1 < maxAttempts) {
+        const retryAfterRaw = resp.headers.get('retry-after');
+        const retryAfterSec = retryAfterRaw ? Number(retryAfterRaw) : NaN;
+        const delayMs = Number.isFinite(retryAfterSec)
+          ? Math.max(250, Math.min(8000, Math.round(retryAfterSec * 1000)))
+          : 1200 * (attempt + 1);
+        await sleepAbortable(delayMs, signal);
+        continue;
+      }
+
+      const bodyText = bodyBuf.toString('utf8');
+      if (resp.status === 400 && isContentInspectionBody(bodyText)) {
+        throw new ContentInspectionError('该窗口内存在触发模型内容安全审核的台词或画面');
+      }
+
+      const reasons: Record<number, string> = {
+        400: '请求参数或模型不可用',
+        401: '密钥无效，请在接口设置中更换',
+        403: '账户无权调用此服务',
+        413: '音频超出服务限制',
+        429: '达到速率或账户额度限制，请检查余额或稍后重试'
+      };
+      let message = `${service}暂不可用：${reasons[resp.status] ?? '服务暂时不可用，请稍后重试'}`;
+      try {
+        const obj = JSON.parse(bodyText) as Record<string, unknown>;
+        const errObj = obj.error as Record<string, unknown> | undefined;
+        const detail = redactSensitive(String(errObj?.message ?? obj.message ?? '').trim());
+        if (detail) {
+          message += `\n${detail.slice(0, 400)}`;
+          const lower = detail.toLowerCase();
+          if (
+            service.includes('百炼') &&
+            (lower.includes('accessdenied') ||
+              lower.includes('notauthorized') ||
+              lower.includes('unpurchased') ||
+              lower.includes('workspace'))
+          ) {
+            message +=
+              '\n提示：若使用新建的 ws- 子业务空间，请先在百炼控制台为该业务空间授权 qwen3-vl-plus，或改用默认业务空间（llm- 开头）。';
+          }
+        }
+      } catch {
+        // ignore non-json error
+      }
+      throw new Error(message);
     }
 
-    const reasons: Record<number, string> = {
-      400: '请求参数或模型不可用',
-      401: '密钥无效，请在接口设置中更换',
-      403: '账户无权调用此服务',
-      413: '音频超出服务限制',
-      429: '达到速率或账户额度限制，请检查余额或稍后重试'
-    };
-    let message = `${service}暂不可用：${reasons[resp.status] ?? '服务暂时不可用，请稍后重试'}`;
-    try {
-      const obj = JSON.parse(bodyBuf.toString('utf8')) as Record<string, unknown>;
-      const errObj = obj.error as Record<string, unknown> | undefined;
-      const detail = String(errObj?.message ?? obj.message ?? '').trim();
-      if (detail) {
-        message += `\n${detail.slice(0, 400)}`;
-        const lower = detail.toLowerCase();
-        if (
-          service.includes('百炼') &&
-          (lower.includes('accessdenied') ||
-            lower.includes('notauthorized') ||
-            lower.includes('unpurchased') ||
-            lower.includes('workspace'))
-        ) {
-          message +=
-            '\n提示：若使用新建的 ws- 子业务空间，请先在百炼控制台为该业务空间授权 qwen3-vl-plus，或改用默认业务空间（llm- 开头）。';
-        }
-      }
-    } catch {
-      // ignore non-json error
-    }
-    throw new Error(message);
+    throw new Error(`${service}暂不可用，请稍后重试`);
   }
 
   static buildMultipartForm(
@@ -512,11 +603,14 @@ export class AIService {
       },
       body
     });
-    const parsed = JSON.parse(data.toString('utf8')) as {
+    const parsed = parseJSONResponse<{
       language?: string;
       segments?: VoiceSegment[];
+    }>(data, 'Groq 语音识别');
+    return {
+      language: typeof parsed.language === 'string' ? parsed.language : null,
+      segments: Array.isArray(parsed.segments) ? parsed.segments : []
     };
-    return { language: parsed.language ?? null, segments: parsed.segments ?? [] };
   }
 
   async fetchOpenAIModels(openAI: OpenAISettings, key: string): Promise<string[]> {
@@ -528,11 +622,11 @@ export class AIService {
       service: 'OpenAI 模型列表',
       headers: { Authorization: `Bearer ${key}` }
     });
-    const decoded = JSON.parse(data.toString('utf8')) as { data?: Array<{ id: string }> };
+    const decoded = parseJSONResponse<{ data?: Array<{ id?: unknown }> }>(data, 'OpenAI 模型列表');
     const seen = new Set<string>();
     const out: string[] = [];
-    for (const item of decoded.data ?? []) {
-      const id = item.id.trim();
+    for (const item of Array.isArray(decoded.data) ? decoded.data : []) {
+      const id = typeof item?.id === 'string' ? item.id.trim() : '';
       if (id && !seen.has(id)) {
         seen.add(id);
         out.push(id);
@@ -540,6 +634,70 @@ export class AIService {
     }
     if (out.length === 0) throw new Error('接口未返回可用模型列表。');
     return out;
+  }
+
+  private async postOfficialOpenAIResponses(
+    payload: Record<string, unknown>,
+    key: string,
+    timeoutMs: number,
+    signal?: AbortSignal
+  ): Promise<Buffer> {
+    try {
+      return await this.send('https://api.openai.com/v1/responses', {
+        method: 'POST',
+        timeoutMs,
+        service: '剧情分析',
+        signal,
+        headers: {
+          Authorization: `Bearer ${key}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(payload)
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message.toLowerCase() : '';
+      if (payload.reasoning !== undefined && msg.includes('reasoning')) {
+        const retryPayload = { ...payload };
+        delete retryPayload.reasoning;
+        return await this.send('https://api.openai.com/v1/responses', {
+          method: 'POST',
+          timeoutMs,
+          service: '剧情分析',
+          signal,
+          headers: {
+            Authorization: `Bearer ${key}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify(retryPayload)
+        });
+      }
+      throw err;
+    }
+  }
+
+  private static shouldFallbackResponsesToChat(err: unknown): boolean {
+    if (!(err instanceof Error)) return false;
+    if (
+      err.name === 'AbortError' ||
+      err instanceof NonFallbackGatewayError ||
+      err instanceof ContentInspectionError
+    ) {
+      return false;
+    }
+    const status = (err as Error & { status?: number }).status;
+    if (status === 404 || status === 405 || status === 501) return true;
+    const lower = err.message.toLowerCase();
+    if (
+      status === 400 &&
+      (lower.includes('responses') ||
+        lower.includes('endpoint') ||
+        lower.includes('not found') ||
+        lower.includes('unsupported') ||
+        lower.includes('not implemented'))
+    ) {
+      return true;
+    }
+    return false;
   }
 
   async judgeOpenAI(params: {
@@ -568,7 +726,7 @@ export class AIService {
       try {
         return await gw.judge(params.prompt, params.frames, params.signal);
       } catch (err) {
-        if ((err as Error)?.name === 'AbortError' || err instanceof NonFallbackGatewayError || prefersChat) {
+        if (prefersChat || !AIService.shouldFallbackResponsesToChat(err)) {
           throw err;
         }
         return await new MagpieService(
@@ -590,12 +748,12 @@ export class AIService {
         image_url: `data:image/jpeg;base64,${frame.data.toString('base64')}`
       });
     }
-    const payload = {
+    const payload: Record<string, unknown> = {
       model,
       store: false,
       instructions: AI_RULES,
       input: [{ role: 'user', content }],
-      reasoning: { effort: 'low' },
+      ...(isReasoningOpenAIModel(model) ? { reasoning: { effort: 'low' } } : {}),
       max_output_tokens: 1800,
       text: {
         format: {
@@ -606,35 +764,25 @@ export class AIService {
         }
       }
     };
-    const data = await this.send('https://api.openai.com/v1/responses', {
-      method: 'POST',
-      timeoutMs: 90000,
-      service: '剧情分析',
-      signal: params.signal,
-      headers: {
-        Authorization: `Bearer ${params.key}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify(payload)
-    });
-    const root = JSON.parse(data.toString('utf8')) as {
+    const data = await this.postOfficialOpenAIResponses(payload, params.key, 90000, params.signal);
+    const root = parseJSONResponse<{
       status?: string;
       usage?: { input_tokens?: number; output_tokens?: number };
       output?: Array<{ content?: Array<{ type?: string; text?: string }> }>;
-    };
+    }>(data, 'OpenAI 剧情分析');
     const text = (root.output ?? [])
       .flatMap((m) => m.content ?? [])
       .filter((c) => c.type === 'output_text')
       .map((c) => c.text ?? '')
       .join('');
-    const decoded = decodeJSONObject<{ picks: Array<Parameters<typeof hydratePick>[0]> }>(text);
-    if (root.status !== 'completed' || !decoded || !root.usage) {
+    const decoded = decodeJSONObject<{ picks?: unknown }>(text);
+    if (root.status !== 'completed' || !decoded || !Array.isArray(decoded.picks) || !root.usage) {
       throw new Error('模型未返回完整的剪辑建议。本次请求可能已计费，已保留上一阶段。');
     }
     const input = root.usage.input_tokens ?? 0;
     const output = root.usage.output_tokens ?? 0;
     return {
-      picks: decoded.picks.map(hydratePick),
+      picks: hydratePicks(decoded.picks),
       input,
       output,
       cost: input * 0.75e-6 + output * 4.5e-6
@@ -669,7 +817,7 @@ export class AIService {
       try {
         return await gw.completeTextJSON(params.system, params.user, maxTokens, params.signal);
       } catch (err) {
-        if ((err as Error)?.name === 'AbortError' || err instanceof NonFallbackGatewayError || prefersChat) {
+        if (prefersChat || !AIService.shouldFallbackResponsesToChat(err)) {
           throw err;
         }
         return await new MagpieService(
@@ -681,31 +829,21 @@ export class AIService {
       }
     }
 
-    const payload = {
+    const payload: Record<string, unknown> = {
       model,
       store: false,
       instructions: params.system,
       input: [{ role: 'user', content: [{ type: 'input_text', text: `${params.user}\n请严格输出合法的 JSON 对象。` }] }],
-      reasoning: { effort: 'low' },
+      ...(isReasoningOpenAIModel(model) ? { reasoning: { effort: 'low' } } : {}),
       max_output_tokens: maxTokens,
       text: { format: { type: 'json_object' } }
     };
-    const data = await this.send('https://api.openai.com/v1/responses', {
-      method: 'POST',
-      timeoutMs: 45000,
-      service: '剧情分析',
-      signal: params.signal,
-      headers: {
-        Authorization: `Bearer ${params.key}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify(payload)
-    });
-    const root = JSON.parse(data.toString('utf8')) as {
+    const data = await this.postOfficialOpenAIResponses(payload, params.key, 45000, params.signal);
+    const root = parseJSONResponse<{
       status?: string;
       usage?: { input_tokens?: number; output_tokens?: number };
       output?: Array<{ content?: Array<{ type?: string; text?: string }> }>;
-    };
+    }>(data, 'OpenAI 剧情分析');
     const text = (root.output ?? [])
       .flatMap((m) => m.content ?? [])
       .filter((c) => c.type === 'output_text')
@@ -781,11 +919,11 @@ export class MagpieService {
       }
       if (ctrl.signal.aborted) {
         throw new NonFallbackGatewayError(
-          `请求 ${this.serviceLabel}（${this.settings.baseURL}）超时，请检查网络或服务响应速度。`
+          `请求 ${this.serviceLabel}（${redactSensitive(this.settings.baseURL)}）超时，请检查网络或服务响应速度。`
         );
       }
       throw new NonFallbackGatewayError(
-        `无法连接 ${this.serviceLabel}（${this.settings.baseURL}）。请确认服务地址可达且已启动。`
+        `无法连接 ${this.serviceLabel}（${redactSensitive(this.settings.baseURL)}）。请确认服务地址可达且已启动。`
       );
     } finally {
       clearTimeout(timer);
@@ -797,12 +935,15 @@ export class MagpieService {
     }
 
     const bodyText = buf.toString('utf8');
+    if (resp.status === 400 && isContentInspectionBody(bodyText)) {
+      throw new ContentInspectionError('该窗口内存在触发模型内容安全审核的台词或画面');
+    }
     let detail = '';
     try {
       const obj = JSON.parse(bodyText) as Record<string, unknown>;
       const raw =
         (obj.error as Record<string, unknown> | undefined)?.message ?? obj.error ?? obj.message;
-      if (typeof raw === 'string') detail = raw.trim().slice(0, 400);
+      if (typeof raw === 'string') detail = redactSensitive(raw.trim().slice(0, 400));
     } catch {
       // ignore
     }
@@ -821,18 +962,20 @@ export class MagpieService {
     if (resp.status === 404 && detail.toLowerCase().includes('knows no model')) {
       msg += '\n提示：Magpie 模型需使用 provider/model 格式，请在「设置中心 → AI 接口」点击「拉取模型」选择可用模型并保存。';
     }
-    return { ok: false, status: resp.status, bodyText, error: new Error(msg) };
+    const err = new Error(msg) as Error & { status?: number };
+    err.status = resp.status;
+    return { ok: false, status: resp.status, bodyText, error: err };
   }
 
   async models(): Promise<string[]> {
     const url = resolveOpenAIEndpoint(this.settings.baseURL, 'models', this.serviceLabel);
     const res = await this.sendRequest(url, 'GET', undefined, 15000);
     if (!res.ok) throw res.error;
-    const decoded = JSON.parse(res.data.toString('utf8')) as { data?: Array<{ id: string }> };
+    const decoded = parseJSONResponse<{ data?: Array<{ id?: unknown }> }>(res.data, `${this.serviceLabel} 模型列表`);
     const seen = new Set<string>();
     const ids: string[] = [];
-    for (const e of decoded.data ?? []) {
-      const id = e.id.trim();
+    for (const e of Array.isArray(decoded.data) ? decoded.data : []) {
+      const id = typeof e?.id === 'string' ? e.id.trim() : '';
       if (id && !seen.has(id)) {
         seen.add(id);
         ids.push(id);
@@ -909,15 +1052,25 @@ export class MagpieService {
       return { text: combined, input, output, cost: input * 0.75e-6 + output * 4.5e-6 };
     } catch {
       const events = MagpieService.sseObjects(data);
+      const hasFailedEvent = events.some(
+        (e) => e.type === 'response.failed' || e.type === 'response.incomplete'
+      );
+      if (hasFailedEvent) {
+        throw new Error('模型网关未返回完整的剪辑建议。请确认所选模型支持视觉输入与结构化输出，已保留上一阶段。');
+      }
       const completed = [...events].reverse().find((e) => e.response && typeof e.response === 'object');
       if (completed) {
         const root = completed.response as Record<string, unknown>;
+        const isDone = root.status == null || root.status === 'completed';
         const msgs = (root.output as Array<{ content?: Array<{ type?: string; text?: string }> }> | undefined) ?? [];
         const texts = msgs
           .flatMap((m) => m.content ?? [])
           .filter((p) => p.type === 'output_text' || p.type === 'text')
           .map((p) => p.text ?? '');
         const combined = texts.length > 0 ? texts.join('') : String(root.output_text ?? '');
+        if (!isDone) {
+          throw new Error('模型网关未返回完整的剪辑建议。请确认所选模型支持视觉输入与结构化输出，已保留上一阶段。');
+        }
         if (combined) {
           const usage = root.usage as Record<string, number> | undefined;
           const input = usage?.input_tokens ?? usage?.prompt_tokens ?? 0;
@@ -939,11 +1092,17 @@ export class MagpieService {
     }
   }
 
+  private static isCompleteFinishReason(reason: unknown): boolean {
+    if (reason == null) return true;
+    const norm = String(reason).trim().toLowerCase();
+    return norm === '' || norm === 'stop' || norm === 'end_turn';
+  }
+
   private static parseChatText(data: Buffer): { text: string; input: number; output: number; cost: number } {
     try {
       const root = JSON.parse(data.toString('utf8')) as Record<string, unknown>;
       const choice = (root.choices as Array<Record<string, unknown>> | undefined)?.[0];
-      const finished = choice?.finish_reason == null || choice.finish_reason === 'stop';
+      const finished = MagpieService.isCompleteFinishReason(choice?.finish_reason);
       const rawContent = (choice?.message as Record<string, unknown> | undefined)?.content;
       const text =
         typeof rawContent === 'string'
@@ -968,7 +1127,7 @@ export class MagpieService {
         const delta = (choice?.delta as Record<string, unknown> | undefined)?.content;
         if (typeof delta === 'string') chunks.push(delta);
       }
-      const finished = finishReason == null || finishReason === 'stop';
+      const finished = MagpieService.isCompleteFinishReason(finishReason);
       const combined = chunks.join('');
       if (!finished || !combined) {
         throw new Error('模型网关未返回完整的剪辑建议。请确认所选模型支持视觉输入与结构化输出，已保留上一阶段。');
@@ -1037,12 +1196,12 @@ export class MagpieService {
         signal
       );
       const parsed = MagpieService.parseResponsesText(data);
-      const picksObj = decodeJSONObject<{ picks: Array<Parameters<typeof hydratePick>[0]> }>(parsed.text);
-      if (!picksObj) {
+      const picksObj = decodeJSONObject<{ picks?: unknown }>(parsed.text);
+      if (!picksObj || !Array.isArray(picksObj.picks)) {
         throw new Error('模型网关未返回完整的剪辑建议。请确认所选模型支持视觉输入与结构化输出，已保留上一阶段。');
       }
       return {
-        picks: picksObj.picks.map(hydratePick),
+        picks: hydratePicks(picksObj.picks),
         input: parsed.input,
         output: parsed.output,
         cost: parsed.cost
@@ -1101,12 +1260,12 @@ export class MagpieService {
       signal
     );
     const parsed = MagpieService.parseChatText(data);
-    const picksObj = decodeJSONObject<{ picks: Array<Parameters<typeof hydratePick>[0]> }>(parsed.text);
-    if (!picksObj) {
+    const picksObj = decodeJSONObject<{ picks?: unknown }>(parsed.text);
+    if (!picksObj || !Array.isArray(picksObj.picks)) {
       throw new Error('模型网关未返回完整的剪辑建议。请确认所选模型支持视觉输入与结构化输出，已保留上一阶段。');
     }
     return {
-      picks: picksObj.picks.map(hydratePick),
+      picks: hydratePicks(picksObj.picks),
       input: parsed.input,
       output: parsed.output,
       cost: parsed.cost
@@ -1283,13 +1442,13 @@ export class BailianService {
       },
       body: JSON.stringify(payload)
     });
-    const root = JSON.parse(data.toString('utf8')) as {
+    const root = parseJSONResponse<{
       choices?: Array<{
         finish_reason?: string;
         message?: { content?: string | Array<{ text?: string }> };
       }>;
       usage?: { prompt_tokens?: number; completion_tokens?: number };
-    };
+    }>(data, '百炼画面分析');
     const choice = root.choices?.[0];
     const finished = choice?.finish_reason == null || choice.finish_reason === 'stop';
     const rawContent = choice?.message?.content;
@@ -1299,14 +1458,14 @@ export class BailianService {
         : Array.isArray(rawContent)
           ? rawContent.map((p) => p.text ?? '').join('')
           : '';
-    const decoded = decodeJSONObject<{ picks: Array<Parameters<typeof hydratePick>[0]> }>(text);
-    if (!finished || !text || !root.usage || !decoded) {
+    const decoded = decodeJSONObject<{ picks?: unknown }>(text);
+    if (!finished || !text || !root.usage || !decoded || !Array.isArray(decoded.picks)) {
       throw new Error('千问 VL 未返回完整的剪辑建议。本次请求可能已计费，已保留上一阶段。');
     }
     const input = root.usage.prompt_tokens ?? 0;
     const output = root.usage.completion_tokens ?? 0;
     return {
-      picks: decoded.picks.map(hydratePick),
+      picks: hydratePicks(decoded.picks),
       input,
       output,
       cost: bailianEstimateVision(this.workspace, input, output)
@@ -1341,13 +1500,13 @@ export class BailianService {
       },
       body: JSON.stringify(payload)
     });
-    const root = JSON.parse(data.toString('utf8')) as {
+    const root = parseJSONResponse<{
       choices?: Array<{
         finish_reason?: string;
         message?: { content?: string | Array<{ text?: string }> };
       }>;
       usage?: { prompt_tokens?: number; completion_tokens?: number };
-    };
+    }>(data, '百炼文本分析');
     const choice = root.choices?.[0];
     const finished = choice?.finish_reason == null || choice.finish_reason === 'stop';
     const rawContent = choice?.message?.content;
@@ -1384,25 +1543,37 @@ export class BailianService {
         headers: { Authorization: `Bearer ${this.key}` }
       }
     );
-    const policy = (
-      JSON.parse(policyData.toString('utf8')) as {
-        data?: {
-          upload_host: string;
-          upload_dir: string;
-          oss_access_key_id: string;
-          signature: string;
-          policy: string;
-          x_oss_object_acl: string;
-          x_oss_forbid_overwrite: string;
-        };
-      }
-    ).data;
-    if (!policy || policy.x_oss_object_acl !== 'private') {
+    const policy = parseJSONResponse<{
+      data?: {
+        upload_host?: string;
+        upload_dir?: string;
+        oss_access_key_id?: string;
+        signature?: string;
+        policy?: string;
+        x_oss_object_acl?: string;
+        x_oss_forbid_overwrite?: string;
+      };
+    }>(policyData, '百炼上传凭证').data;
+    if (
+      !policy ||
+      policy.x_oss_object_acl !== 'private' ||
+      typeof policy.upload_host !== 'string' ||
+      !policy.upload_host.trim() ||
+      typeof policy.upload_dir !== 'string' ||
+      !policy.upload_dir.trim() ||
+      typeof policy.oss_access_key_id !== 'string' ||
+      !policy.oss_access_key_id.trim() ||
+      typeof policy.signature !== 'string' ||
+      !policy.signature.trim() ||
+      typeof policy.policy !== 'string' ||
+      !policy.policy.trim()
+    ) {
       throw new Error('百炼未返回可用的私有音频上传凭证。');
     }
 
     const filename = `${crypto.randomUUID()}.flac`;
-    const objectKey = `${policy.upload_dir}/${filename}`;
+    const cleanUploadDir = policy.upload_dir.replace(/\/+$/, '');
+    const objectKey = `${cleanUploadDir}/${filename}`;
     const boundary = `dramacut-${crypto.randomUUID()}`;
     const form = AIService.buildMultipartForm(
       {
@@ -1410,7 +1581,7 @@ export class BailianService {
         Signature: policy.signature,
         policy: policy.policy,
         'x-oss-object-acl': policy.x_oss_object_acl,
-        'x-oss-forbid-overwrite': policy.x_oss_forbid_overwrite,
+        'x-oss-forbid-overwrite': policy.x_oss_forbid_overwrite ?? 'true',
         key: objectKey,
         success_action_status: '200'
       },
@@ -1426,8 +1597,12 @@ export class BailianService {
       body: form
     });
 
-    const parameters: Record<string, unknown> = { channel_id: [0], enable_words: false };
-    if (language) parameters.language = language;
+    const isParaformer = /paraformer/i.test(asrModel);
+    const ossUri = `oss://${objectKey}`;
+    const inputBody = isParaformer ? { file_urls: [ossUri] } : { file_url: ossUri };
+    const parameters: Record<string, unknown> = isParaformer
+      ? { channel_id: [0], ...(language ? { language_hints: [language] } : {}) }
+      : { channel_id: [0], enable_words: false, ...(language ? { language } : {}) };
     const submitData = await this.http.send(`${this.apiBase}/services/audio/asr/transcription`, {
       method: 'POST',
       timeoutMs: 45000,
@@ -1441,12 +1616,13 @@ export class BailianService {
       },
       body: JSON.stringify({
         model: asrModel,
-        input: { file_url: `oss://${objectKey}` },
+        input: inputBody,
         parameters
       })
     });
-    const taskID = (
-      JSON.parse(submitData.toString('utf8')) as { output?: { task_id?: string } }
+    const taskID = parseJSONResponse<{ output?: { task_id?: string } }>(
+      submitData,
+      '百炼转录提交'
     ).output?.task_id;
     if (!taskID) {
       throw new Error('百炼未返回任务编号。请检查百炼控制台后再试，以免重复提交。');
@@ -1466,15 +1642,14 @@ export class BailianService {
       signal,
       headers: { Authorization: `Bearer ${this.key}` }
     });
-    const out = (
-      JSON.parse(data.toString('utf8')) as {
-        output?: {
-          task_status: string;
-          code?: string;
-          result?: { transcription_url?: string };
-        };
-      }
-    ).output;
+    const out = parseJSONResponse<{
+      output?: {
+        task_status: string;
+        code?: string;
+        result?: { transcription_url?: string };
+        results?: Array<{ transcription_url?: string }>;
+      };
+    }>(data, '百炼任务查询').output;
     if (!out) {
       throw new Error('无法读取百炼任务状态。已保留任务编号，稍后可继续查询。');
     }
@@ -1484,7 +1659,7 @@ export class BailianService {
       throw new BailianTaskEndedError(`百炼转录任务已结束${detail}。请检查配置后重新开始。`);
     }
     if (out.task_status === 'SUCCEEDED') {
-      const link = out.result?.transcription_url;
+      const link = out.result?.transcription_url ?? out.results?.[0]?.transcription_url;
       if (!link) throw new Error('百炼未返回转录结果链接。');
       const resultData = await this.http.send(this.ossURL(link), {
         method: 'GET',
@@ -1492,8 +1667,8 @@ export class BailianService {
         service: '百炼结果下载',
         signal
       });
-      const decoded = JSON.parse(resultData.toString('utf8')) as {
-        transcripts: Array<{
+      const decoded = parseJSONResponse<{
+        transcripts?: Array<{
           text?: string;
           sentences?: Array<{
             begin_time: number;
@@ -1502,15 +1677,18 @@ export class BailianService {
             language?: string;
           }>;
         }>;
-      };
+      }>(resultData, '百炼结果下载');
+      if (!Array.isArray(decoded.transcripts)) {
+        throw new Error('百炼返回的转录结果缺少 transcripts 字段。');
+      }
       if (!decoded.transcripts.every((t) => t.sentences != null || !t.text)) {
         throw new Error('百炼返回的转录缺少句级时间戳。');
       }
       const segments: VoiceSegment[] = decoded.transcripts.flatMap((t) =>
-        (t.sentences ?? []).map((s) => ({
-          start: s.begin_time / 1000,
-          end: s.end_time / 1000,
-          text: s.text,
+        (Array.isArray(t.sentences) ? t.sentences : []).map((s) => ({
+          start: Number(s.begin_time) / 1000,
+          end: Number(s.end_time) / 1000,
+          text: String(s.text ?? ''),
           language: s.language
         }))
       );
@@ -1630,54 +1808,146 @@ export class WhisperDownloader {
     const fallbackExpected = (meta?.approxMB ?? 500) * 1_000_000;
 
     let lastErr: Error | null = null;
+    const IDLE_TIMEOUT_MS = 30_000;
+
     for (const entry of whisperDownloadSources(model)) {
       if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
       onProgress(0, fallbackExpected, entry.source);
       const staging = path.join(folder, `.${model}.${crypto.randomUUID()}.part`);
+      let out: fs.WriteStream | null = null;
+      const attemptCtrl = new AbortController();
+      let idleTimedOut = false;
+      let idleTimer: NodeJS.Timeout | null = null;
+
+      const resetIdleTimer = () => {
+        if (idleTimer) clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => {
+          idleTimedOut = true;
+          attemptCtrl.abort(new Error('idle-timeout'));
+        }, IDLE_TIMEOUT_MS);
+      };
+      const onExtAbort = () =>
+        attemptCtrl.abort(signal?.reason ?? new DOMException('已取消', 'AbortError'));
+      signal?.addEventListener('abort', onExtAbort, { once: true });
+
+      const closeStream = async (stream: fs.WriteStream | null) => {
+        if (!stream || stream.closed) return;
+        await new Promise<void>((res) => {
+          stream.once('close', () => res());
+          stream.destroy();
+        });
+      };
+
       try {
-        const resp = await this.transport(entry.url, { signal });
+        resetIdleTimer();
+        const resp = await this.transport(entry.url, { signal: attemptCtrl.signal });
         if (resp.status < 200 || resp.status >= 300) {
           throw new Error(`从 ${entry.source} 下载模型失败（HTTP ${resp.status}）。`);
         }
         const totalHeader = Number(resp.headers.get('content-length') ?? 0);
-        const expected = totalHeader > 0 ? totalHeader : fallbackExpected;
-        const out = fs.createWriteStream(staging);
+        const expected = Number.isFinite(totalHeader) && totalHeader > 0 ? totalHeader : fallbackExpected;
+        out = fs.createWriteStream(staging);
+        let streamError: Error | null = null;
+        out.on('error', (err) => {
+          streamError = err;
+        });
+
+        const writeWithBackpressure = async (buf: Buffer) => {
+          if (streamError) throw streamError;
+          if (!out) throw new Error('写入流未初始化');
+          if (!out.write(buf)) {
+            await new Promise<void>((res, rej) => {
+              const onDrain = () => {
+                out?.removeListener('error', onErr);
+                res();
+              };
+              const onErr = (err: Error) => {
+                out?.removeListener('drain', onDrain);
+                rej(err);
+              };
+              out!.once('drain', onDrain);
+              out!.once('error', onErr);
+            });
+          }
+          if (streamError) throw streamError;
+        };
+
         let written = 0;
 
         if (resp.body) {
           const reader = resp.body.getReader();
-          while (true) {
-            if (signal?.aborted) {
-              await reader.cancel();
-              throw new DOMException('已取消', 'AbortError');
+          try {
+            while (true) {
+              if (signal?.aborted) {
+                await reader.cancel().catch(() => undefined);
+                throw new DOMException('已取消', 'AbortError');
+              }
+              resetIdleTimer();
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value && value.byteLength > 0) {
+                await writeWithBackpressure(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+                written += value.byteLength;
+                onProgress(written, expected, entry.source);
+              }
             }
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (value) {
-              out.write(Buffer.from(value));
-              written += value.byteLength;
-              onProgress(written, expected, entry.source);
-            }
+          } catch (readErr) {
+            await reader.cancel().catch(() => undefined);
+            throw readErr;
           }
         } else {
+          resetIdleTimer();
           const buf = Buffer.from(await resp.arrayBuffer());
-          out.write(buf);
+          await writeWithBackpressure(buf);
           written = buf.length;
           onProgress(written, expected, entry.source);
         }
+
+        if (idleTimer) {
+          clearTimeout(idleTimer);
+          idleTimer = null;
+        }
+
         await new Promise<void>((res, rej) => {
-          out.on('finish', res);
-          out.on('error', rej);
-          out.end();
+          if (streamError) {
+            rej(streamError);
+            return;
+          }
+          out!.once('finish', res);
+          out!.once('error', rej);
+          out!.end();
         });
+        out = null;
+
+        if (Number.isFinite(totalHeader) && totalHeader > 0 && written !== totalHeader) {
+          throw new Error(`模型下载不完整（已接收 ${written} / ${totalHeader} 字节）。`);
+        }
+        if (written <= 0) {
+          throw new Error('模型下载为空文件。');
+        }
 
         verifyWhisperModelFile(staging);
         fs.renameSync(staging, destination);
+        signal?.removeEventListener('abort', onExtAbort);
         return destination;
       } catch (err) {
-        fs.rmSync(staging, { force: true });
-        if ((err as Error)?.name === 'AbortError' || signal?.aborted) {
+        if (idleTimer) {
+          clearTimeout(idleTimer);
+          idleTimer = null;
+        }
+        signal?.removeEventListener('abort', onExtAbort);
+        await closeStream(out);
+        try {
+          if (fs.existsSync(staging)) fs.rmSync(staging, { force: true });
+        } catch {
+          // ignore cleanup failure
+        }
+        if (signal?.aborted) {
           throw new DOMException('已取消', 'AbortError');
+        }
+        if (idleTimedOut) {
+          lastErr = new Error(`从 ${entry.source} 下载超时，尝试切换镜像源。`);
+          continue;
         }
         lastErr = err instanceof Error ? err : new Error(String(err));
       }
@@ -1721,9 +1991,14 @@ export class WhisperService {
       threads
     ];
     let res = await runTool('whisper-cli', args, { signal: params.signal });
+    const stderrLow = res.stderr.toLowerCase();
     const gpuFailure =
-      res.stderr.toLowerCase().includes('metal') ||
-      res.stderr.toLowerCase().includes('mtl') ||
+      stderrLow.includes('metal') ||
+      stderrLow.includes('mtl') ||
+      stderrLow.includes('cuda') ||
+      stderrLow.includes('vulkan') ||
+      stderrLow.includes('cublas') ||
+      stderrLow.includes('opencl') ||
       res.stderr.includes('ggml_backend_buffer') ||
       res.stderr.includes('GGML_ASSERT');
     if (res.status !== 0 && !params.signal?.aborted && gpuFailure) {
@@ -1770,10 +2045,13 @@ export class WhisperService {
     }
     verifyWhisperModelFile(modelPath);
 
+    if (params.source.audio == null) {
+      return { language: params.source.forcedLanguage || null, segments: [] };
+    }
     const temp = createTempWorkDir('dramacut-whisper-');
     try {
       const wavPath = path.join(temp, 'chunk.wav');
-      await extractAudioWAV(params.source, params.start, params.length, wavPath);
+      await extractAudioWAV(params.source, params.start, params.length, wavPath, params.signal);
       const outputPrefix = path.join(temp, 'result');
       const run = this.executor ?? WhisperService.defaultExecute;
       const jsonData = await run({
@@ -1783,23 +2061,26 @@ export class WhisperService {
         language: params.source.forcedLanguage,
         signal: params.signal
       });
-      const decoded = JSON.parse(jsonData.toString('utf8')) as {
+      const decoded = parseJSONResponse<{
         result?: { language?: string };
-        transcription?: Array<{ offsets: { from: number; to: number }; text: string }>;
-      };
-      const rawLang = decoded.result?.language?.trim();
+        transcription?: Array<{ offsets?: { from?: number; to?: number }; text?: unknown }>;
+      }>(jsonData, '本机 Whisper');
+      const rawLang = typeof decoded.result?.language === 'string' ? decoded.result.language.trim() : '';
       const detectedLanguage =
         rawLang && rawLang.toLowerCase() !== 'auto'
           ? rawLang
           : params.source.forcedLanguage || null;
 
       const segments: VoiceSegment[] = [];
-      for (const item of decoded.transcription ?? []) {
-        const text = item.text.trim();
+      for (const item of Array.isArray(decoded.transcription) ? decoded.transcription : []) {
+        const text = typeof item?.text === 'string' ? item.text.trim() : '';
         if (isWhisperNonSpeech(text)) continue;
+        const fromMs = Number(item?.offsets?.from);
+        const toMs = Number(item?.offsets?.to);
+        if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || toMs <= fromMs) continue;
         segments.push({
-          start: item.offsets.from / 1000.0,
-          end: item.offsets.to / 1000.0,
+          start: fromMs / 1000.0,
+          end: toMs / 1000.0,
           text,
           language: detectedLanguage ?? undefined
         });

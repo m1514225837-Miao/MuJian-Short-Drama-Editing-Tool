@@ -15,6 +15,8 @@ export function soundPackKey(pack: EffectsSoundPack): string {
       return 'toast';
     case '高燃爆奖街机风':
       return 'arcade';
+    default:
+      return 'coin';
   }
 }
 
@@ -28,6 +30,8 @@ export function sfxSlotFileKey(slot: EffectsSFXSlot): string {
       return 'withdraw_tap';
     case '到账提示音':
       return 'arrival_chime';
+    default:
+      return 'arrival_chime';
   }
 }
 
@@ -40,6 +44,8 @@ export function sfxSlotDuration(slot: EffectsSFXSlot): number {
     case '提现点击':
       return 0.16;
     case '到账提示音':
+      return 0.72;
+    default:
       return 0.72;
   }
 }
@@ -256,10 +262,13 @@ export function encodeStereoPCM16WAV(
   samples: Array<{ left: number; right: number }>,
   sampleRate = EFFECTS_SFX_SAMPLE_RATE
 ): Buffer {
+  const safeRate = Number.isFinite(sampleRate)
+    ? Math.max(8000, Math.min(384000, Math.round(sampleRate)))
+    : EFFECTS_SFX_SAMPLE_RATE;
   const channels = 2;
   const bitsPerSample = 16;
   const blockAlign = channels * (bitsPerSample / 8);
-  const byteRate = sampleRate * blockAlign;
+  const byteRate = safeRate * blockAlign;
   const dataSize = samples.length * blockAlign;
   const buf = Buffer.alloc(44 + dataSize);
 
@@ -270,7 +279,7 @@ export function encodeStereoPCM16WAV(
   buf.writeUInt32LE(16, 16);
   buf.writeUInt16LE(1, 20);
   buf.writeUInt16LE(channels, 22);
-  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(safeRate, 24);
   buf.writeUInt32LE(byteRate, 28);
   buf.writeUInt16LE(blockAlign, 32);
   buf.writeUInt16LE(bitsPerSample, 34);
@@ -279,8 +288,10 @@ export function encodeStereoPCM16WAV(
 
   let offset = 44;
   for (let i = 0; i < samples.length; i++) {
-    const l = Math.max(-1, Math.min(1, samples[i].left));
-    const r = Math.max(-1, Math.min(1, samples[i].right));
+    const rawL = samples[i]?.left;
+    const rawR = samples[i]?.right;
+    const l = Math.max(-1, Math.min(1, Number.isFinite(rawL) ? rawL : 0));
+    const r = Math.max(-1, Math.min(1, Number.isFinite(rawR) ? rawR : 0));
     buf.writeInt16LE(Math.round(l * 32767), offset);
     buf.writeInt16LE(Math.round(r * 32767), offset + 2);
     offset += 4;

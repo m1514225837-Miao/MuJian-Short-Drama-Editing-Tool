@@ -3,37 +3,57 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
+  applySubtitleWorkModeToCues,
   buildFFmpegAtempoFilter,
   buildLayerFFmpegMotionSpec,
+  buildSubtitleConcatTimeline,
+  clampDragStartOnTrack,
   cloneEffectsLayerForPaste,
+  computeEdgeAutoScrollDelta,
   computeLayerDurationForSpeedChange,
+  computePlayheadScrubTime,
+  computeTimelineRulerTicks,
   createAudioSFXLayer,
   createDynamicBannerLayer,
   createMediaEffectLayer,
   createMosaicMaskLayer,
+  createSubtitleCue,
   createTextDisclaimerLayer,
+  defaultEffectsSubtitleConfig,
   deleteVideoSegmentAt,
   deriveAutoTagsForMediaFile,
   evaluateLayerTransformAtTime,
+  findMissingFontsInLayers,
+  findNonOverlappingTrackSlot,
   formatPlaybackRate,
+  formatSubtitleCuesToSRT,
   getAnchorPositionPatch,
   getEffectiveLayerForVideo,
   getEffectiveVideoDuration,
   getEffectiveVideoSegments,
+  getLayerTrackID,
+  groupVisualLayersIntoTracks,
   isLayerVisibleOnVideo,
   nextDuplicateLayerName,
   normalizePlaybackRate,
+  parseSRTToSubtitleCues,
+  remapMontageDialoguesToSubtitleCues,
+  remapRawDialoguesToEffectsTimeline,
   removeLayerKeyframeNear,
   resolveLayerTimeRange,
   resolvePresetForTags,
+  resolveSubtitleCoverBox,
+  resolveSubtitleCoverPixelRect,
   setVideoSegmentPlaybackRate,
   splitEffectsLayerAt,
+  splitSubtitleCueAt,
   splitVideoSegmentsAt,
   timelineToSourceTime,
   trimEffectsLayerLeftEdge,
   upsertLayerKeyframe
 } from '@shared/effects-v2';
-import type { EffectsVideoItem } from '@shared/types';
+import type { Clip, Dialogue, EffectsLayer, EffectsVideoItem, Source } from '@shared/types';
+import { AnalysisRunner } from '@main/analysis-director';
 import { exportEffectsV2MultiLayer } from '@main/effects-v2-export';
 import { loadPreferences, savePreferences } from '@main/disk-and-secrets';
 import {
@@ -194,6 +214,126 @@ describe('Effects Studio 2.0 pure domain logic', () => {
     });
     expect(isLayerVisibleOnVideo(mask, video)).toBe(true);
     expect(isLayerVisibleOnVideo(mask, { ...video, id: 'V2' })).toBe(false);
+  });
+
+  it('computes CapCut-style ruler ticks, pixel-snapped playhead scrubbing, edge auto-scroll, and timeline wiring', () => {
+    // 1. Dynamic major & minor ruler ticks adapt cleanly to duration and zoomed track width
+    const normalTicks = computeTimelineRulerTicks(20, 800);
+    expect(normalTicks.major[0]).toEqual({ time: 0, pct: 0 });
+    expect(normalTicks.majorStep).toBe(5);
+    expect(normalTicks.major.map((t) => t.time)).toEqual([0, 5, 10, 15, 20]);
+    expect(normalTicks.minor.length).toBeGreaterThan(normalTicks.major.length);
+    for (const tk of [...normalTicks.major, ...normalTicks.minor]) {
+      expect(tk.pct).toBeGreaterThanOrEqual(0);
+      expect(tk.pct).toBeLessThanOrEqual(100);
+    }
+
+    const zoomedTicks = computeTimelineRulerTicks(20, 3200);
+    expect(zoomedTicks.majorStep).toBeLessThan(normalTicks.majorStep);
+
+    // 2. Playhead scrubbing supports accurate clamping, pixel-threshold magnetic snapping, Alt bypass, and zero-jump grab offset
+    const snapped = computePlayheadScrubTime({
+      clientX: 303, // trackLeft=100, trackWidth=1000 => raw 4.06s, within 6px of 4.0s (diff = 3px)
+      trackLeft: 100,
+      trackWidth: 1000,
+      totalDuration: 20,
+      snapEnabled: true,
+      snapAnchors: [0, 4, 12.5, 20],
+      snapThresholdPx: 6
+    });
+    expect(snapped).toEqual({ time: 4, snappedTo: 4 });
+
+    const unsnapped = computePlayheadScrubTime({
+      clientX: 303,
+      trackLeft: 100,
+      trackWidth: 1000,
+      totalDuration: 20,
+      snapEnabled: false,
+      snapAnchors: [0, 4, 12.5, 20],
+      snapThresholdPx: 6
+    });
+    expect(unsnapped).toEqual({ time: 4.06, snappedTo: null });
+
+    const grabbedWithOffset = computePlayheadScrubTime({
+      clientX: 354, // clicked 4px right of 5.0s (x=350) -> preserveGrabOffset keeps it exactly at 5.0s
+      trackLeft: 100,
+      trackWidth: 1000,
+      totalDuration: 20,
+      snapEnabled: false,
+      grabOffsetPx: 4
+    });
+    expect(grabbedWithOffset).toEqual({ time: 5, snappedTo: null });
+
+    expect(
+      computePlayheadScrubTime({
+        clientX: -50,
+        trackLeft: 100,
+        trackWidth: 1000,
+        totalDuration: 20,
+        snapEnabled: false
+      }).time
+    ).toBe(0);
+    expect(
+      computePlayheadScrubTime({
+        clientX: 1500,
+        trackLeft: 100,
+        trackWidth: 1000,
+        totalDuration: 20,
+        snapEnabled: false
+      }).time
+    ).toBe(20);
+
+    // 3. Edge auto-scroll velocity while dragging zoomed timeline
+    expect(
+      computeEdgeAutoScrollDelta({ clientX: 500, viewportLeft: 210, viewportRight: 1000 })
+    ).toBe(0);
+    expect(
+      computeEdgeAutoScrollDelta({ clientX: 995, viewportLeft: 210, viewportRight: 1000 })
+    ).toBeGreaterThan(0);
+    expect(
+      computeEdgeAutoScrollDelta({ clientX: 215, viewportLeft: 210, viewportRight: 1000 })
+    ).toBeLessThan(0);
+    expect(
+      computeEdgeAutoScrollDelta({
+        clientX: 1200,
+        viewportLeft: 210,
+        viewportRight: 1000,
+        maxSpeedPx: 14
+      })
+    ).toBe(14);
+
+    // 4. UI wiring guards: draggable needle, sticky ruler, scrub pause, keyboard stepping & coalesced video seek
+    const tlSrc = fs.readFileSync(
+      path.resolve('src/renderer/components/EffectsTimeline.tsx'),
+      'utf8'
+    );
+    expect(tlSrc).toContain('startPlayheadScrub(e, { preserveGrabOffset: true })');
+    expect(tlSrc).toContain("position: 'sticky'");
+    expect(tlSrc).toContain('onScrubStart');
+    expect(tlSrc).toContain('computeEdgeAutoScrollDelta');
+
+    const wbSrc = fs.readFileSync(
+      path.resolve('src/renderer/components/EffectsWorkbench.tsx'),
+      'utf8'
+    );
+    expect(wbSrc).toContain('onScrubStart={pauseIfPlaying}');
+    expect(wbSrc).toContain("e.key === 'ArrowLeft' || e.key === 'ArrowRight'");
+
+    const stageSrc = fs.readFileSync(
+      path.resolve('src/renderer/components/EffectsStage.tsx'),
+      'utf8'
+    );
+    expect(stageSrc).toContain('(!switchedVideo && v.seeking)');
+    expect(stageSrc).toContain('safeDrawFrameNow();');
+    // StrictMode / tab-switch remount resilience: base & overlay <video> src must be managed symmetrically
+    expect(stageSrc).not.toContain('src={toMediaURL(baseItem.path)}');
+    expect(stageSrc).toContain("if (baseV.getAttribute('src') !== baseSrcUrl)");
+    expect(stageSrc).toContain('const OverlayVideoElement');
+    // Playhead advancement must wait until base video is decoded & not seeking (prevents jumping back to 0)
+    expect(stageSrc).toContain('const basePlaybackReady = Boolean(');
+    expect(stageSrc).toContain('baseV.readyState >= 2');
+    expect(stageSrc).toContain('!baseV.seeking');
+    expect(stageSrc).toContain('pendingSeekTimeRef.current == null');
   });
 });
 
@@ -893,8 +1033,59 @@ describe('Effects Studio 2.0 real FFmpeg export, Undo/Redo, Persistence & Accept
     expect(pasted.locked).toBe(false);
     expect(pasted.zIndex).toBeGreaterThan(lockedSpedUp.zIndex);
     expect(pasted.playbackRate).toBe(2.0);
+    // Same-track paste keeps source trackID
+    expect(getLayerTrackID(pasted)).toBe(getLayerTrackID(lockedSpedUp));
     // Relative to slot 2 (starts at 8s): 11.5 - 8 = 3.5s
     expect(pasted.startOffset).toBe(3.5);
+
+    // Pasting again at the SAME occupied time (11.5s) advances cleanly to the next free slot on the SAME track (13.5s -> offset 5.5s)
+    const pastedCollision = cloneEffectsLayerForPaste({
+      existingLayers: [lockedSpedUp, pasted],
+      sourceLayer: lockedSpedUp,
+      pasteAtTime: 11.5,
+      targetVideo: videoB
+    });
+    expect(getLayerTrackID(pastedCollision)).toBe(getLayerTrackID(lockedSpedUp));
+    expect(pastedCollision.startOffset).toBe(5.5);
+
+    // Grouping all 3 non-overlapping copies collapses them onto ONE single visual track row!
+    const groupedRows = groupVisualLayersIntoTracks([lockedSpedUp, pasted, pastedCollision], videoB);
+    expect(groupedRows).toHaveLength(1);
+    expect(groupedRows[0].clips).toHaveLength(3);
+    expect(groupedRows[0].subRowCount).toBe(1);
+
+    // Drag clamping prevents colliding with sibling clips and smoothly jumps into open gaps on the other side
+    expect(
+      clampDragStartOnTrack({
+        siblings: [{ start: 4.0, end: 6.5 }],
+        candidateStart: 5.8,
+        duration: 2.0,
+        scopeStart: 0,
+        scopeEnd: 20,
+        fallbackStart: 7.0
+      })
+    ).toBe(6.5);
+    expect(
+      clampDragStartOnTrack({
+        siblings: [{ start: 4.0, end: 6.5 }],
+        candidateStart: 2.2,
+        duration: 2.0,
+        scopeStart: 0,
+        scopeEnd: 20,
+        fallbackStart: 7.0
+      })
+    ).toBe(2.0);
+
+    // Non-overlapping slot search falls back to earlier free gap when tail is full
+    expect(
+      findNonOverlappingTrackSlot({
+        occupied: [{ start: 7.5, end: 10.0 }],
+        preferredStart: 10.0,
+        duration: 2.5,
+        scopeStart: 0,
+        scopeEnd: 10.0
+      })
+    ).toBe(5.0);
 
     const videoOnlyMask = createMosaicMaskLayer({
       existingLayers: [lockedSpedUp, pasted],
@@ -912,6 +1103,7 @@ describe('Effects Studio 2.0 real FFmpeg export, Undo/Redo, Persistence & Accept
     expect(pastedMaskOnB.ownerVideoID).toBe('VID_B');
     expect(pastedMaskOnB.startOffset).toBe(4.2);
 
+    // Full-duration layer fills 100% of track -> spills cleanly to a new track
     const fullDisc = createTextDisclaimerLayer({ existingLayers: [] });
     const pastedFull = cloneEffectsLayerForPaste({
       existingLayers: [fullDisc],
@@ -921,6 +1113,7 @@ describe('Effects Studio 2.0 real FFmpeg export, Undo/Redo, Persistence & Accept
     });
     expect(pastedFull.timingMode).toBe('fullDuration');
     expect(pastedFull.startOffset).toBe(0);
+    expect(getLayerTrackID(pastedFull)).not.toBe(getLayerTrackID(fullDisc));
   });
 
   it('supports controller track copy/paste, duplicate, speed Undo/Redo, persistence, and real FFmpeg sped-up/slow-mo export', async () => {
@@ -973,7 +1166,7 @@ describe('Effects Studio 2.0 real FFmpeg export, Undo/Redo, Persistence & Accept
       ctrl.redoEffects();
       expect(ctrl.project.effects.layers[0].playbackRate).toBe(2.0);
 
-      // 2. Copy & paste at new playhead (1.8s) -> atomic undoable step
+      // 2. Copy & paste at new playhead (1.8s) -> lands on the SAME track as ovLayer!
       const copiedSnap = structuredClone(ctrl.project.effects.layers[0]);
       ctrl.pasteEffectsLayer(copiedSnap, { pasteAtTime: 1.8 });
       expect(ctrl.project.effects.layers).toHaveLength(2);
@@ -981,22 +1174,100 @@ describe('Effects Studio 2.0 real FFmpeg export, Undo/Redo, Persistence & Accept
       expect(pasted.name).toBe('overlay_speed_audio 副本');
       expect(pasted.startOffset).toBe(1.8);
       expect(pasted.playbackRate).toBe(2.0);
+      expect(getLayerTrackID(pasted)).toBe(getLayerTrackID(ovLayer));
       expect(ctrl.project.effects.selectedLayerID).toBe(pasted.id);
 
-      // Undo removes pasted track cleanly; Redo restores it
+      // Undo removes pasted clip cleanly; Redo restores it on the same track
       ctrl.undoEffects();
       expect(ctrl.project.effects.layers).toHaveLength(1);
       ctrl.redoEffects();
       expect(ctrl.project.effects.layers).toHaveLength(2);
+      expect(getLayerTrackID(ctrl.project.effects.layers[1])).toBe(getLayerTrackID(ovLayer));
 
-      // 3. Duplicate preserves original timing + per-video override WYSIWYG
+      // 3. Duplicate places non-overlapping copy on the SAME track + preserves per-video override WYSIWYG
       ctrl.updateEffectsLayerForVideo(itemA.id, ovLayer.id, { x: 30, playbackRate: 0.5 });
       ctrl.duplicateEffectsLayer(ovLayer.id);
       expect(ctrl.project.effects.layers).toHaveLength(3);
       const dup = ctrl.project.effects.layers[2];
       expect(dup.x).toBe(30);
       expect(dup.playbackRate).toBe(0.5);
-      expect(dup.startOffset).toBe(ovLayer.startOffset);
+      // ovLayer is [0.2..1.2], pasted is [1.8..2.8] -> same-track duplicate advances cleanly to 2.8s!
+      expect(getLayerTrackID(dup)).toBe(getLayerTrackID(ovLayer));
+      expect(dup.startOffset).toBe(2.8);
+
+      // All 3 visual copies belong to ONE single visual track row!
+      const visualRowsBeforeNewTrack = groupVisualLayersIntoTracks(
+        ctrl.project.effects.layers.filter((l) => isLayerVisibleOnVideo(l, itemA)),
+        itemA
+      );
+      expect(visualRowsBeforeNewTrack).toHaveLength(1);
+      expect(visualRowsBeforeNewTrack[0].clips).toHaveLength(3);
+      expect(visualRowsBeforeNewTrack[0].subRowCount).toBe(1);
+
+      // Explicit new-track in-place overlay duplicate keeps original timing on a separate track
+      ctrl.duplicateEffectsLayer(ovLayer.id, { newTrack: true });
+      const newTrackDup = ctrl.project.effects.layers[ctrl.project.effects.layers.length - 1];
+      expect(newTrackDup.startOffset).toBe(ovLayer.startOffset);
+      expect(getLayerTrackID(newTrackDup)).not.toBe(getLayerTrackID(ovLayer));
+      // Undo removes the extra new-track duplicate so subsequent assertions stay lean
+      ctrl.undoEffects();
+      expect(ctrl.project.effects.layers).toHaveLength(3);
+
+      // Track-level z-order swap moves ALL clips of a multi-clip track cleanly above/below another track
+      ctrl.addEffectsBuiltinLayer('dynamicBanner', { startTime: 0.5 });
+      const bannerLayer = ctrl.project.effects.layers[ctrl.project.effects.layers.length - 1];
+      expect(bannerLayer.zIndex).toBeGreaterThan(dup.zIndex);
+      ctrl.reorderEffectsLayerZ(ovLayer.id, 'up');
+      const afterUpBanner = ctrl.project.effects.layers.find((l) => l.id === bannerLayer.id)!;
+      const afterUpTrackClips = ctrl.project.effects.layers.filter(
+        (l) => getLayerTrackID(l) === getLayerTrackID(ovLayer)
+      );
+      expect(afterUpTrackClips.every((c) => c.zIndex > afterUpBanner.zIndex)).toBe(true);
+
+      // Track-level visibility / lock / detach / delete + Undo work atomically
+      const sharedTrackID = getLayerTrackID(ovLayer);
+      ctrl.updateEffectsTrack(sharedTrackID, { visible: false, locked: true });
+      expect(
+        ctrl.project.effects.layers
+          .filter((l) => getLayerTrackID(l) === sharedTrackID)
+          .every((l) => !l.visible && l.locked)
+      ).toBe(true);
+      ctrl.undoEffects();
+      expect(
+        ctrl.project.effects.layers
+          .filter((l) => getLayerTrackID(l) === sharedTrackID)
+          .every((l) => l.visible && !l.locked)
+      ).toBe(true);
+
+      ctrl.detachEffectsLayerToNewTrack(dup.id);
+      const detachedDup = ctrl.project.effects.layers.find((l) => l.id === dup.id)!;
+      expect(getLayerTrackID(detachedDup)).not.toBe(sharedTrackID);
+      ctrl.undoEffects();
+      expect(
+        getLayerTrackID(ctrl.project.effects.layers.find((l) => l.id === dup.id)!)
+      ).toBe(sharedTrackID);
+
+      // Save & re-apply template preserves shared track grouping with fresh track IDs
+      ctrl.saveEffectsMultiLayerTemplate('同轨模板QA');
+      const savedTpl = ctrl.library.sharedEffectsTemplates![0];
+      ctrl.deleteEffectsTrack(sharedTrackID);
+      expect(
+        ctrl.project.effects.layers.filter((l) => getLayerTrackID(l) === sharedTrackID)
+      ).toHaveLength(0);
+      ctrl.undoEffects();
+      expect(
+        ctrl.project.effects.layers.filter((l) => getLayerTrackID(l) === sharedTrackID)
+      ).toHaveLength(3);
+      ctrl.deleteEffectsLayer(bannerLayer.id);
+
+      // Verify applying saved template keeps the 3 overlay clips on ONE fresh remapped track
+      ctrl.applyEffectsMultiLayerTemplate(savedTpl.id);
+      const tplOverlays = ctrl.project.effects.layers.filter((l) => l.kind === 'media');
+      expect(tplOverlays).toHaveLength(3);
+      expect(new Set(tplOverlays.map((l) => getLayerTrackID(l))).size).toBe(1);
+      expect(getLayerTrackID(tplOverlays[0])).not.toBe(sharedTrackID);
+      // Undo template apply to restore exact layers for FFmpeg export below
+      ctrl.undoEffects();
 
       // Switch to itemB & paste a videoOnly mask -> binds ownerVideoID to itemB
       ctrl.addEffectsBuiltinLayer('mosaicMask', { scope: 'videoOnly', startTime: 0.3 });
@@ -1047,22 +1318,26 @@ describe('Effects Studio 2.0 real FFmpeg export, Undo/Redo, Persistence & Accept
 
       ctrl.dispose();
 
-      // 5. Persistence roundtrip preserves playbackRate & pasted layers
+      // 5. Persistence roundtrip preserves playbackRate, trackID & pasted layers
       const reloaded = new StudioController({ storageRoot });
       try {
         const reloadedFast = reloaded.project.effects.layers.find((l) => l.name === '快放音效');
         const reloadedSlow = reloaded.project.effects.layers.find((l) => l.name === '慢放音效');
+        const reloadedOrig = reloaded.project.effects.layers.find(
+          (l) => l.name === 'overlay_speed_audio'
+        );
         const reloadedPasted = reloaded.project.effects.layers.find(
           (l) => l.name === 'overlay_speed_audio 副本'
         );
         expect(reloadedFast?.playbackRate).toBe(3.0);
         expect(reloadedSlow?.playbackRate).toBe(0.25);
         expect(reloadedPasted?.playbackRate).toBe(0.5);
+        expect(getLayerTrackID(reloadedPasted!)).toBe(getLayerTrackID(reloadedOrig!));
       } finally {
         reloaded.dispose();
       }
 
-      // 6. UI wiring checks for track copy/paste & speed controls
+      // 6. UI wiring checks for same-track copy/paste, track controls & speed controls
       const wbSrc = fs.readFileSync(
         path.resolve('src/renderer/components/EffectsWorkbench.tsx'),
         'utf8'
@@ -1078,13 +1353,18 @@ describe('Effects Studio 2.0 real FFmpeg export, Undo/Redo, Persistence & Accept
       expect(wbSrc).toContain('effectsLayerClipboard');
       expect(wbSrc).toContain('pasteEffectsLayer');
       expect(wbSrc).toContain('duplicateEffectsLayer');
+      expect(wbSrc).toContain('detachEffectsLayerToNewTrack');
+      expect(wbSrc).toContain('deleteEffectsTrack');
       expect(wbSrc).toContain('特效倍速');
       expect(wbSrc).toContain('音效倍速');
       expect(wbSrc).toContain("window.addEventListener('copy'");
       expect(wbSrc).toContain("window.addEventListener('paste'");
+      expect(tlSrc).toContain('groupVisualLayersIntoTracks');
       expect(tlSrc).toContain('onCopyLayer');
       expect(tlSrc).toContain('onPasteLayer');
       expect(tlSrc).toContain('onDuplicateLayer');
+      expect(tlSrc).toContain('onDuplicateLayerNewTrack');
+      expect(tlSrc).toContain('onDetachLayerToNewTrack');
       expect(tlSrc).toContain('formatPlaybackRate');
       expect(stageSrc).toContain('ovV.playbackRate');
       expect(stageSrc).toContain('audio.playbackRate');
@@ -1169,6 +1449,8 @@ describe('Effects Studio 2.0 real FFmpeg export, Undo/Redo, Persistence & Accept
     expect(splitLayer.rightLayer!.keyframes![0].time).toBe(0);
     // Midpoint between (0.5s: x=30) and (2.5s: x=70) at localT=1.5s => x=50!
     expect(splitLayer.rightLayer!.keyframes![0].x).toBeCloseTo(50, 1);
+    // Split pieces stay on the SAME track!
+    expect(getLayerTrackID(splitLayer.rightLayer!)).toBe(getLayerTrackID(ovLayer));
 
     // 4. Entry/exit motion & keyframe evaluation + FFmpeg motion spec
     const banner = createDynamicBannerLayer({ existingLayers: [], startTime: 1.0 });
@@ -1366,4 +1648,468 @@ describe('Effects Studio 2.0 real FFmpeg export, Undo/Redo, Persistence & Accept
       ctrl.dispose();
     }
   }, 50000);
+
+  it('handles SRT roundtrip, montage & sped-up segment dialogue remapping, patchSelected mode, and ffconcat planning', () => {
+    // 1. SRT parse + bilingual export + onlyEnabled filtering
+    const sampleSRT = [
+      '\uFEFF1',
+      '00:00:00,500 --> 00:00:02,200',
+      '你竟敢当众羞辱我？',
+      '',
+      '2',
+      '00:00:02,600 --> 00:00:05,100',
+      '今天我就让你知道我是谁！',
+      ''
+    ].join('\r\n');
+
+    const cuesAddAll = parseSRTToSubtitleCues(sampleSRT, 'addAll');
+    expect(cuesAddAll).toHaveLength(2);
+    expect(cuesAddAll[0].enabled).toBe(true);
+    expect(cuesAddAll[0].coverOriginal).toBe(false);
+    expect(cuesAddAll[0].start).toBeCloseTo(0.5, 2);
+    expect(cuesAddAll[0].end).toBeCloseTo(2.2, 2);
+    expect(cuesAddAll[0].originalText).toBe('你竟敢当众羞辱我？');
+
+    // Add translation & export bilingual SRT
+    cuesAddAll[0].translation = 'How dare you humiliate me in public?';
+    cuesAddAll[1].translation = 'Today you will know who I really am!';
+    const bilingualSRT = formatSubtitleCuesToSRT(cuesAddAll, 'bilingual', true);
+    expect(bilingualSRT).toContain('00:00:00,500 --> 00:00:02,200');
+    expect(bilingualSRT).toContain('你竟敢当众羞辱我？\nHow dare you humiliate me in public?');
+
+    // 2. PatchSelected mode: untouched cues become enabled:false + coverOriginal:true; edited cues stay enabled:true!
+    cuesAddAll[1].text = '今天让你见识真正的实力！';
+    const patched = applySubtitleWorkModeToCues(cuesAddAll, 'patchSelected');
+    expect(patched[0].enabled).toBe(false);
+    expect(patched[0].coverOriginal).toBe(true);
+    expect(patched[1].enabled).toBe(true);
+    expect(patched[1].coverOriginal).toBe(true);
+
+    // onlyEnabled SRT export exports ONLY the patched cue
+    const patchedOnlySRT = formatSubtitleCuesToSRT(patched, 'original', true);
+    expect(patchedOnlySRT).not.toContain('你竟敢当众羞辱我');
+    expect(patchedOnlySRT).toContain('今天让你见识真正的实力！');
+
+    // 3. Smart cue split at punctuation
+    const longCue = createSubtitleCue({
+      start: 1.0,
+      end: 5.0,
+      text: '别走，我有重要的话告诉你！',
+      coverOriginal: true
+    });
+    const splitRes = splitSubtitleCueAt(longCue, 2.2);
+    expect(splitRes.didSplit).toBe(true);
+    expect(splitRes.left?.end).toBeCloseTo(2.2, 2);
+    expect(splitRes.right?.start).toBeCloseTo(2.2, 2);
+    expect(splitRes.left?.text).toBe('别走，');
+    expect(splitRes.right?.text).toBe('我有重要的话告诉你！');
+
+    // 4. Montage dialogue remapping across 2 clips
+    const fakeSources: Source[] = [
+      {
+        id: 'SRC1',
+        path: '/tmp/ep1.mp4',
+        hash: 'h1',
+        duration: 20,
+        width: 720,
+        height: 1280,
+        tracks: [],
+        audio: 1,
+        episode: 1,
+        forcedLanguage: '',
+        segments: [
+          { start: 1.0, end: 3.0, text: '片头无关对白', translations: {} },
+          { start: 5.0, end: 8.0, text: '第一段高光台词', translations: { en: 'First highlight line' } }
+        ],
+        languages: ['zh'],
+        through: 20,
+        proposed: null,
+        visualThrough: 20,
+        reviewed: [],
+        highlights: [],
+        error: null,
+        voiceCost: 0,
+        bailianTask: null,
+        aiCost: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        analysisRevision: 0,
+        displaySuffix: ''
+      }
+    ];
+    const fakeClips: Clip[] = [
+      {
+        id: 'C1',
+        source: 'SRC1',
+        pick: { start: 4.5, end: 8.5, kind: 'hook', reason: 'r', score: 95, role: 'hook' }
+      },
+      {
+        id: 'C2',
+        source: 'SRC1',
+        pick: { start: 0.5, end: 3.5, kind: 'conflict', reason: 'r2', score: 88, role: 'conflict' }
+      }
+    ];
+    const remappedMontage = remapMontageDialoguesToSubtitleCues(fakeClips, fakeSources, 'en', 'addAll');
+    expect(remappedMontage).toHaveLength(2);
+    expect(remappedMontage[0].text).toBe('第一段高光台词');
+    expect(remappedMontage[0].translation).toBe('First highlight line');
+    expect(remappedMontage[0].start).toBeCloseTo(0.5, 2);
+    expect(remappedMontage[0].end).toBeCloseTo(3.5, 2);
+    expect(remappedMontage[1].text).toBe('片头无关对白');
+    expect(remappedMontage[1].start).toBeCloseTo(4.5, 2);
+    expect(remappedMontage[1].end).toBeCloseTo(6.5, 2);
+
+    // 5. Raw ASR dialogues remapped onto a cut & 2x sped-up EffectsVideoItem
+    const rawDialogues: Dialogue[] = [
+      { start: 0.2, end: 1.8, text: '第一句', translations: {} },
+      { start: 2.0, end: 4.0, text: '第二句加速', translations: {} }
+    ];
+    const spedVideo: Pick<EffectsVideoItem, 'duration' | 'segments'> = {
+      duration: 5.0,
+      segments: [
+        { id: 'S1', start: 0, end: 2.0, muted: false, playbackRate: 1.0 },
+        { id: 'S2', start: 2.0, end: 4.0, muted: false, playbackRate: 2.0 }
+      ]
+    };
+    const remappedRaw = remapRawDialoguesToEffectsTimeline(rawDialogues, spedVideo, 'patchSelected');
+    expect(remappedRaw).toHaveLength(2);
+    expect(remappedRaw[0].start).toBeCloseTo(0.2, 2);
+    expect(remappedRaw[0].end).toBeCloseTo(1.8, 2);
+    expect(remappedRaw[0].enabled).toBe(false);
+    expect(remappedRaw[0].coverOriginal).toBe(true);
+    // 2.0..4.0 at 2x speed maps to timeline 2.0..3.0!
+    expect(remappedRaw[1].start).toBeCloseTo(2.0, 2);
+    expect(remappedRaw[1].end).toBeCloseTo(3.0, 2);
+
+    // 6. ffconcat timeline planner + cover box pixel rect + missing font detection
+    const subCfg = { ...defaultEffectsSubtitleConfig(), fontId: 'custom_missing.ttf', fontLabel: '缺失字体' };
+    const timeline = buildSubtitleConcatTimeline(cuesAddAll, subCfg, 6.0);
+    expect(timeline.map((s) => s.kind)).toEqual(['empty', 'cue', 'empty', 'cue', 'empty']);
+    const sumDur = timeline.reduce((acc, s) => acc + s.duration, 0);
+    expect(sumDur).toBeCloseTo(6.0, 1);
+
+    const coverBox = resolveSubtitleCoverBox({ coverBox: { x: 50, y: 82, width: 70, height: 10 } }, subCfg);
+    const pxRect = resolveSubtitleCoverPixelRect(coverBox, 720, 1280);
+    expect(pxRect.width % 2).toBe(0);
+    expect(pxRect.height % 2).toBe(0);
+    expect(pxRect.x).toBeGreaterThanOrEqual(0);
+    expect(pxRect.y).toBeGreaterThanOrEqual(0);
+
+    const missingFonts = findMissingFontsInLayers(
+      [],
+      [{ id: 'V1', subtitleCues: cuesAddAll } as EffectsVideoItem],
+      [],
+      ['V1'],
+      subCfg
+    );
+    expect(missingFonts).toHaveLength(1);
+    expect(missingFonts[0].fontId).toBe('custom_missing.ttf');
+    expect(missingFonts[0].layerNames).toContain('字幕轨');
+  });
+
+  it('supports subtitle CRUD, SRT I/O, AI ASR transcription queue, persistence, and real FFmpeg burn-in + partial cover mask export', async () => {
+    const fakeRunner = new AnalysisRunner();
+    fakeRunner.transcribeAudioOnly = async () => [
+      { start: 0.2, end: 1.4, text: '原字幕第一句', translations: {} },
+      { start: 1.6, end: 3.1, text: '原字幕需要修改', translations: {} }
+    ];
+
+    const storageRoot = path.join(tmpDir, 'sub-qa-storage');
+    const exportDir = path.join(tmpDir, 'sub-qa-exports');
+    const mediaLibDir = path.join(tmpDir, 'sub-qa-medialib');
+    fs.mkdirSync(storageRoot, { recursive: true });
+    fs.mkdirSync(exportDir, { recursive: true });
+    fs.mkdirSync(mediaLibDir, { recursive: true });
+    const prefs = loadPreferences(storageRoot);
+    savePreferences(
+      {
+        ...prefs,
+        voiceSettings: { ...prefs.voiceSettings, provider: 'Groq' },
+        displaySettings: {
+          ...prefs.displaySettings,
+          exportFolderPath: exportDir,
+          mediaLibraryFolderPath: mediaLibDir
+        }
+      },
+      storageRoot
+    );
+
+    const ctrl = new StudioController({ storageRoot, analysisRunner: fakeRunner });
+    try {
+      ctrl.secrets.set('Groq', 'gsk-fake-test-key');
+      await ctrl.importPathsToEffects([sampleVideoA]);
+      const item = ctrl.project.effects.items[0];
+      expect(item).toBeDefined();
+
+      // 1. Run AI ASR transcription in patchSelected mode (for videos that already have burned-in subtitles!)
+      ctrl.enqueueTranscribeEffectsSubtitles(item.id, 'patchSelected');
+      const deadline = Date.now() + 15000;
+      while (ctrl.taskQueue.length > 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      expect(ctrl.issue).toBe('');
+      const transcribedItem = ctrl.project.effects.items.find((i) => i.id === item.id)!;
+      expect(transcribedItem.subtitleCues).toHaveLength(2);
+      // Initially untouched in patchSelected mode!
+      expect(transcribedItem.subtitleCues![0].enabled).toBe(false);
+      expect(transcribedItem.subtitleCues![0].coverOriginal).toBe(true);
+      expect(transcribedItem.subtitleCues![1].enabled).toBe(false);
+
+      // 2. Patch ONLY sentence #2 + add a blank erase-only cover patch with custom coverBox + undo/redo
+      const cue2 = transcribedItem.subtitleCues![1];
+      ctrl.updateEffectsSubtitleCue(item.id, cue2.id, {
+        text: '替换后的新台词',
+        enabled: true,
+        coverOriginal: true
+      });
+      const eraseRes = ctrl.addEffectsSubtitleCue(item.id, {
+        start: 3.2,
+        end: 3.8,
+        text: '',
+        coverOriginal: true,
+        enabled: true
+      });
+      expect(eraseRes.createdCueID).toBeTruthy();
+      ctrl.updateEffectsSubtitleCue(item.id, eraseRes.createdCueID!, {
+        coverBox: { x: 50, y: 74, width: 66, height: 9 }
+      });
+      expect(ctrl.project.effects.items[0].subtitleCues).toHaveLength(3);
+
+      // Undo removes the custom coverBox edit (or add) cleanly
+      ctrl.undoEffects();
+      ctrl.redoEffects();
+      expect(ctrl.project.effects.items[0].subtitleCues).toHaveLength(3);
+
+      // Export & re-import SRT roundtrip
+      const exportedSRT = path.join(tmpDir, 'patched_export.srt');
+      ctrl.exportEffectsVideoSRT(item.id, exportedSRT, 'original', true);
+      expect(fs.existsSync(exportedSRT)).toBe(true);
+      const srtBody = fs.readFileSync(exportedSRT, 'utf8');
+      expect(srtBody).toContain('替换后的新台词');
+      expect(srtBody).not.toContain('原字幕第一句');
+
+      // Update subtitle style & cover mask config + save template
+      ctrl.updateEffectsSubtitleConfig({
+        coverStyle: 'blur',
+        coverIntensity: 18,
+        fontSize: 48,
+        textColor: '#FFE047'
+      });
+      ctrl.saveEffectsMultiLayerTemplate('带字幕样式模板');
+      expect(ctrl.library.sharedEffectsTemplates[0].subtitleConfig?.textColor).toBe('#FFE047');
+
+      // 3. Real FFmpeg export verifying BOTH partial cover masks (global blur + per-cue custom erase box) AND ffconcat PNG burn-in
+      const renderedCueTexts: string[] = [];
+      const outPath = path.join(tmpDir, 'out_subtitle_patch_qa.mp4');
+      await exportEffectsV2MultiLayer({
+        videoItem: ctrl.project.effects.items[0],
+        layers: ctrl.project.effects.layers,
+        subtitleConfig: ctrl.project.effects.subtitleConfig,
+        originalVolume: 0.9,
+        smartDucking: false,
+        duckingFloorRatio: 0.7,
+        aspectFit: '居中黑边',
+        resolution: '720×1280 标准竖屏',
+        destination: outPath,
+        subtitlePNGRenderer: async ({ cue }) => {
+          renderedCueTexts.push(cue.text);
+          return null; // exercises software PNG fallback + ffconcat pipeline end-to-end
+        }
+      });
+      expect(fs.existsSync(outPath)).toBe(true);
+      // ONLY cue2 (enabled + non-empty text) should be rendered as subtitle text PNG;
+      // disabled cue1 and blank erase-only cue3 must NOT generate text PNGs (cue3 still applies its FFmpeg cover mask!)
+      expect(renderedCueTexts).toEqual(['替换后的新台词']);
+      const outInfo = await inspectEffectOverlay(outPath);
+      expect(outInfo.width).toBe(720);
+      expect(outInfo.height).toBe(1280);
+      expect(outInfo.duration).toBeGreaterThan(3.5);
+      expect(outInfo.audioTrackOrdinal).not.toBeNull();
+
+      // 4. Reload from disk and verify subtitleCues + subtitleConfig persistence
+      ctrl.dispose();
+      const reloaded = new StudioController({ storageRoot });
+      try {
+        expect(reloaded.project.effects.items[0].subtitleCues).toHaveLength(3);
+        expect(reloaded.project.effects.subtitleConfig?.textColor).toBe('#FFE047');
+        expect(reloaded.project.effects.subtitleConfig?.workMode).toBe('patchSelected');
+        expect(reloaded.library.sharedEffectsTemplates[0].subtitleConfig?.coverStyle).toBe('blur');
+      } finally {
+        reloaded.dispose();
+      }
+
+      // 5. Verify IME-safe text input wiring (prevents async IPC from aborting Chinese Pinyin composition)
+      const subPanelSrc = fs.readFileSync(
+        path.resolve('src/renderer/components/EffectsSubtitlePanel.tsx'),
+        'utf8'
+      );
+      const imeSrc = fs.readFileSync(
+        path.resolve('src/renderer/components/ImeFields.tsx'),
+        'utf8'
+      );
+      expect(subPanelSrc).toContain('ImeInput');
+      expect(subPanelSrc).toContain('ImeTextarea');
+      expect(imeSrc).toContain('onCompositionStart');
+      expect(imeSrc).toContain('onCompositionEnd');
+      expect(imeSrc).toContain('committedQueueRef');
+    } finally {
+      ctrl.dispose();
+    }
+  }, 45000);
+
+  it('applies original subtitle cover mask ONLY to base video BEFORE visual effects in both preview and FFmpeg export', async () => {
+    // 1. Preview compositing order in EffectsStage.tsx: base cover mask (4A) -> visual layers (4B) -> new subtitle text (4C)
+    const stageSrc = fs.readFileSync(
+      path.resolve('src/renderer/components/EffectsStage.tsx'),
+      'utf8'
+    );
+    const coverIdx = stageSrc.indexOf('activeSubPair?.cue.coverOriginal');
+    const layersIdx = stageSrc.indexOf('for (const layer of st.visualLayersSorted)');
+    const subTextIdx = stageSrc.indexOf('drawSubtitleCueOnCanvas(ctx, CANVAS_W, CANVAS_H');
+    expect(coverIdx).toBeGreaterThan(-1);
+    expect(layersIdx).toBeGreaterThan(coverIdx);
+    expect(subTextIdx).toBeGreaterThan(layersIdx);
+
+    // 2. Real FFmpeg pixel-level proof: white base + black solid cover mask (x=50,y=80,w=90,h=14) + yellow sticker overlapping center (x=50,y=80)
+    const whiteBase = path.join(tmpDir, 'white_base_cover_order.mp4');
+    const yellowSticker = path.join(tmpDir, 'yellow_coin_sticker.png');
+    const outPath = path.join(tmpDir, 'out_cover_below_fx.mp4');
+    const frameRaw = path.join(tmpDir, 'frame_cover_below_fx.rgb');
+
+    await runFFmpeg([
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=c=0xFFFFFF:s=720x1280:r=30:d=1',
+      '-c:v',
+      'libx264',
+      '-preset',
+      'ultrafast',
+      '-pix_fmt',
+      'yuv420p',
+      whiteBase
+    ]);
+    await runFFmpeg([
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=c=0xFFE000:s=240x240',
+      '-frames:v',
+      '1',
+      yellowSticker
+    ]);
+
+    const baseItem: EffectsVideoItem = {
+      id: 'V_COVER_ORDER',
+      name: 'white_base',
+      path: whiteBase,
+      width: 720,
+      height: 1280,
+      duration: 1.0,
+      audioTrack: null,
+      sourceBadge: '本地',
+      selectedForBatch: true,
+      subtitleCues: [
+        {
+          id: 'cue-erase',
+          start: 0,
+          end: 1.0,
+          text: '',
+          enabled: true,
+          coverOriginal: true,
+          coverBox: { x: 50, y: 80, width: 90, height: 14 }
+        }
+      ]
+    };
+
+    const stickerLayer: EffectsLayer = {
+      id: 'L_COIN_STICKER',
+      trackID: 'L_COIN_STICKER',
+      name: '金币贴纸',
+      kind: 'media',
+      visible: true,
+      locked: false,
+      zIndex: 1,
+      scope: 'template',
+      ownerVideoID: null,
+      slotBinding: '整条视频',
+      anchor: 'custom',
+      x: 50,
+      y: 80,
+      width: 34,
+      height: 20,
+      scale: 1,
+      opacity: 1,
+      timingMode: 'fullDuration',
+      startOffset: 0,
+      duration: 1,
+      playbackMode: '单次播放（播完消失）',
+      mediaKind: 'image',
+      mediaPath: yellowSticker,
+      mediaWidth: 240,
+      mediaHeight: 240
+    };
+
+    const subCfg = {
+      ...defaultEffectsSubtitleConfig(),
+      enabled: true,
+      workMode: 'patchSelected' as const,
+      coverStyle: 'solid' as const,
+      coverColor: '#000000',
+      coverOpacity: 1.0
+    };
+
+    await exportEffectsV2MultiLayer({
+      videoItem: baseItem,
+      layers: [stickerLayer],
+      subtitleConfig: subCfg,
+      originalVolume: 0,
+      smartDucking: false,
+      duckingFloorRatio: 0.7,
+      aspectFit: '居中黑边',
+      resolution: '720×1280 标准竖屏',
+      destination: outPath
+    });
+
+    await runFFmpeg([
+      '-y',
+      '-ss',
+      '0.5',
+      '-i',
+      outPath,
+      '-frames:v',
+      '1',
+      '-f',
+      'rawvideo',
+      '-pix_fmt',
+      'rgb24',
+      frameRaw
+    ]);
+
+    const rgb = fs.readFileSync(frameRaw);
+    const sample = (px: number, py: number) => {
+      const idx = (py * 720 + px) * 3;
+      return { r: rgb[idx], g: rgb[idx + 1], b: rgb[idx + 2] };
+    };
+
+    // Outside cover box -> original white base untouched
+    const topWhite = sample(86, 200);
+    expect(topWhite.r).toBeGreaterThan(230);
+    expect(topWhite.g).toBeGreaterThan(230);
+    expect(topWhite.b).toBeGreaterThan(230);
+
+    // Inside cover box, outside yellow sticker -> base video cleanly masked to black
+    const maskedBase = sample(86, 1024);
+    expect(maskedBase.r).toBeLessThan(25);
+    expect(maskedBase.g).toBeLessThan(25);
+    expect(maskedBase.b).toBeLessThan(25);
+
+    // Inside BOTH cover box AND yellow sticker -> yellow effect layer sits ABOVE cover mask (not blocked!)
+    const overlappedEffect = sample(360, 1024);
+    expect(overlappedEffect.r).toBeGreaterThan(200);
+    expect(overlappedEffect.g).toBeGreaterThan(180);
+    expect(overlappedEffect.b).toBeLessThan(50);
+  }, 45000);
 });

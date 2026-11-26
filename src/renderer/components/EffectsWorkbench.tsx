@@ -28,6 +28,7 @@ import {
   Sliders,
   Sparkles,
   Square,
+  Subtitles,
   Tag,
   Trash2,
   Type,
@@ -55,6 +56,7 @@ import {
   type EffectsOverlayPlaybackMode,
   type EffectsSFXSlot,
   type EffectsSoundPack,
+  type EffectsSubtitleConfig,
   type EffectsTagDef,
   type EffectsTagDefaultPreset,
   type EffectsTimingMode,
@@ -63,9 +65,11 @@ import {
   type ExportRecord,
   type ExportResolution,
   type LocalMediaFile,
-  type StitchAspectFitMode
+  type StitchAspectFitMode,
+  type SubtitleCue,
+  type SubtitleWorkMode
 } from '@shared/types';
-import { clock, modShortcutLabel, toMediaURL } from '@shared/theme';
+import { clock, modShortcutLabel, resolveIsDark, toMediaURL } from '@shared/theme';
 import {
   buildEffectsBatchFolderName,
   buildEffectsExportStem,
@@ -97,19 +101,23 @@ import {
   hasCustomVideoCuts,
   isLayerVisibleOnVideo,
   normalizeEffectsPoolMeta,
+  normalizeEffectsSubtitleConfig,
   normalizePlaybackRate,
   removeLayerKeyframeNear,
   resolveAssetTags,
   resolveLayerTimeRange,
   resolvePresetForTags,
   sortLayerKeyframes,
+  timelineToSourceTime,
   upsertLayerKeyframe
 } from '@shared/effects-v2';
 import { matchesMediaSearch } from '@shared/media-search';
-import { getCurrentProject, runStudioAction, useStudioStore } from '../store/useStudioStore';
+import { formatIPCError, getCurrentProject, runStudioAction, useStudioStore } from '../store/useStudioStore';
 import {
   HorizontalSplitHandle,
   VerticalSplitHandle,
+  clearSplitNum,
+  hasSavedSplitNum,
   loadSplitNum,
   saveSplitNum,
   useElementSize
@@ -128,8 +136,13 @@ import {
   EffectsTextInspectorPanel,
   MissingFontExportConfirmModal
 } from './EffectsFontComponents';
+import {
+  EffectsSubtitleInspectorPanel,
+  EffectsSubtitleLeftPanel
+} from './EffectsSubtitlePanel';
+import { ImeInput } from './ImeFields';
 
-type LeftTab = 'pool' | 'videos' | 'templates';
+type LeftTab = 'pool' | 'videos' | 'subtitles' | 'templates';
 
 const NINE_GRID_ANCHORS: Array<{ id: Exclude<EffectsAnchorPreset, 'custom'>; label: string }> = [
   { id: 'tl', label: '左上' },
@@ -143,8 +156,15 @@ const NINE_GRID_ANCHORS: Array<{ id: Exclude<EffectsAnchorPreset, 'custom'>; lab
   { id: 'br', label: '右下' }
 ];
 
+const EFFECTS_LEFT_SPLIT_KEY = 'effectsV2LeftWidthV2';
+const EFFECTS_RIGHT_SPLIT_KEY = 'effectsV2RightWidthV2';
+const EFFECTS_MIN_LEFT_W = 300;
+const EFFECTS_MIN_RIGHT_W = 320;
+const EFFECTS_MIN_CENTER_W = 296;
+
 export const EffectsWorkbench: React.FC = () => {
   const snapshot = useStudioStore((s) => s.snapshot);
+  const systemPrefersDark = useStudioStore((s) => s.systemPrefersDark);
   const effectsRuntime = useStudioStore((s) => s.effectsRuntime);
   const setEffectsRuntime = useStudioStore((s) => s.setEffectsRuntime);
   const effectsLayerClipboard = useStudioStore((s) => s.effectsLayerClipboard);
@@ -154,8 +174,11 @@ export const EffectsWorkbench: React.FC = () => {
   const setActiveModule = useStudioStore((s) => s.setActiveModule);
 
   const project = getCurrentProject(snapshot);
+  const isDark = resolveIsDark(snapshot?.displaySettings.appearance ?? '黑夜模式', systemPrefersDark);
   const shortcutPrefix = modShortcutLabel(snapshot?.platform ?? 'darwin');
   const lastPasteAtRef = useRef(0);
+  const auditionAudioRef = useRef<HTMLAudioElement | null>(null);
+  const mountedRef = useRef(true);
 
   const [bodyRef, bodySize] = useElementSize<HTMLDivElement>();
   const [upperRef, upperSize] = useElementSize<HTMLDivElement>();
@@ -165,11 +188,17 @@ export const EffectsWorkbench: React.FC = () => {
     w: typeof window !== 'undefined' ? window.innerWidth : 1360,
     h: typeof window !== 'undefined' ? window.innerHeight : 840
   });
-  const [leftW, setLeftW] = useState(() => loadSplitNum('effectsV2LeftWidth', 336));
-  const [rightW, setRightW] = useState(() => loadSplitNum('effectsV2RightWidth', 340));
+  const [leftW, setLeftW] = useState<number | null>(() =>
+    hasSavedSplitNum(EFFECTS_LEFT_SPLIT_KEY) ? loadSplitNum(EFFECTS_LEFT_SPLIT_KEY, 480) : null
+  );
+  const [rightW, setRightW] = useState<number | null>(() =>
+    hasSavedSplitNum(EFFECTS_RIGHT_SPLIT_KEY) ? loadSplitNum(EFFECTS_RIGHT_SPLIT_KEY, 440) : null
+  );
   const [timelineH, setTimelineH] = useState(() => loadSplitNum('effectsV2TimelineHeight', 216));
 
   const [leftTab, setLeftTab] = useState<LeftTab>('videos');
+  const [selectedSubtitleCueID, setSelectedSubtitleCueID] = useState<string | null>(null);
+  const [inspectSubtitleMode, setInspectSubtitleMode] = useState(false);
   const [selectedTag, setSelectedTag] = useState<string>('全部');
   const [poolSearch, setPoolSearch] = useState('');
   const [editScopeMode, setEditScopeMode] = useState<'template' | 'videoOnly'>('template');
@@ -197,8 +226,35 @@ export const EffectsWorkbench: React.FC = () => {
     return subscribeMediaThumbCache(() => setPoolThumbRevision((n) => n + 1));
   }, []);
 
-  const dragAnchorRef = useRef({ left: 336, right: 340, upperH: 480 });
-  const latestSplitRef = useRef({ left: leftW, right: rightW, timelineH });
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (auditionAudioRef.current) {
+        try {
+          auditionAudioRef.current.pause();
+        } catch {
+          // ignore
+        }
+        auditionAudioRef.current = null;
+      }
+      useStudioStore.getState().setEffectsRuntime({ isPlaying: false });
+    };
+  }, []);
+
+  useEffect(() => {
+    setSelectedSubtitleCueID(null);
+    setInspectSubtitleMode(false);
+    setDrawMaskMode(false);
+    setSelectedSegmentIdx(0);
+    setTagEditorTarget(null);
+    setShowPoolTagManager(false);
+    setMissingFontConfirm(null);
+    setDraggingEffect(null);
+  }, [project?.id]);
+
+  const dragAnchorRef = useRef({ left: 480, right: 440, upperH: 480 });
+  const latestSplitRef = useRef({ left: leftW ?? 480, right: rightW ?? 440, timelineH });
 
   useEffect(() => {
     const onResize = () => setWinSize({ w: window.innerWidth, h: window.innerHeight });
@@ -211,23 +267,30 @@ export const EffectsWorkbench: React.FC = () => {
   const clampedTimelineH = Math.max(150, Math.min(Math.round(totalBodyH * 0.48), timelineH));
   const upperAvailH = Math.max(240, totalBodyH - clampedTimelineH - 8);
 
-  const minCenterW = LayoutMetrics.minimumCenterWidth({
+  const minCenterW = LayoutMetrics.effectsMinimumCenterWidth({
     totalWidth: totalBodyW,
-    totalHeight: upperAvailH,
-    stageHeight: stageSize.height > 0 ? stageSize.height : Math.max(200, upperAvailH - 96),
-    horizontalChrome: 24,
-    videoWidth: 720,
-    videoHeight: 1280,
-    minLeft: 270,
-    minRight: 290
+    minLeft: EFFECTS_MIN_LEFT_W,
+    minRight: EFFECTS_MIN_RIGHT_W,
+    minCenter: EFFECTS_MIN_CENTER_W
+  });
+  const defaultSides = LayoutMetrics.effectsDefaultSideWidths({
+    totalWidth: totalBodyW,
+    minLeft: EFFECTS_MIN_LEFT_W,
+    minRight: EFFECTS_MIN_RIGHT_W,
+    minCenterWidth: minCenterW
   });
   const sideWidths = LayoutMetrics.resolveSideWidths({
-    storedLeft: leftW,
-    storedRight: rightW,
-    minLeft: 270,
-    minRight: 290,
-    maxBudget: Math.max(560, totalBodyW - minCenterW - 16)
+    storedLeft: leftW ?? defaultSides.left,
+    storedRight: rightW ?? defaultSides.right,
+    minLeft: EFFECTS_MIN_LEFT_W,
+    minRight: EFFECTS_MIN_RIGHT_W,
+    maxBudget: Math.max(EFFECTS_MIN_LEFT_W + EFFECTS_MIN_RIGHT_W, totalBodyW - minCenterW - 16)
   });
+  const currentCenterW = Math.max(minCenterW, totalBodyW - sideWidths.left - sideWidths.right - 16);
+  const fittedStageBox = useMemo(() => {
+    if (stageSize.width <= 0 || stageSize.height <= 0) return null;
+    return LayoutMetrics.fittedVideoBox(stageSize.width, stageSize.height, 9 / 16);
+  }, [stageSize.width, stageSize.height]);
 
   const fx = project?.effects;
   const poolMeta = useMemo(
@@ -270,8 +333,25 @@ export const EffectsWorkbench: React.FC = () => {
         }
       }
     }
+    if (fx.subtitleConfig?.fontId) {
+      add(fx.subtitleConfig.fontId, '字幕轨');
+    }
     return new Map(Array.from(map.entries()).map(([k, s]) => [k, Array.from(s)]));
   }, [fx]);
+
+  const subtitleConfig = useMemo(
+    () => normalizeEffectsSubtitleConfig(fx?.subtitleConfig),
+    [fx?.subtitleConfig]
+  );
+
+  const isTranscribingBaseItem = useMemo(() => {
+    const targetID = fx?.selectedItemID ?? fx?.items[0]?.id ?? null;
+    if (!targetID || !snapshot?.taskQueue) return false;
+    return snapshot.taskQueue.some(
+      (j) =>
+        j.payload.kind === 'transcribeEffectsSubtitles' && j.payload.itemID === targetID
+    );
+  }, [fx?.selectedItemID, fx?.items, snapshot?.taskQueue]);
 
   const baseItem = useMemo(() => {
     if (!fx) return null;
@@ -282,8 +362,10 @@ export const EffectsWorkbench: React.FC = () => {
 
   const selectedLayerRaw = useMemo(() => {
     if (!fx || !fx.selectedLayerID) return null;
-    return layers.find((l) => l.id === fx.selectedLayerID) ?? null;
-  }, [fx, layers]);
+    const found = layers.find((l) => l.id === fx.selectedLayerID) ?? null;
+    if (!found || !isLayerVisibleOnVideo(found, baseItem)) return null;
+    return found;
+  }, [fx, layers, baseItem]);
 
   const selectedLayer = useMemo(() => {
     if (!selectedLayerRaw) return null;
@@ -295,19 +377,58 @@ export const EffectsWorkbench: React.FC = () => {
     [baseItem]
   );
 
-  // Clamp selected segment index & playhead when switching videos
+  // Clamp selected segment index, playhead & subtitle cue selection when switching videos or editing cuts/cues
   useEffect(() => {
-    if (!baseItem) return;
+    if (!baseItem) {
+      setSelectedSubtitleCueID(null);
+      return;
+    }
+    if (
+      selectedSubtitleCueID &&
+      !(baseItem.subtitleCues ?? []).some((c) => c.id === selectedSubtitleCueID)
+    ) {
+      setSelectedSubtitleCueID(null);
+    }
     const segs = getEffectiveVideoSegments(baseItem);
     if (selectedSegmentIdx >= segs.length) {
       setSelectedSegmentIdx(Math.max(0, segs.length - 1));
     }
-    const dur = getEffectiveVideoDuration(baseItem);
-    if (effectsRuntime.playhead > dur) {
-      setEffectsRuntime({ playhead: Math.max(0, Number((dur - 0.05).toFixed(2))), isPlaying: false });
+    const curPlayhead = useStudioStore.getState().effectsRuntime.playhead;
+    if (curPlayhead > baseDuration) {
+      setEffectsRuntime({ playhead: Math.max(0, Number((baseDuration - 0.05).toFixed(2))), isPlaying: false });
       setSeekSignal((n) => n + 1);
     }
-  }, [baseItem?.id, baseItem?.segments?.length]);
+  }, [baseItem?.id, baseItem?.segments?.length, baseItem?.subtitleCues, baseDuration, selectedSubtitleCueID, selectedSegmentIdx, setEffectsRuntime]);
+
+  const togglePlayback = useCallback(() => {
+    if (!baseItem) return;
+    const rt = useStudioStore.getState().effectsRuntime;
+    if (rt.isPlaying) {
+      setEffectsRuntime({ isPlaying: false });
+      return;
+    }
+    if (rt.playhead >= baseDuration - 0.08) {
+      setEffectsRuntime({ playhead: 0, isPlaying: true });
+      setSeekSignal((n) => n + 1);
+    } else {
+      setEffectsRuntime({ isPlaying: true });
+    }
+  }, [baseItem, baseDuration, setEffectsRuntime]);
+
+  const pauseIfPlaying = useCallback(() => {
+    if (useStudioStore.getState().effectsRuntime.isPlaying) {
+      setEffectsRuntime({ isPlaying: false });
+    }
+  }, [setEffectsRuntime]);
+
+  const seekTo = useCallback(
+    (t: number) => {
+      const clamped = Math.max(0, Math.min(baseDuration, Number(t.toFixed(2))));
+      setEffectsRuntime({ playhead: clamped });
+      setSeekSignal((n) => n + 1);
+    },
+    [baseDuration, setEffectsRuntime]
+  );
 
   const handleCopyLayer = useCallback(
     (layerID: string) => {
@@ -319,7 +440,7 @@ export const EffectsWorkbench: React.FC = () => {
       setEffectsLayerClipboard(snapshotLayer);
       void runStudioAction(() =>
         window.dramacut.setStatusMessage(
-          `已复制特效轨道「${snapshotLayer.name}」，移动播放头按 ${shortcutPrefix}V 或点击「粘贴」即可粘贴。`
+          `已复制特效「${snapshotLayer.name}」，移动播放头按 ${shortcutPrefix}V 或点击「粘贴」将在同一轨道粘贴。`
         )
       );
     },
@@ -331,40 +452,82 @@ export const EffectsWorkbench: React.FC = () => {
     const now = Date.now();
     if (now - lastPasteAtRef.current < 80) return;
     lastPasteAtRef.current = now;
+    const curPlayhead = useStudioStore.getState().effectsRuntime.playhead;
     void runStudioAction(() =>
       window.dramacut.pasteEffectsLayer(effectsLayerClipboard, {
-        pasteAtTime: Number(effectsRuntime.playhead.toFixed(2))
+        pasteAtTime: Number(curPlayhead.toFixed(2)),
+        placement: 'sameTrack'
       })
     );
-  }, [effectsLayerClipboard, effectsRuntime.playhead]);
+  }, [effectsLayerClipboard]);
 
   const handleDuplicateLayer = useCallback((layerID: string) => {
     void runStudioAction(() => window.dramacut.duplicateEffectsLayer(layerID));
   }, []);
 
-  const handleSplitLayer = useCallback(
-    (layerID: string) => {
-      void runStudioAction(() =>
-        window.dramacut.splitEffectsLayerAt(layerID, Number(effectsRuntime.playhead.toFixed(2)))
-      );
-    },
-    [effectsRuntime.playhead]
+  const handleDuplicateLayerNewTrack = useCallback((layerID: string) => {
+    void runStudioAction(() =>
+      window.dramacut.duplicateEffectsLayer(layerID, { newTrack: true })
+    );
+  }, []);
+
+  const handleDetachLayerToNewTrack = useCallback((layerID: string) => {
+    void runStudioAction(() => window.dramacut.detachEffectsLayerToNewTrack(layerID));
+  }, []);
+
+  const handleSplitLayer = useCallback((layerID: string) => {
+    const curPlayhead = useStudioStore.getState().effectsRuntime.playhead;
+    void runStudioAction(() =>
+      window.dramacut.splitEffectsLayerAt(layerID, Number(curPlayhead.toFixed(2)))
+    );
+  }, []);
+
+  const hasAnyLocalModal = Boolean(
+    effectsModal || showPoolTagManager || tagEditorTarget || missingFontConfirm
   );
 
   // Keyboard & clipboard shortcuts: Escape, Space, B (split main), S (split layer), Cmd/Ctrl+C/V/D
   useEffect(() => {
+    const nonTextInputTypes = new Set([
+      'range',
+      'checkbox',
+      'radio',
+      'color',
+      'button',
+      'submit',
+      'reset'
+    ]);
     const isEditableTarget = (target: EventTarget | null): boolean => {
       const el = target as HTMLElement | null;
+      if (!el) return false;
+      if (el.isContentEditable || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') {
+        return true;
+      }
+      if (el.tagName === 'INPUT') {
+        const type = ((el as HTMLInputElement).type || 'text').toLowerCase();
+        return !nonTextInputTypes.has(type);
+      }
+      return false;
+    };
+
+    const isAnyModalOpen = (): boolean => {
+      if (hasAnyLocalModal) return true;
+      const s = useStudioStore.getState();
       return Boolean(
-        el &&
-          (el.tagName === 'INPUT' ||
-            el.tagName === 'TEXTAREA' ||
-            el.tagName === 'SELECT' ||
-            el.isContentEditable)
+        s.showSettingsModal ||
+          s.showNewProjectModal ||
+          s.renameProjectTarget ||
+          s.showAnalysisModal ||
+          s.showBatchExportModal ||
+          s.trimTarget ||
+          s.exportPlayerRecord ||
+          s.snapshot?.pendingImportConflict ||
+          s.snapshot?.issue
       );
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isAnyModalOpen()) return;
       if (e.key === 'Escape' && drawMaskMode) {
         setDrawMaskMode(false);
         return;
@@ -389,17 +552,43 @@ export const EffectsWorkbench: React.FC = () => {
         handleDuplicateLayer(selectedLayerRaw.id);
         return;
       }
-      if (e.code === 'Space' && baseItem) {
+      if (e.code === 'Space' && !mod && !e.altKey && baseItem) {
         e.preventDefault();
-        setEffectsRuntime({ isPlaying: !effectsRuntime.isPlaying });
-      } else if ((e.key === 'b' || e.key === 'B') && !mod && baseItem) {
+        togglePlayback();
+      } else if (
+        (e.key === 'ArrowLeft' || e.key === 'ArrowRight') &&
+        !mod &&
+        !e.altKey &&
+        baseItem &&
+        (e.target as HTMLElement | null)?.tagName !== 'INPUT'
+      ) {
         e.preventDefault();
+        pauseIfPlaying();
+        const curPlayhead = useStudioStore.getState().effectsRuntime.playhead;
+        const step = e.shiftKey ? 1.0 : 0.04;
+        const delta = e.key === 'ArrowRight' ? step : -step;
+        seekTo(curPlayhead + delta);
+      } else if (
+        (e.key === 'Home' || e.key === 'End') &&
+        !mod &&
+        !e.altKey &&
+        !e.shiftKey &&
+        baseItem &&
+        (e.target as HTMLElement | null)?.tagName !== 'INPUT'
+      ) {
+        e.preventDefault();
+        pauseIfPlaying();
+        seekTo(e.key === 'Home' ? 0 : baseDuration);
+      } else if ((e.key === 'b' || e.key === 'B') && !mod && !e.altKey && baseItem) {
+        e.preventDefault();
+        const curPlayhead = useStudioStore.getState().effectsRuntime.playhead;
         void runStudioAction(() =>
-          window.dramacut.splitEffectsVideoAt(baseItem.id, effectsRuntime.playhead)
+          window.dramacut.splitEffectsVideoAt(baseItem.id, curPlayhead)
         );
       } else if (
         (e.key === 's' || e.key === 'S') &&
         !mod &&
+        !e.altKey &&
         baseItem &&
         selectedLayerRaw &&
         !selectedLayerRaw.locked
@@ -410,6 +599,7 @@ export const EffectsWorkbench: React.FC = () => {
     };
 
     const onCopy = (e: ClipboardEvent) => {
+      if (isAnyModalOpen()) return;
       if (isEditableTarget(e.target) || isEditableTarget(document.activeElement)) return;
       if (window.getSelection()?.toString()) return;
       if (!selectedLayerRaw) return;
@@ -418,6 +608,7 @@ export const EffectsWorkbench: React.FC = () => {
     };
 
     const onPaste = (e: ClipboardEvent) => {
+      if (isAnyModalOpen()) return;
       if (isEditableTarget(e.target) || isEditableTarget(document.activeElement)) return;
       if (!effectsLayerClipboard) return;
       e.preventDefault();
@@ -434,10 +625,12 @@ export const EffectsWorkbench: React.FC = () => {
     };
   }, [
     baseItem,
+    baseDuration,
     drawMaskMode,
-    effectsRuntime.isPlaying,
-    effectsRuntime.playhead,
-    setEffectsRuntime,
+    hasAnyLocalModal,
+    togglePlayback,
+    pauseIfPlaying,
+    seekTo,
     selectedLayerRaw,
     effectsLayerClipboard,
     handleCopyLayer,
@@ -495,6 +688,22 @@ export const EffectsWorkbench: React.FC = () => {
     });
   }, [enrichedLibraryAssets, selectedTag, poolSearch]);
 
+  // Slot choices combining Stitch Workbench slots + current video's slotSpans
+  const availableSlotNames = useMemo(() => {
+    const set = new Set<string>(['整条视频']);
+    if (project?.stitch.slots) {
+      for (const sl of project.stitch.slots) {
+        if (sl.name.trim()) set.add(sl.name.trim());
+      }
+    }
+    if (baseItem?.slotSpans) {
+      for (const sp of baseItem.slotSpans) {
+        if (sp.name.trim()) set.add(sp.name.trim());
+      }
+    }
+    return Array.from(set);
+  }, [project?.stitch.slots, baseItem]);
+
   if (!project || !snapshot || !fx) return null;
 
   const checkedItems = fx.items.filter((i) => i.selectedForBatch);
@@ -503,22 +712,9 @@ export const EffectsWorkbench: React.FC = () => {
     baseItem?.layerOverrides && Object.keys(baseItem.layerOverrides).length > 0
   );
 
-  // Slot choices combining Stitch Workbench slots + current video's slotSpans
-  const availableSlotNames = useMemo(() => {
-    const set = new Set<string>(['整条视频']);
-    for (const sl of project.stitch.slots) {
-      if (sl.name.trim()) set.add(sl.name.trim());
-    }
-    if (baseItem?.slotSpans) {
-      for (const sp of baseItem.slotSpans) {
-        if (sp.name.trim()) set.add(sp.name.trim());
-      }
-    }
-    return Array.from(set);
-  }, [project.stitch.slots, baseItem]);
-
   const commitLayerPatch = (layerID: string, patch: EffectsLayerOverride) => {
-    if (editScopeMode === 'videoOnly' && baseItem) {
+    const raw = layers.find((l) => l.id === layerID);
+    if (editScopeMode === 'videoOnly' && baseItem && raw?.scope !== 'videoOnly') {
       void runStudioAction(() =>
         window.dramacut.updateEffectsLayerForVideo(baseItem.id, layerID, patch)
       );
@@ -537,10 +733,93 @@ export const EffectsWorkbench: React.FC = () => {
     commitLayerPatch(layer.id, patch);
   };
 
-  const seekTo = (t: number) => {
-    const clamped = Math.max(0, Math.min(baseDuration, t));
-    setEffectsRuntime({ playhead: clamped });
-    setSeekSignal((n) => n + 1);
+  const selectedSubtitleCue =
+    baseItem?.subtitleCues?.find((c) => c.id === selectedSubtitleCueID) ?? null;
+
+  const handleSelectSubtitleCue = (cueID: string | null, seekToCue = false) => {
+    setSelectedSubtitleCueID(cueID);
+    setInspectSubtitleMode(true);
+    if (fx.selectedLayerID) {
+      void runStudioAction(() => window.dramacut.selectEffectsLayer(null));
+    }
+    if (seekToCue && cueID && baseItem?.subtitleCues) {
+      const target = baseItem.subtitleCues.find((c) => c.id === cueID);
+      if (target) {
+        const jumpT = Math.min(target.end - 0.04, target.start + Math.min(0.15, (target.end - target.start) * 0.2));
+        seekTo(Math.max(target.start, jumpT));
+      }
+    }
+  };
+
+  const handleAddSubtitleCue = async (options: { start: number; coverOriginal: boolean }) => {
+    if (!baseItem) return;
+    try {
+      const res = await window.dramacut.addEffectsSubtitleCue(baseItem.id, {
+        start: options.start,
+        coverOriginal: options.coverOriginal
+      });
+      if (res?.snapshot) {
+        useStudioStore.getState().setSnapshot(res.snapshot);
+      }
+      if (res?.createdCueID) {
+        setSelectedSubtitleCueID(res.createdCueID);
+        setInspectSubtitleMode(true);
+        setLeftTab('subtitles');
+        if (fx.selectedLayerID) {
+          void runStudioAction(() => window.dramacut.selectEffectsLayer(null));
+        }
+      }
+    } catch (err) {
+      const errSnap = await window.dramacut.setStatusMessage(formatIPCError(err)).catch(() => null);
+      if (errSnap) useStudioStore.getState().setSnapshot(errSnap);
+    }
+  };
+
+  const handleImportSRT = async () => {
+    if (!baseItem) return;
+    try {
+      const picked = await window.dramacut.pickFilesOrFolders({
+        title: '选择 SRT 字幕文件',
+        multiple: false,
+        directories: false,
+        filters: [{ name: 'SRT 字幕', extensions: ['srt'] }]
+      });
+      if (picked.length === 0) return;
+      const snap = await runStudioAction(() =>
+        window.dramacut.importSRTToEffectsVideo(baseItem.id, picked[0], subtitleConfig.workMode)
+      );
+      if (snap) {
+        setSelectedSubtitleCueID(null);
+        setLeftTab('subtitles');
+        setInspectSubtitleMode(true);
+      }
+    } catch (err) {
+      const errSnap = await window.dramacut.setStatusMessage(formatIPCError(err)).catch(() => null);
+      if (errSnap) useStudioStore.getState().setSnapshot(errSnap);
+    }
+  };
+
+  const handleExportSRT = async () => {
+    if (!baseItem) return;
+    try {
+      const exportRoot =
+        snapshot.displaySettings.exportFolderPath || snapshot.defaultExportFolderPath;
+      const defaultDir = getModuleExportDirPreview(exportRoot, project.name, 'effects');
+      const dest = await window.dramacut.pickSavePath(`${baseItem.name}.srt`, defaultDir);
+      if (!dest) return;
+      const onlyEnabled = subtitleConfig.workMode === 'patchSelected';
+      await runStudioAction(() =>
+        window.dramacut.exportEffectsVideoSRT(
+          baseItem.id,
+          dest,
+          subtitleConfig.displayMode,
+          onlyEnabled
+        )
+      );
+    } catch (err) {
+      const errSnap = await window.dramacut.setStatusMessage(formatIPCError(err)).catch(() => null);
+      if (errSnap) useStudioStore.getState().setSnapshot(errSnap);
+    }
   };
 
   const startEffectDrag = (e: React.DragEvent, payload: EffectsDragPayload) => {
@@ -636,10 +915,19 @@ export const EffectsWorkbench: React.FC = () => {
     playbackRate?: number
   ) => {
     try {
+      if (auditionAudioRef.current) {
+        try {
+          auditionAudioRef.current.pause();
+        } catch {
+          // ignore
+        }
+        auditionAudioRef.current = null;
+      }
       const filePath = await window.dramacut.auditionEffectsSFX(slot, {
         ...fx.config,
         soundPack: pack
       });
+      if (!mountedRef.current || !filePath) return;
       const audio = new Audio(toMediaURL(filePath));
       audio.volume = 0.85;
       try {
@@ -647,6 +935,10 @@ export const EffectsWorkbench: React.FC = () => {
       } catch {
         // ignore
       }
+      auditionAudioRef.current = audio;
+      audio.onended = () => {
+        if (auditionAudioRef.current === audio) auditionAudioRef.current = null;
+      };
       await audio.play();
     } catch {
       // ignore
@@ -687,14 +979,14 @@ export const EffectsWorkbench: React.FC = () => {
             overflow: 'hidden'
           }}
         >
-          {/* Left Primary Tab Bar (视频 ↔ 特效池 对调后：视频首位，特效池次位，模板末位) */}
+          {/* Left Primary Tab Bar (视频首位，特效池次位，字幕第三位，模板末位) */}
           <div
             style={{
               padding: '7px 8px',
               borderBottom: '1px solid var(--border)',
               background: 'var(--surface)',
               display: 'grid',
-              gridTemplateColumns: '1.1fr 1fr 0.9fr',
+              gridTemplateColumns: '1.15fr 0.92fr 0.95fr 0.92fr',
               gap: 4
             }}
           >
@@ -713,6 +1005,17 @@ export const EffectsWorkbench: React.FC = () => {
               特效池
             </button>
             <button
+              className={`dc-btn dc-btn-xs ${leftTab === 'subtitles' ? 'dc-btn-primary' : ''}`}
+              onClick={() => {
+                setLeftTab('subtitles');
+                setInspectSubtitleMode(true);
+              }}
+              title="无字幕加字幕 / 有字幕局部遮盖改字"
+            >
+              <Subtitles size={11} />
+              字幕{(baseItem?.subtitleCues?.length ?? 0) > 0 ? `(${baseItem!.subtitleCues!.length})` : ''}
+            </button>
+            <button
               className={`dc-btn dc-btn-xs ${leftTab === 'templates' ? 'dc-btn-primary' : ''}`}
               onClick={() => setLeftTab('templates')}
             >
@@ -727,7 +1030,7 @@ export const EffectsWorkbench: React.FC = () => {
               {/* Search + Quick Actions */}
               <div style={{ padding: '7px 8px', borderBottom: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 6 }}>
                 <div style={{ display: 'flex', gap: 4 }}>
-                  <div style={{ position: 'relative', flex: 1 }}>
+                  <div style={{ position: 'relative', flex: 1, minWidth: 0 }}>
                     <Search
                       size={12}
                       style={{
@@ -765,15 +1068,22 @@ export const EffectsWorkbench: React.FC = () => {
                     className="dc-btn dc-btn-xs"
                     title="从本地导入特效视频/图片/音效直接加为图层"
                     onClick={async () => {
-                      const paths = await window.dramacut.pickFilesOrFolders({
-                        title: '选择本地特效素材（视频/图片/音效）',
-                        multiple: true,
-                        directories: false
-                      });
-                      if (paths.length > 0) {
-                        await runStudioAction(() =>
-                          window.dramacut.addEffectsLayerFromLocalPaths(paths, effectsRuntime.playhead)
-                        );
+                      try {
+                        const paths = await window.dramacut.pickFilesOrFolders({
+                          title: '选择本地特效素材（视频/图片/音效）',
+                          multiple: true,
+                          directories: false
+                        });
+                        if (paths.length > 0) {
+                          await runStudioAction(() =>
+                            window.dramacut.addEffectsLayerFromLocalPaths(paths, effectsRuntime.playhead)
+                          );
+                        }
+                      } catch (err) {
+                        const errSnap = await window.dramacut
+                          .setStatusMessage(formatIPCError(err))
+                          .catch(() => null);
+                        if (errSnap) useStudioStore.getState().setSnapshot(errSnap);
                       }
                     }}
                   >
@@ -790,7 +1100,18 @@ export const EffectsWorkbench: React.FC = () => {
                 </div>
 
                 {/* Built-in First-Class Components Strip (支持点击按预设添加，或拖拽到画布/时间轴) */}
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 4 }}>
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns:
+                      sideWidths.left >= 780
+                        ? 'repeat(6, minmax(0, 1fr))'
+                        : sideWidths.left >= 420
+                          ? 'repeat(3, minmax(0, 1fr))'
+                          : 'repeat(2, minmax(0, 1fr))',
+                    gap: 4
+                  }}
+                >
                   <button
                     draggable
                     onDragStart={(e) =>
@@ -807,9 +1128,10 @@ export const EffectsWorkbench: React.FC = () => {
                     className="dc-btn dc-btn-xs"
                     style={{
                       justifyContent: 'space-between',
+                      minWidth: 0,
                       cursor: 'grab',
-                      borderColor: 'color-mix(in srgb, #FFE047 50%, transparent)',
-                      color: '#FDE047'
+                      borderColor: 'color-mix(in srgb, var(--warning) 48%, transparent)',
+                      color: 'var(--warning)'
                     }}
                     onClick={() =>
                       void runStudioAction(() =>
@@ -820,11 +1142,11 @@ export const EffectsWorkbench: React.FC = () => {
                       )
                     }
                   >
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                      <Type size={11} />
-                      添加标题文字
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
+                      <Type size={11} style={{ flexShrink: 0 }} />
+                      <span className="truncate">添加标题文字</span>
                     </span>
-                    <GripVertical size={10} style={{ opacity: 0.5 }} />
+                    <GripVertical size={10} style={{ opacity: 0.5, flexShrink: 0 }} />
                   </button>
                   <button
                     draggable
@@ -842,6 +1164,7 @@ export const EffectsWorkbench: React.FC = () => {
                     className="dc-btn dc-btn-xs"
                     style={{
                       justifyContent: 'space-between',
+                      minWidth: 0,
                       cursor: 'grab',
                       borderColor: 'color-mix(in srgb, var(--processing) 40%, transparent)'
                     }}
@@ -853,11 +1176,11 @@ export const EffectsWorkbench: React.FC = () => {
                       )
                     }
                   >
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                      <Type size={11} color="var(--processing)" />
-                      免责声明文字
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
+                      <Type size={11} color="var(--processing)" style={{ flexShrink: 0 }} />
+                      <span className="truncate">免责声明文字</span>
                     </span>
-                    <GripVertical size={10} style={{ opacity: 0.45 }} />
+                    <GripVertical size={10} style={{ opacity: 0.45, flexShrink: 0 }} />
                   </button>
                   <button
                     draggable
@@ -874,6 +1197,7 @@ export const EffectsWorkbench: React.FC = () => {
                     className="dc-btn dc-btn-xs"
                     style={{
                       justifyContent: 'space-between',
+                      minWidth: 0,
                       cursor: 'grab',
                       borderColor: 'color-mix(in srgb, var(--accent) 40%, transparent)'
                     }}
@@ -885,11 +1209,11 @@ export const EffectsWorkbench: React.FC = () => {
                       )
                     }
                   >
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                      <Sparkles size={11} color="var(--accent)" />
-                      银行到账通知
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
+                      <Sparkles size={11} color="var(--accent)" style={{ flexShrink: 0 }} />
+                      <span className="truncate">银行到账通知</span>
                     </span>
-                    <GripVertical size={10} style={{ opacity: 0.45 }} />
+                    <GripVertical size={10} style={{ opacity: 0.45, flexShrink: 0 }} />
                   </button>
                   <button
                     draggable
@@ -906,9 +1230,10 @@ export const EffectsWorkbench: React.FC = () => {
                     className="dc-btn dc-btn-xs"
                     style={{
                       justifyContent: 'space-between',
+                      minWidth: 0,
                       cursor: 'grab',
                       borderColor: 'rgba(168, 85, 247, 0.45)',
-                      color: '#C084FC'
+                      color: isDark ? '#C084FC' : '#7E22CE'
                     }}
                     onClick={() =>
                       void runStudioAction(() =>
@@ -919,11 +1244,11 @@ export const EffectsWorkbench: React.FC = () => {
                       )
                     }
                   >
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                      <ShieldAlert size={11} />
-                      隐私打码遮罩
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
+                      <ShieldAlert size={11} style={{ flexShrink: 0 }} />
+                      <span className="truncate">隐私打码遮罩</span>
                     </span>
-                    <GripVertical size={10} style={{ opacity: 0.5 }} />
+                    <GripVertical size={10} style={{ opacity: 0.5, flexShrink: 0 }} />
                   </button>
                   <button
                     draggable
@@ -940,9 +1265,10 @@ export const EffectsWorkbench: React.FC = () => {
                     className="dc-btn dc-btn-xs"
                     style={{
                       justifyContent: 'space-between',
+                      minWidth: 0,
                       cursor: 'grab',
                       borderColor: 'rgba(236, 72, 153, 0.4)',
-                      color: '#F472B6'
+                      color: isDark ? '#F472B6' : '#BE185D'
                     }}
                     onClick={() =>
                       void runStudioAction(() =>
@@ -953,26 +1279,27 @@ export const EffectsWorkbench: React.FC = () => {
                       )
                     }
                   >
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                      <Music size={11} />
-                      到账叮咚音效
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
+                      <Music size={11} style={{ flexShrink: 0 }} />
+                      <span className="truncate">到账叮咚音效</span>
                     </span>
-                    <GripVertical size={10} style={{ opacity: 0.5 }} />
+                    <GripVertical size={10} style={{ opacity: 0.5, flexShrink: 0 }} />
                   </button>
                   <button
                     title="导入/管理自定义商用字体（存放在 幕剪素材库/字体，随素材库共享）"
                     className="dc-btn dc-btn-xs"
                     style={{
                       justifyContent: 'space-between',
+                      minWidth: 0,
                       borderColor: 'color-mix(in srgb, var(--accent) 35%, var(--border))'
                     }}
                     onClick={() => setEffectsModal('fontManager')}
                   >
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                      <Type size={11} color="var(--accent)" />
-                      字体库管理
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
+                      <Type size={11} color="var(--accent)" style={{ flexShrink: 0 }} />
+                      <span className="truncate">字体库管理</span>
                     </span>
-                    <span className="mono" style={{ fontSize: 10, color: 'var(--text-tertiary)' }}>
+                    <span className="mono" style={{ fontSize: 10, color: 'var(--text-tertiary)', flexShrink: 0 }}>
                       {effectsFonts.length}
                     </span>
                   </button>
@@ -1067,7 +1394,13 @@ export const EffectsWorkbench: React.FC = () => {
                     </button>
                   </div>
                 ) : (
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                  <div
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: 'repeat(auto-fill, minmax(132px, 1fr))',
+                      gap: 6
+                    }}
+                  >
                     {filteredPoolAssets.map((entry) => {
                       const anchorShort =
                         entry.file.kind === 'audio'
@@ -1099,6 +1432,7 @@ export const EffectsWorkbench: React.FC = () => {
                           onDragEnd={() => setDraggingEffect(null)}
                           title="拖到中央 9:16 画布自定义落点，或拖到底部时间轴指定入画时刻；也可点击「+ 添加」按预设位置落位"
                           style={{
+                            minWidth: 0,
                             borderRadius: 8,
                             background: 'var(--card)',
                             border: isBeingDragged
@@ -1254,13 +1588,20 @@ export const EffectsWorkbench: React.FC = () => {
                 <button
                   className="dc-btn dc-btn-primary dc-btn-xs"
                   onClick={async () => {
-                    const paths = await window.dramacut.pickFilesOrFolders({
-                      title: '选择待加特效的视频（支持多选或文件夹）',
-                      multiple: true,
-                      directories: true
-                    });
-                    if (paths.length > 0) {
-                      await runStudioAction(() => window.dramacut.importPathsToEffects(paths));
+                    try {
+                      const paths = await window.dramacut.pickFilesOrFolders({
+                        title: '选择待加特效的视频（支持多选或文件夹）',
+                        multiple: true,
+                        directories: true
+                      });
+                      if (paths.length > 0) {
+                        await runStudioAction(() => window.dramacut.importPathsToEffects(paths));
+                      }
+                    } catch (err) {
+                      const errSnap = await window.dramacut
+                        .setStatusMessage(formatIPCError(err))
+                        .catch(() => null);
+                      if (errSnap) useStudioStore.getState().setSnapshot(errSnap);
                     }
                   }}
                 >
@@ -1310,6 +1651,10 @@ export const EffectsWorkbench: React.FC = () => {
                     );
                     const hasCuts = hasCustomVideoCuts(item);
                     const hasSlots = Boolean(item.slotSpans && item.slotSpans.length > 0);
+                    const subCount = item.subtitleCues?.length ?? 0;
+                    const patchCount = (item.subtitleCues ?? []).filter(
+                      (c) => c.enabled && c.coverOriginal
+                    ).length;
 
                     return (
                       <div
@@ -1366,6 +1711,11 @@ export const EffectsWorkbench: React.FC = () => {
                             )}
                             {hasOv && <span style={{ color: 'var(--warning)' }}>· 已微调</span>}
                             {hasCuts && <span style={{ color: 'var(--processing)' }}>· 已剪辑</span>}
+                            {patchCount > 0 ? (
+                              <span style={{ color: '#C084FC' }}>· 改字({patchCount})</span>
+                            ) : subCount > 0 ? (
+                              <span style={{ color: '#22D3EE' }}>· 字幕({subCount})</span>
+                            ) : null}
                           </div>
                         </div>
                         <button
@@ -1453,6 +1803,67 @@ export const EffectsWorkbench: React.FC = () => {
               </div>
             </div>
           )}
+
+          {/* TAB: Subtitle Track & Partial Subtitle Patching */}
+          {leftTab === 'subtitles' && (
+            <EffectsSubtitleLeftPanel
+              baseItem={baseItem}
+              subtitleConfig={subtitleConfig}
+              selectedCueID={selectedSubtitleCueID}
+              playhead={effectsRuntime.playhead}
+              isTranscribing={isTranscribingBaseItem}
+              voiceProviderLabel={snapshot.voiceSettings.provider}
+              onSelectCue={handleSelectSubtitleCue}
+              onOpenInspector={() => {
+                setInspectSubtitleMode(true);
+                if (fx.selectedLayerID) {
+                  void runStudioAction(() => window.dramacut.selectEffectsLayer(null));
+                }
+              }}
+              onUpdateConfig={(patch) =>
+                void runStudioAction(() => window.dramacut.updateEffectsSubtitleConfig(patch))
+              }
+              onSwitchWorkMode={(mode: SubtitleWorkMode) => {
+                if (!baseItem) return;
+                void runStudioAction(() =>
+                  window.dramacut.setEffectsSubtitleWorkMode(baseItem.id, mode, true)
+                );
+              }}
+              onAddCue={(opts) => void handleAddSubtitleCue(opts)}
+              onUpdateCue={(cueID, patch) => {
+                if (!baseItem) return;
+                void runStudioAction(() =>
+                  window.dramacut.updateEffectsSubtitleCue(baseItem.id, cueID, patch)
+                );
+              }}
+              onDeleteCue={(cueID) => {
+                if (!baseItem) return;
+                if (selectedSubtitleCueID === cueID) setSelectedSubtitleCueID(null);
+                void runStudioAction(() =>
+                  window.dramacut.deleteEffectsSubtitleCue(baseItem.id, cueID)
+                );
+              }}
+              onSplitCue={(cueID, splitTime) => {
+                if (!baseItem) return;
+                void runStudioAction(() =>
+                  window.dramacut.splitEffectsSubtitleCueAt(baseItem.id, cueID, splitTime)
+                );
+              }}
+              onClearCues={() => {
+                if (!baseItem) return;
+                setSelectedSubtitleCueID(null);
+                void runStudioAction(() => window.dramacut.clearEffectsSubtitleCues(baseItem.id));
+              }}
+              onTranscribeAI={(mode) => {
+                if (!baseItem) return;
+                void runStudioAction(() =>
+                  window.dramacut.enqueueTranscribeEffectsSubtitles(baseItem.id, mode)
+                );
+              }}
+              onImportSRT={() => void handleImportSRT()}
+              onExportSRT={() => void handleExportSRT()}
+            />
+          )}
         </div>
 
         <VerticalSplitHandle
@@ -1468,7 +1879,7 @@ export const EffectsWorkbench: React.FC = () => {
               startWidth: dragAnchorRef.current.left,
               otherSideWidth: dragAnchorRef.current.right,
               delta: dx,
-              minWidth: 270,
+              minWidth: EFFECTS_MIN_LEFT_W,
               totalWidth: totalBodyW,
               minCenterWidth: minCenterW
             });
@@ -1476,13 +1887,13 @@ export const EffectsWorkbench: React.FC = () => {
             setLeftW(next);
           }}
           onDragEnd={() => {
-            saveSplitNum('effectsV2LeftWidth', latestSplitRef.current.left);
-            saveSplitNum('effectsV2RightWidth', latestSplitRef.current.right);
+            saveSplitNum(EFFECTS_LEFT_SPLIT_KEY, latestSplitRef.current.left);
+            saveSplitNum(EFFECTS_RIGHT_SPLIT_KEY, latestSplitRef.current.right);
           }}
           onReset={() => {
-            setLeftW(336);
-            latestSplitRef.current.left = 336;
-            saveSplitNum('effectsV2LeftWidth', 336);
+            setLeftW(null);
+            latestSplitRef.current.left = defaultSides.left;
+            clearSplitNum(EFFECTS_LEFT_SPLIT_KEY);
           }}
         />
 
@@ -1493,127 +1904,180 @@ export const EffectsWorkbench: React.FC = () => {
             minWidth: minCenterW,
             display: 'flex',
             flexDirection: 'column',
-            padding: '8px 10px',
+            padding: '8px 8px',
             gap: 7,
             background: 'var(--window-bg)',
             overflow: 'hidden'
           }}
         >
-          {/* Stage Top Bar */}
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: 1 }}>
-              {fx.items.length > 0 ? (
-                <select
-                  className="dc-select"
-                  style={{ maxWidth: 200, fontSize: 11.5, padding: '3px 6px' }}
-                  value={baseItem?.id ?? ''}
-                  onChange={(e) =>
-                    void runStudioAction(() => window.dramacut.selectEffectsItem(e.target.value))
-                  }
-                >
-                  {fx.items.map((it, idx) => (
-                    <option key={it.id} value={it.id}>
-                      [{idx + 1}/{fx.items.length}] {it.name}
-                    </option>
-                  ))}
-                </select>
-              ) : (
-                <span style={{ fontSize: 12, color: 'var(--text-tertiary)' }}>待导入视频</span>
-              )}
-
-              {/* Global Template vs Per-Video Override Switch */}
+          {/* Stage Top Bar (Adaptive 1-row when wide, crisp non-overlapping 2-row when compact) */}
+          {(() => {
+            const isWideStageHeader = currentCenterW >= (baseHasOverride && baseItem ? 660 : 600);
+            const toolBtnStyle: React.CSSProperties = {
+              padding: '3px 6px',
+              flex: isWideStageHeader ? '0 0 auto' : '1 0 auto'
+            };
+            return (
               <div
                 style={{
-                  display: 'inline-flex',
-                  borderRadius: 6,
+                  display: 'flex',
+                  flexDirection: isWideStageHeader ? 'row' : 'column',
+                  alignItems: isWideStageHeader ? 'center' : 'stretch',
+                  justifyContent: isWideStageHeader ? 'space-between' : 'flex-start',
+                  flexWrap: isWideStageHeader ? 'wrap' : 'nowrap',
+                  gap: isWideStageHeader ? 6 : 5,
+                  padding: '5px 7px',
+                  borderRadius: 7,
+                  background: 'var(--surface)',
                   border: '1px solid var(--border)',
-                  overflow: 'hidden',
                   flexShrink: 0
                 }}
               >
-                <button
-                  onClick={() => setEditScopeMode('template')}
+                <div
                   style={{
-                    padding: '2px 7px',
-                    fontSize: 10.5,
-                    background: editScopeMode === 'template' ? 'var(--accent)' : 'var(--card)',
-                    color: editScopeMode === 'template' ? 'var(--accent-contrast)' : 'var(--text-secondary)',
-                    fontWeight: editScopeMode === 'template' ? 600 : 400
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    minWidth: 0,
+                    flex: isWideStageHeader ? '1 1 250px' : '0 1 auto',
+                    flexWrap: 'wrap'
                   }}
                 >
-                  全局模板
-                </button>
-                <button
-                  onClick={() => setEditScopeMode('videoOnly')}
+                  {fx.items.length > 0 ? (
+                    <select
+                      className="dc-select"
+                      style={{
+                        flex: '1 1 110px',
+                        minWidth: 0,
+                        maxWidth: isWideStageHeader ? 220 : '100%',
+                        fontSize: 11.5,
+                        padding: '3px 6px'
+                      }}
+                      value={baseItem?.id ?? ''}
+                      onChange={(e) =>
+                        void runStudioAction(() => window.dramacut.selectEffectsItem(e.target.value))
+                      }
+                    >
+                      {fx.items.map((it, idx) => (
+                        <option key={it.id} value={it.id}>
+                          [{idx + 1}/{fx.items.length}] {it.name}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <span style={{ fontSize: 12, color: 'var(--text-tertiary)', flex: '1 1 80px', minWidth: 0 }}>
+                      待导入视频
+                    </span>
+                  )}
+
+                  {/* Global Template vs Per-Video Override Switch */}
+                  <div
+                    style={{
+                      display: 'inline-flex',
+                      borderRadius: 6,
+                      border: '1px solid var(--border)',
+                      overflow: 'hidden',
+                      flexShrink: 0
+                    }}
+                  >
+                    <button
+                      onClick={() => setEditScopeMode('template')}
+                      style={{
+                        padding: '3px 7px',
+                        fontSize: 10.5,
+                        whiteSpace: 'nowrap',
+                        background: editScopeMode === 'template' ? 'var(--accent)' : 'var(--card)',
+                        color: editScopeMode === 'template' ? 'var(--accent-contrast)' : 'var(--text-secondary)',
+                        fontWeight: editScopeMode === 'template' ? 600 : 400
+                      }}
+                    >
+                      全局模板
+                    </button>
+                    <button
+                      onClick={() => setEditScopeMode('videoOnly')}
+                      style={{
+                        padding: '3px 7px',
+                        fontSize: 10.5,
+                        whiteSpace: 'nowrap',
+                        background: editScopeMode === 'videoOnly' ? 'var(--warning)' : 'var(--card)',
+                        color: editScopeMode === 'videoOnly' ? 'var(--accent-contrast)' : 'var(--text-secondary)',
+                        fontWeight: editScopeMode === 'videoOnly' ? 600 : 400
+                      }}
+                    >
+                      仅微调本条
+                    </button>
+                  </div>
+
+                  {baseHasOverride && baseItem && (
+                    <button
+                      className="dc-btn dc-btn-xs"
+                      style={{ color: 'var(--warning)', borderColor: 'var(--warning)', flexShrink: 0 }}
+                      onClick={() =>
+                        void runStudioAction(() => window.dramacut.resetEffectsVideoOverrides(baseItem.id))
+                      }
+                    >
+                      还原模板
+                    </button>
+                  )}
+                </div>
+
+                <div
                   style={{
-                    padding: '2px 7px',
-                    fontSize: 10.5,
-                    background: editScopeMode === 'videoOnly' ? 'var(--warning)' : 'var(--card)',
-                    color: editScopeMode === 'videoOnly' ? '#071316' : 'var(--text-secondary)',
-                    fontWeight: editScopeMode === 'videoOnly' ? 600 : 400
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    flexWrap: 'wrap',
+                    flex: isWideStageHeader ? '0 1 auto' : '0 0 auto'
                   }}
                 >
-                  仅微调本条
-                </button>
+                  <button
+                    className="dc-btn dc-btn-xs"
+                    disabled={!baseItem}
+                    style={
+                      drawMaskMode
+                        ? { ...toolBtnStyle, background: '#9333EA', borderColor: '#A855F7', color: '#fff', fontWeight: 600 }
+                        : toolBtnStyle
+                    }
+                    onClick={() => setDrawMaskMode((v) => !v)}
+                    title="开启后在画布上直接拖拽矩形添加马赛克/模糊打码"
+                  >
+                    <ShieldAlert size={11} />
+                    {drawMaskMode ? '退出框选' : '框选打码'}
+                  </button>
+
+                  <button
+                    className={`dc-btn dc-btn-xs ${showSafeZone ? 'dc-btn-primary' : ''}`}
+                    style={toolBtnStyle}
+                    onClick={() => setShowSafeZone((v) => !v)}
+                    title="显示/隐藏抖音/TikTok 安全区与字幕参考线"
+                  >
+                    安全区
+                  </button>
+
+                  <button
+                    className={`dc-btn dc-btn-xs ${effectsRuntime.compareOriginal ? 'dc-btn-primary' : ''}`}
+                    style={toolBtnStyle}
+                    onClick={() =>
+                      setEffectsRuntime({ compareOriginal: !effectsRuntime.compareOriginal })
+                    }
+                  >
+                    原片对比
+                  </button>
+
+                  <button
+                    className="dc-btn dc-btn-xs"
+                    style={toolBtnStyle}
+                    disabled={fx.items.length === 0}
+                    onClick={() => setEffectsModal('quadCheck')}
+                    title="四联画布同时预览多条视频的特效位置防遮挡"
+                  >
+                    <Grid2x2 size={11} />
+                    四联快检
+                  </button>
+                </div>
               </div>
-
-              {baseHasOverride && baseItem && (
-                <button
-                  className="dc-btn dc-btn-xs"
-                  style={{ color: 'var(--warning)', borderColor: 'var(--warning)' }}
-                  onClick={() =>
-                    void runStudioAction(() => window.dramacut.resetEffectsVideoOverrides(baseItem.id))
-                  }
-                >
-                  还原模板
-                </button>
-              )}
-            </div>
-
-            <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
-              <button
-                className="dc-btn dc-btn-xs"
-                disabled={!baseItem}
-                style={
-                  drawMaskMode
-                    ? { background: '#9333EA', borderColor: '#A855F7', color: '#fff', fontWeight: 600 }
-                    : undefined
-                }
-                onClick={() => setDrawMaskMode((v) => !v)}
-                title="开启后在画布上直接拖拽矩形添加马赛克/模糊打码"
-              >
-                <ShieldAlert size={11} />
-                {drawMaskMode ? '退出框选' : '框选打码'}
-              </button>
-
-              <button
-                className={`dc-btn dc-btn-xs ${showSafeZone ? 'dc-btn-primary' : ''}`}
-                onClick={() => setShowSafeZone((v) => !v)}
-                title="显示/隐藏抖音/TikTok 安全区与字幕参考线"
-              >
-                安全区
-              </button>
-
-              <button
-                className={`dc-btn dc-btn-xs ${effectsRuntime.compareOriginal ? 'dc-btn-primary' : ''}`}
-                onClick={() =>
-                  setEffectsRuntime({ compareOriginal: !effectsRuntime.compareOriginal })
-                }
-              >
-                原片对比
-              </button>
-
-              <button
-                className="dc-btn dc-btn-xs"
-                disabled={fx.items.length === 0}
-                onClick={() => setEffectsModal('quadCheck')}
-                title="四联画布同时预览多条视频的特效位置防遮挡"
-              >
-                <Grid2x2 size={11} />
-                四联快检
-              </button>
-            </div>
-          </div>
+            );
+          })()}
 
           {/* 9:16 Interactive Preview Canvas */}
           <div
@@ -1627,46 +2091,85 @@ export const EffectsWorkbench: React.FC = () => {
               overflow: 'hidden'
             }}
           >
-            <EffectsStage
-              baseItem={baseItem}
-              layers={layers}
-              availableFonts={effectsFonts}
-              selectedLayerID={fx.selectedLayerID ?? null}
-              aspectFit={fx.aspectFit}
-              originalVolume={fx.originalVolume}
-              smartDucking={fx.smartDucking}
-              duckingFloorRatio={fx.duckingFloorRatio}
-              playhead={effectsRuntime.playhead}
-              isPlaying={effectsRuntime.isPlaying}
-              compareOriginal={effectsRuntime.compareOriginal}
-              showSafeZone={showSafeZone}
-              drawMaskMode={drawMaskMode}
-              draggingEffect={draggingEffect}
-              seekSignal={seekSignal}
-              onPlayheadUpdate={(t) => setEffectsRuntime({ playhead: t })}
-              onPausePlayback={() => setEffectsRuntime({ isPlaying: false })}
-              onEnded={() => setEffectsRuntime({ isPlaying: false })}
-              onSelectLayer={(lid) =>
-                void runStudioAction(() => window.dramacut.selectEffectsLayer(lid))
+            <div
+              style={
+                fittedStageBox
+                  ? {
+                      width: fittedStageBox.width,
+                      height: fittedStageBox.height,
+                      flexShrink: 0,
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center'
+                    }
+                  : {
+                      width: '100%',
+                      height: '100%',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center'
+                    }
               }
-              onCommitLayerPatch={commitLayerPatch}
-              onCreateMaskBox={(box) => {
-                setDrawMaskMode(false);
-                void runStudioAction(() =>
-                  window.dramacut.addEffectsBuiltinLayer('mosaicMask', {
-                    x: box.x,
-                    y: box.y,
-                    width: box.width,
-                    height: box.height,
-                    startTime: Math.max(0, Number((effectsRuntime.playhead - 0.3).toFixed(2))),
-                    duration: Math.min(5.0, Math.max(1.5, baseDuration)),
-                    scope: editScopeMode,
-                    name: '手动框选打码'
-                  })
-                );
-              }}
-              onDropEffectOnStage={handleDropEffectOnStage}
-            />
+            >
+              <EffectsStage
+                baseItem={baseItem}
+                layers={layers}
+                availableFonts={effectsFonts}
+                subtitleConfig={subtitleConfig}
+                selectedSubtitleCueID={selectedSubtitleCueID}
+                showSubtitleCoverGuides={
+                  inspectSubtitleMode || (leftTab === 'subtitles' && !fx.selectedLayerID)
+                }
+                selectedLayerID={fx.selectedLayerID ?? null}
+                aspectFit={fx.aspectFit}
+                originalVolume={fx.originalVolume}
+                smartDucking={fx.smartDucking}
+                duckingFloorRatio={fx.duckingFloorRatio}
+                playhead={effectsRuntime.playhead}
+                isPlaying={effectsRuntime.isPlaying}
+                compareOriginal={effectsRuntime.compareOriginal}
+                showSafeZone={showSafeZone}
+                drawMaskMode={drawMaskMode}
+                draggingEffect={draggingEffect}
+                seekSignal={seekSignal}
+                onPlayheadUpdate={(t) => setEffectsRuntime({ playhead: t })}
+                onPausePlayback={() => setEffectsRuntime({ isPlaying: false })}
+                onEnded={() => setEffectsRuntime({ isPlaying: false })}
+                onSelectLayer={(lid) => {
+                  if (lid) {
+                    setInspectSubtitleMode(false);
+                    setSelectedSubtitleCueID(null);
+                  }
+                  void runStudioAction(() => window.dramacut.selectEffectsLayer(lid));
+                }}
+                onCommitLayerPatch={commitLayerPatch}
+                onUpdateSubtitleConfig={(patch) =>
+                  void runStudioAction(() => window.dramacut.updateEffectsSubtitleConfig(patch))
+                }
+                onUpdateSubtitleCue={(cueID, patch) => {
+                  if (!baseItem) return;
+                  void runStudioAction(() =>
+                    window.dramacut.updateEffectsSubtitleCue(baseItem.id, cueID, patch)
+                  );
+                }}
+                onCreateMaskBox={(box) => {
+                  setDrawMaskMode(false);
+                  void runStudioAction(() =>
+                    window.dramacut.addEffectsBuiltinLayer('mosaicMask', {
+                      x: box.x,
+                      y: box.y,
+                      width: box.width,
+                      height: box.height,
+                      startTime: Math.max(0, Number((effectsRuntime.playhead - 0.3).toFixed(2))),
+                      duration: Math.min(5.0, Math.max(1.5, baseDuration)),
+                      scope: editScopeMode,
+                      name: '手动框选打码'
+                    })
+                  );
+                }}
+                onDropEffectOnStage={handleDropEffectOnStage}
+              />
+            </div>
           </div>
 
           {/* Compact Playhead Bar */}
@@ -1685,21 +2188,32 @@ export const EffectsWorkbench: React.FC = () => {
             <button
               className="dc-btn dc-btn-primary dc-btn-xs"
               disabled={!baseItem}
-              onClick={() => setEffectsRuntime({ isPlaying: !effectsRuntime.isPlaying })}
+              onClick={togglePlayback}
             >
               {effectsRuntime.isPlaying ? <Pause size={12} /> : <Play size={12} fill="currentColor" />}
             </button>
-            <span className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)', minWidth: 88 }}>
+            <span
+              className="mono"
+              style={{
+                fontSize: 11,
+                color: 'var(--text-secondary)',
+                minWidth: 84,
+                whiteSpace: 'nowrap',
+                flexShrink: 0
+              }}
+            >
               {clock(effectsRuntime.playhead)} / {clock(baseDuration)}
             </span>
             <input
               type="range"
               className="dc-slider"
-              style={{ flex: 1 }}
+              style={{ flex: 1, minWidth: 0 }}
               min={0}
               max={baseDuration}
               step={0.04}
               value={Math.min(baseDuration, effectsRuntime.playhead)}
+              onPointerDown={pauseIfPlaying}
+              onMouseDown={pauseIfPlaying}
               onChange={(e) => seekTo(Number(e.target.value))}
             />
           </div>
@@ -1718,7 +2232,7 @@ export const EffectsWorkbench: React.FC = () => {
               startWidth: dragAnchorRef.current.right,
               otherSideWidth: dragAnchorRef.current.left,
               delta: -dx,
-              minWidth: 290,
+              minWidth: EFFECTS_MIN_RIGHT_W,
               totalWidth: totalBodyW,
               minCenterWidth: minCenterW
             });
@@ -1726,13 +2240,13 @@ export const EffectsWorkbench: React.FC = () => {
             setRightW(next);
           }}
           onDragEnd={() => {
-            saveSplitNum('effectsV2LeftWidth', latestSplitRef.current.left);
-            saveSplitNum('effectsV2RightWidth', latestSplitRef.current.right);
+            saveSplitNum(EFFECTS_LEFT_SPLIT_KEY, latestSplitRef.current.left);
+            saveSplitNum(EFFECTS_RIGHT_SPLIT_KEY, latestSplitRef.current.right);
           }}
           onReset={() => {
-            setRightW(340);
-            latestSplitRef.current.right = 340;
-            saveSplitNum('effectsV2RightWidth', 340);
+            setRightW(null);
+            latestSplitRef.current.right = defaultSides.right;
+            clearSplitNum(EFFECTS_RIGHT_SPLIT_KEY);
           }}
         />
 
@@ -1754,21 +2268,43 @@ export const EffectsWorkbench: React.FC = () => {
               background: 'var(--surface)',
               display: 'flex',
               alignItems: 'center',
-              justifyContent: 'space-between'
+              justifyContent: 'space-between',
+              gap: 6
             }}
           >
-            <strong style={{ fontSize: 12 }}>
-              {selectedLayer ? `属性 · ${selectedLayer.name}` : '全局音频与输出参数'}
+            <strong className="truncate" style={{ fontSize: 12, minWidth: 0 }}>
+              {selectedLayer
+                ? `属性 · ${selectedLayer.name}`
+                : inspectSubtitleMode
+                  ? '字幕样式与原字幕遮盖'
+                  : '全局音频与输出参数'}
             </strong>
-            <div style={{ display: 'flex', gap: 4 }}>
-              {selectedLayer && (
+            <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
+              {selectedLayer ? (
                 <button
                   className="dc-btn dc-btn-xs"
-                  onClick={() =>
-                    void runStudioAction(() => window.dramacut.selectEffectsLayer(null))
-                  }
+                  onClick={() => {
+                    setInspectSubtitleMode(false);
+                    void runStudioAction(() => window.dramacut.selectEffectsLayer(null));
+                  }}
                 >
                   全局设置
+                </button>
+              ) : inspectSubtitleMode ? (
+                <button
+                  className="dc-btn dc-btn-xs"
+                  onClick={() => setInspectSubtitleMode(false)}
+                >
+                  全局设置
+                </button>
+              ) : (
+                <button
+                  className="dc-btn dc-btn-xs"
+                  onClick={() => setInspectSubtitleMode(true)}
+                  title="编辑字幕字体、样式与原字幕遮盖框"
+                >
+                  <Subtitles size={11} />
+                  字幕样式
                 </button>
               )}
               <button
@@ -1808,33 +2344,34 @@ export const EffectsWorkbench: React.FC = () => {
                   }}
                 >
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 5 }}>
-                    <input
+                    <ImeInput
                       className="dc-input"
+                      resetKey={selectedLayer.id}
                       style={{ flex: 1, padding: '3px 7px', fontWeight: 600 }}
                       value={selectedLayer.name}
-                      onChange={(e) =>
+                      onCommit={(nextVal) =>
                         void runStudioAction(() =>
-                          window.dramacut.updateEffectsLayer(selectedLayer.id, { name: e.target.value })
+                          window.dramacut.updateEffectsLayer(selectedLayer.id, { name: nextVal })
                         )
                       }
                     />
                     <button
                       className="dc-btn dc-btn-xs"
-                      title={`复制此特效轨道（${shortcutPrefix}C）`}
+                      title={`复制此特效（${shortcutPrefix}C）`}
                       onClick={() => handleCopyLayer(selectedLayer.id)}
                     >
                       <Copy size={11} />
                     </button>
                     <button
                       className="dc-btn dc-btn-xs"
-                      title={`创建原位副本（${shortcutPrefix}D）`}
+                      title={`在同轨道紧接创建副本（${shortcutPrefix}D）`}
                       onClick={() => handleDuplicateLayer(selectedLayer.id)}
                     >
                       <CopyPlus size={11} />
                     </button>
                     <button
                       className="dc-btn dc-btn-xs dc-btn-danger"
-                      title="删除此特效轨道"
+                      title="删除此特效片段"
                       onClick={() =>
                         void runStudioAction(() => window.dramacut.deleteEffectsLayer(selectedLayer.id))
                       }
@@ -1876,7 +2413,59 @@ export const EffectsWorkbench: React.FC = () => {
                 </div>
 
                 {/* Spatial Placement (for all visual layers) */}
-                {selectedLayer.kind !== 'audio' && (
+                {selectedLayer.kind !== 'audio' &&
+                  (() => {
+                    const spatialRng = baseItem
+                      ? resolveLayerTimeRange(selectedLayer, baseItem)
+                      : {
+                          start: selectedLayer.startOffset,
+                          end: selectedLayer.startOffset + selectedLayer.duration,
+                          duration: selectedLayer.duration,
+                          clipped: false,
+                          outOfBounds: false,
+                          boundSlotName: null
+                        };
+                    const hasKfs = Boolean(selectedLayer.keyframes && selectedLayer.keyframes.length > 0);
+                    const spatialLocalT = Math.max(
+                      0,
+                      Math.min(
+                        spatialRng.duration,
+                        Number((effectsRuntime.playhead - spatialRng.start).toFixed(2))
+                      )
+                    );
+                    const evaluatedTransform = hasKfs
+                      ? evaluateLayerTransformAtTime(
+                          { ...selectedLayer, enterAnim: 'none', exitAnim: 'none' },
+                          spatialRng,
+                          spatialRng.start + spatialLocalT
+                        )
+                      : {
+                          x: selectedLayer.x,
+                          y: selectedLayer.y,
+                          width: selectedLayer.width,
+                          height: selectedLayer.height,
+                          scale: selectedLayer.scale,
+                          opacity: selectedLayer.opacity
+                        };
+
+                    const commitTransformPatch = (patch: EffectsLayerOverride) => {
+                      if (!hasKfs) {
+                        commitLayerPatch(selectedLayer.id, patch);
+                        return;
+                      }
+                      const nextKfs = upsertLayerKeyframe(selectedLayer.keyframes, {
+                        time: spatialLocalT,
+                        x: patch.x ?? evaluatedTransform.x,
+                        y: patch.y ?? evaluatedTransform.y,
+                        width: patch.width ?? evaluatedTransform.width,
+                        height: patch.height ?? evaluatedTransform.height,
+                        scale: patch.scale ?? evaluatedTransform.scale,
+                        opacity: patch.opacity ?? evaluatedTransform.opacity
+                      });
+                      commitLayerPatch(selectedLayer.id, { ...patch, keyframes: nextKfs });
+                    };
+
+                    return (
                   <div
                     style={{
                       padding: 8,
@@ -1889,7 +2478,14 @@ export const EffectsWorkbench: React.FC = () => {
                     }}
                   >
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                      <span style={{ fontSize: 11.5, fontWeight: 600 }}>位置定位（固定预设 / 自定义）</span>
+                      <span style={{ fontSize: 11.5, fontWeight: 600 }}>
+                        位置定位（固定预设 / 自定义）
+                        {hasKfs && (
+                          <span style={{ color: '#FBBF24', fontSize: 10, marginLeft: 4 }}>
+                            · 关键帧联动
+                          </span>
+                        )}
+                      </span>
                       <span style={{ fontSize: 10.5, color: 'var(--accent)' }}>
                         {anchorDisplayLabel(selectedLayer.anchor)}
                       </span>
@@ -1906,7 +2502,7 @@ export const EffectsWorkbench: React.FC = () => {
                         <button
                           key={anc}
                           className={`dc-btn dc-btn-xs ${selectedLayer.anchor === anc ? 'dc-btn-primary' : ''}`}
-                          onClick={() => commitLayerPatch(selectedLayer.id, getAnchorPositionPatch(anc))}
+                          onClick={() => commitTransformPatch(getAnchorPositionPatch(anc))}
                         >
                           {lbl}
                         </button>
@@ -1926,7 +2522,7 @@ export const EffectsWorkbench: React.FC = () => {
                             key={g.id}
                             className={`dc-btn dc-btn-xs ${selectedLayer.anchor === g.id ? 'dc-btn-primary' : ''}`}
                             onClick={() =>
-                              commitLayerPatch(selectedLayer.id, getAnchorPositionPatch(g.id))
+                              commitTransformPatch(getAnchorPositionPatch(g.id))
                             }
                           >
                             {g.label}
@@ -1939,7 +2535,7 @@ export const EffectsWorkbench: React.FC = () => {
                       <label style={{ fontSize: 10.5 }}>
                         <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                           <span>水平 X</span>
-                          <span className="mono">{Math.round(selectedLayer.x)}%</span>
+                          <span className="mono">{Math.round(evaluatedTransform.x)}%</span>
                         </div>
                         <input
                           type="range"
@@ -1948,9 +2544,9 @@ export const EffectsWorkbench: React.FC = () => {
                           min={0}
                           max={100}
                           step={0.5}
-                          value={selectedLayer.x}
+                          value={evaluatedTransform.x}
                           onChange={(e) =>
-                            commitLayerPatch(selectedLayer.id, {
+                            commitTransformPatch({
                               anchor: 'custom',
                               x: Number(e.target.value)
                             })
@@ -1960,7 +2556,7 @@ export const EffectsWorkbench: React.FC = () => {
                       <label style={{ fontSize: 10.5 }}>
                         <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                           <span>垂直 Y</span>
-                          <span className="mono">{Math.round(selectedLayer.y)}%</span>
+                          <span className="mono">{Math.round(evaluatedTransform.y)}%</span>
                         </div>
                         <input
                           type="range"
@@ -1969,9 +2565,9 @@ export const EffectsWorkbench: React.FC = () => {
                           min={0}
                           max={100}
                           step={0.5}
-                          value={selectedLayer.y}
+                          value={evaluatedTransform.y}
                           onChange={(e) =>
-                            commitLayerPatch(selectedLayer.id, {
+                            commitTransformPatch({
                               anchor: 'custom',
                               y: Number(e.target.value)
                             })
@@ -1981,7 +2577,7 @@ export const EffectsWorkbench: React.FC = () => {
                       <label style={{ fontSize: 10.5 }}>
                         <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                           <span>框宽 W</span>
-                          <span className="mono">{Math.round(selectedLayer.width)}%</span>
+                          <span className="mono">{Math.round(evaluatedTransform.width)}%</span>
                         </div>
                         <input
                           type="range"
@@ -1990,16 +2586,16 @@ export const EffectsWorkbench: React.FC = () => {
                           min={8}
                           max={100}
                           step={1}
-                          value={selectedLayer.width}
+                          value={evaluatedTransform.width}
                           onChange={(e) =>
-                            commitLayerPatch(selectedLayer.id, { width: Number(e.target.value) })
+                            commitTransformPatch({ width: Number(e.target.value) })
                           }
                         />
                       </label>
                       <label style={{ fontSize: 10.5 }}>
                         <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                           <span>框高 H</span>
-                          <span className="mono">{Math.round(selectedLayer.height)}%</span>
+                          <span className="mono">{Math.round(evaluatedTransform.height)}%</span>
                         </div>
                         <input
                           type="range"
@@ -2008,16 +2604,16 @@ export const EffectsWorkbench: React.FC = () => {
                           min={4}
                           max={100}
                           step={1}
-                          value={selectedLayer.height}
+                          value={evaluatedTransform.height}
                           onChange={(e) =>
-                            commitLayerPatch(selectedLayer.id, { height: Number(e.target.value) })
+                            commitTransformPatch({ height: Number(e.target.value) })
                           }
                         />
                       </label>
                       <label style={{ fontSize: 10.5 }}>
                         <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                           <span>整体缩放</span>
-                          <span className="mono">{Math.round(selectedLayer.scale * 100)}%</span>
+                          <span className="mono">{Math.round(evaluatedTransform.scale * 100)}%</span>
                         </div>
                         <input
                           type="range"
@@ -2026,16 +2622,16 @@ export const EffectsWorkbench: React.FC = () => {
                           min={0.3}
                           max={2.0}
                           step={0.05}
-                          value={selectedLayer.scale}
+                          value={evaluatedTransform.scale}
                           onChange={(e) =>
-                            commitLayerPatch(selectedLayer.id, { scale: Number(e.target.value) })
+                            commitTransformPatch({ scale: Number(e.target.value) })
                           }
                         />
                       </label>
                       <label style={{ fontSize: 10.5 }}>
                         <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                           <span>不透明度</span>
-                          <span className="mono">{Math.round(selectedLayer.opacity * 100)}%</span>
+                          <span className="mono">{Math.round(evaluatedTransform.opacity * 100)}%</span>
                         </div>
                         <input
                           type="range"
@@ -2044,15 +2640,16 @@ export const EffectsWorkbench: React.FC = () => {
                           min={0.1}
                           max={1.0}
                           step={0.05}
-                          value={selectedLayer.opacity}
+                          value={evaluatedTransform.opacity}
                           onChange={(e) =>
-                            commitLayerPatch(selectedLayer.id, { opacity: Number(e.target.value) })
+                            commitTransformPatch({ opacity: Number(e.target.value) })
                           }
                         />
                       </label>
                     </div>
                   </div>
-                )}
+                    );
+                  })()}
 
                 {/* Entry/Exit Motion & Transform Keyframes (for all visual layers) */}
                 {selectedLayer.kind !== 'audio' &&
@@ -2343,11 +2940,14 @@ export const EffectsWorkbench: React.FC = () => {
                           min={0}
                           max={selectedLayer.timingMode === 'percent' ? 99 : 600}
                           value={selectedLayer.startOffset}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            const rawNum = Number(e.target.value);
+                            if (!Number.isFinite(rawNum)) return;
+                            const maxVal = selectedLayer.timingMode === 'percent' ? 99 : 600;
                             commitLayerPatch(selectedLayer.id, {
-                              startOffset: Math.max(0, Number(e.target.value))
-                            })
-                          }
+                              startOffset: Math.max(0, Math.min(maxVal, rawNum))
+                            });
+                          }}
                         />
                       </label>
                       <label style={{ fontSize: 10.5 }}>
@@ -2359,11 +2959,13 @@ export const EffectsWorkbench: React.FC = () => {
                           min={0.2}
                           max={600}
                           value={selectedLayer.duration}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            const rawNum = Number(e.target.value);
+                            if (!Number.isFinite(rawNum)) return;
                             commitLayerPatch(selectedLayer.id, {
-                              duration: Math.max(0.2, Number(e.target.value))
-                            })
-                          }
+                              duration: Math.max(0.2, Math.min(600, rawNum))
+                            });
+                          }}
                         />
                       </label>
                     </div>
@@ -2463,32 +3065,35 @@ export const EffectsWorkbench: React.FC = () => {
                     <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
                       <label style={{ fontSize: 10.5 }}>
                         <span>应用 / 银行名</span>
-                        <input
+                        <ImeInput
                           className="dc-input"
+                          resetKey={selectedLayer.id}
                           value={selectedLayer.bannerAppName ?? ''}
-                          onChange={(e) =>
-                            commitLayerPatch(selectedLayer.id, { bannerAppName: e.target.value })
+                          onCommit={(nextVal) =>
+                            commitLayerPatch(selectedLayer.id, { bannerAppName: nextVal })
                           }
                         />
                       </label>
                       <label style={{ fontSize: 10.5 }}>
                         <span>到账金额</span>
-                        <input
+                        <ImeInput
                           className="dc-input mono"
+                          resetKey={selectedLayer.id}
                           value={selectedLayer.bannerAmountText ?? ''}
-                          onChange={(e) =>
-                            commitLayerPatch(selectedLayer.id, { bannerAmountText: e.target.value })
+                          onCommit={(nextVal) =>
+                            commitLayerPatch(selectedLayer.id, { bannerAmountText: nextVal })
                           }
                         />
                       </label>
                     </div>
                     <label style={{ fontSize: 10.5 }}>
                       <span>副标题文案</span>
-                      <input
+                      <ImeInput
                         className="dc-input"
+                        resetKey={selectedLayer.id}
                         value={selectedLayer.bannerSubText ?? ''}
-                        onChange={(e) =>
-                          commitLayerPatch(selectedLayer.id, { bannerSubText: e.target.value })
+                        onCommit={(nextVal) =>
+                          commitLayerPatch(selectedLayer.id, { bannerSubText: nextVal })
                         }
                       />
                     </label>
@@ -2500,11 +3105,9 @@ export const EffectsWorkbench: React.FC = () => {
                           style={{ width: '100%' }}
                           value={selectedLayer.bannerWalletStyle ?? 'PayPal'}
                           onChange={(e) =>
-                            void runStudioAction(() =>
-                              window.dramacut.updateEffectsLayer(selectedLayer.id, {
-                                bannerWalletStyle: e.target.value as EffectsWalletBadgeStyle
-                              })
-                            )
+                            commitLayerPatch(selectedLayer.id, {
+                              bannerWalletStyle: e.target.value as EffectsWalletBadgeStyle
+                            })
                           }
                         >
                           {EFFECTS_WALLET_STYLES.map((w) => (
@@ -2516,11 +3119,12 @@ export const EffectsWorkbench: React.FC = () => {
                       </label>
                       <label style={{ fontSize: 10.5 }}>
                         <span>时间角标</span>
-                        <input
+                        <ImeInput
                           className="dc-input"
+                          resetKey={selectedLayer.id}
                           value={selectedLayer.bannerTimeLabel ?? '刚刚'}
-                          onChange={(e) =>
-                            commitLayerPatch(selectedLayer.id, { bannerTimeLabel: e.target.value })
+                          onCommit={(nextVal) =>
+                            commitLayerPatch(selectedLayer.id, { bannerTimeLabel: nextVal })
                           }
                         />
                       </label>
@@ -2711,13 +3315,17 @@ export const EffectsWorkbench: React.FC = () => {
                             min={0}
                             max={Math.max(0, (selectedLayer.mediaTrimEnd ?? selectedLayer.mediaDuration) - 0.1)}
                             value={selectedLayer.mediaTrimStart ?? 0}
-                            onChange={(e) =>
-                              void runStudioAction(() =>
-                                window.dramacut.updateEffectsLayer(selectedLayer.id, {
-                                  mediaTrimStart: Math.max(0, Number(e.target.value))
-                                })
-                              )
-                            }
+                            onChange={(e) => {
+                              const rawNum = Number(e.target.value);
+                              if (!Number.isFinite(rawNum)) return;
+                              const maxStart = Math.max(
+                                0,
+                                (selectedLayer.mediaTrimEnd ?? selectedLayer.mediaDuration!) - 0.1
+                              );
+                              commitLayerPatch(selectedLayer.id, {
+                                mediaTrimStart: Math.max(0, Math.min(maxStart, rawNum))
+                              });
+                            }}
                           />
                         </label>
                         <label style={{ fontSize: 10.5 }}>
@@ -2729,16 +3337,16 @@ export const EffectsWorkbench: React.FC = () => {
                             min={(selectedLayer.mediaTrimStart ?? 0) + 0.1}
                             max={selectedLayer.mediaDuration}
                             value={selectedLayer.mediaTrimEnd ?? Number(selectedLayer.mediaDuration.toFixed(2))}
-                            onChange={(e) =>
-                              void runStudioAction(() =>
-                                window.dramacut.updateEffectsLayer(selectedLayer.id, {
-                                  mediaTrimEnd: Math.min(
-                                    selectedLayer.mediaDuration!,
-                                    Math.max((selectedLayer.mediaTrimStart ?? 0) + 0.1, Number(e.target.value))
-                                  )
-                                })
-                              )
-                            }
+                            onChange={(e) => {
+                              const rawNum = Number(e.target.value);
+                              if (!Number.isFinite(rawNum)) return;
+                              commitLayerPatch(selectedLayer.id, {
+                                mediaTrimEnd: Math.min(
+                                  selectedLayer.mediaDuration!,
+                                  Math.max((selectedLayer.mediaTrimStart ?? 0) + 0.1, rawNum)
+                                )
+                              });
+                            }}
                           />
                         </label>
                       </div>
@@ -2815,11 +3423,9 @@ export const EffectsWorkbench: React.FC = () => {
                           className="dc-select"
                           value={selectedLayer.builtinSoundPack ?? '清脆金币收银风'}
                           onChange={(e) =>
-                            void runStudioAction(() =>
-                              window.dramacut.updateEffectsLayer(selectedLayer.id, {
-                                builtinSoundPack: e.target.value as EffectsSoundPack
-                              })
-                            )
+                            commitLayerPatch(selectedLayer.id, {
+                              builtinSoundPack: e.target.value as EffectsSoundPack
+                            })
                           }
                         >
                           {EFFECTS_SOUND_PACKS.map((p) => (
@@ -2832,11 +3438,9 @@ export const EffectsWorkbench: React.FC = () => {
                           className="dc-select"
                           value={selectedLayer.builtinSFXSlot ?? '到账提示音'}
                           onChange={(e) =>
-                            void runStudioAction(() =>
-                              window.dramacut.updateEffectsLayer(selectedLayer.id, {
-                                builtinSFXSlot: e.target.value as EffectsSFXSlot
-                              })
-                            )
+                            commitLayerPatch(selectedLayer.id, {
+                              builtinSFXSlot: e.target.value as EffectsSFXSlot
+                            })
                           }
                         >
                           {EFFECTS_SFX_SLOTS.map((sl) => (
@@ -2938,6 +3542,30 @@ export const EffectsWorkbench: React.FC = () => {
                   </div>
                 )}
               </>
+            ) : inspectSubtitleMode ? (
+              <EffectsSubtitleInspectorPanel
+                baseItem={baseItem}
+                subtitleConfig={subtitleConfig}
+                selectedCue={selectedSubtitleCue}
+                fonts={effectsFonts}
+                onUpdateConfig={(patch: Partial<EffectsSubtitleConfig>) =>
+                  void runStudioAction(() => window.dramacut.updateEffectsSubtitleConfig(patch))
+                }
+                onUpdateCue={(cueID: string, patch: Partial<SubtitleCue>) => {
+                  if (!baseItem) return;
+                  void runStudioAction(() =>
+                    window.dramacut.updateEffectsSubtitleCue(baseItem.id, cueID, patch)
+                  );
+                }}
+                onDeleteCue={(cueID: string) => {
+                  if (!baseItem) return;
+                  if (selectedSubtitleCueID === cueID) setSelectedSubtitleCueID(null);
+                  void runStudioAction(() =>
+                    window.dramacut.deleteEffectsSubtitleCue(baseItem.id, cueID)
+                  );
+                }}
+                onOpenFontManager={() => setEffectsModal('fontManager')}
+              />
             ) : (
               /* Global Audio & Export Settings */
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -3101,9 +3729,13 @@ export const EffectsWorkbench: React.FC = () => {
                 disabled={!baseItem}
                 onClick={() => {
                   if (!baseItem) return;
-                  const missing = findMissingFontsInLayers(layers, fx.items, effectsFonts, [
-                    baseItem.id
-                  ]);
+                  const missing = findMissingFontsInLayers(
+                    layers,
+                    fx.items,
+                    effectsFonts,
+                    [baseItem.id],
+                    subtitleConfig
+                  );
                   if (missing.length > 0) {
                     setMissingFontConfirm({
                       missingFonts: missing,
@@ -3126,26 +3758,37 @@ export const EffectsWorkbench: React.FC = () => {
                 onClick={async () => {
                   if (!baseItem) return;
                   const runSaveAs = async () => {
-                    const exportRoot =
-                      snapshot.displaySettings.exportFolderPath || snapshot.defaultExportFolderPath;
-                    const defaultDir = getModuleExportDirPreview(exportRoot, project.name, 'effects');
-                    const stem = buildEffectsExportStem({
-                      projectName: project.name,
-                      baseVideoName: baseItem.name,
-                      templateName: fx.activeTemplateName,
-                      durationSeconds: getEffectiveVideoDuration(baseItem),
-                      includeProjectName: Boolean(snapshot.displaySettings.includeProjectNameInExport)
-                    });
-                    const dest = await window.dramacut.pickSavePath(`${stem}.mp4`, defaultDir);
-                    if (dest) {
-                      await runStudioAction(() =>
-                        window.dramacut.exportEffectsV2Single({ customDestination: dest })
-                      );
+                    try {
+                      const exportRoot =
+                        snapshot.displaySettings.exportFolderPath || snapshot.defaultExportFolderPath;
+                      const defaultDir = getModuleExportDirPreview(exportRoot, project.name, 'effects');
+                      const stem = buildEffectsExportStem({
+                        projectName: project.name,
+                        baseVideoName: baseItem.name,
+                        templateName: fx.activeTemplateName,
+                        durationSeconds: getEffectiveVideoDuration(baseItem),
+                        includeProjectName: Boolean(snapshot.displaySettings.includeProjectNameInExport)
+                      });
+                      const dest = await window.dramacut.pickSavePath(`${stem}.mp4`, defaultDir);
+                      if (dest) {
+                        await runStudioAction(() =>
+                          window.dramacut.exportEffectsV2Single({ customDestination: dest })
+                        );
+                      }
+                    } catch (err) {
+                      const errSnap = await window.dramacut
+                        .setStatusMessage(formatIPCError(err))
+                        .catch(() => null);
+                      if (errSnap) useStudioStore.getState().setSnapshot(errSnap);
                     }
                   };
-                  const missing = findMissingFontsInLayers(layers, fx.items, effectsFonts, [
-                    baseItem.id
-                  ]);
+                  const missing = findMissingFontsInLayers(
+                    layers,
+                    fx.items,
+                    effectsFonts,
+                    [baseItem.id],
+                    subtitleConfig
+                  );
                   if (missing.length > 0) {
                     setMissingFontConfirm({
                       missingFonts: missing,
@@ -3206,11 +3849,14 @@ export const EffectsWorkbench: React.FC = () => {
         <EffectsTimeline
           baseItem={baseItem}
           layers={layers}
+          subtitleConfig={subtitleConfig}
+          selectedSubtitleCueID={selectedSubtitleCueID}
           selectedLayerID={fx.selectedLayerID ?? null}
           copiedLayerName={effectsLayerClipboard?.name ?? null}
           shortcutPrefix={shortcutPrefix}
           selectedSegmentIdx={selectedSegmentIdx}
           playhead={effectsRuntime.playhead}
+          isPlaying={effectsRuntime.isPlaying}
           smartDucking={fx.smartDucking}
           canUndo={Boolean(snapshot.canUndoEffects) && !snapshot.locked}
           canRedo={Boolean(snapshot.canRedoEffects) && !snapshot.locked}
@@ -3219,12 +3865,38 @@ export const EffectsWorkbench: React.FC = () => {
           onRedo={() => void runStudioAction(() => window.dramacut.redoEffects())}
           onSelectSegment={setSelectedSegmentIdx}
           onSeek={seekTo}
-          onSelectLayer={(lid) =>
-            void runStudioAction(() => window.dramacut.selectEffectsLayer(lid))
+          onScrubStart={pauseIfPlaying}
+          onSelectLayer={(lid) => {
+            if (lid) {
+              setInspectSubtitleMode(false);
+              setSelectedSubtitleCueID(null);
+            }
+            void runStudioAction(() => window.dramacut.selectEffectsLayer(lid));
+          }}
+          onSelectSubtitleCue={(cid, shouldSeek) => {
+            handleSelectSubtitleCue(cid, shouldSeek);
+            setLeftTab('subtitles');
+          }}
+          onCommitSubtitleCueTiming={(cid, patch) => {
+            if (!baseItem) return;
+            void runStudioAction(() =>
+              window.dramacut.updateEffectsSubtitleCue(baseItem.id, cid, patch)
+            );
+          }}
+          onToggleSubtitleEnabled={(enabled) =>
+            void runStudioAction(() => window.dramacut.updateEffectsSubtitleConfig({ enabled }))
+          }
+          onQuickAddSubtitle={() =>
+            void handleAddSubtitleCue({ start: effectsRuntime.playhead, coverOriginal: false })
+          }
+          onQuickAddPatchSubtitle={() =>
+            void handleAddSubtitleCue({ start: effectsRuntime.playhead, coverOriginal: true })
           }
           onCopyLayer={handleCopyLayer}
           onPasteLayer={handlePasteLayer}
           onDuplicateLayer={handleDuplicateLayer}
+          onDuplicateLayerNewTrack={handleDuplicateLayerNewTrack}
+          onDetachLayerToNewTrack={handleDetachLayerToNewTrack}
           onSplitLayer={handleSplitLayer}
           onCommitLayerTiming={commitLayerPatch}
           onToggleLayerVisible={(lid, nextVis) => commitLayerPatch(lid, { visible: nextVis })}
@@ -3232,6 +3904,19 @@ export const EffectsWorkbench: React.FC = () => {
             void runStudioAction(() =>
               window.dramacut.updateEffectsLayer(lid, { locked: nextLock })
             )
+          }
+          onToggleTrackVisible={(tid, nextVis) =>
+            void runStudioAction(() =>
+              window.dramacut.updateEffectsTrack(tid, { visible: nextVis })
+            )
+          }
+          onToggleTrackLocked={(tid, nextLock) =>
+            void runStudioAction(() =>
+              window.dramacut.updateEffectsTrack(tid, { locked: nextLock })
+            )
+          }
+          onDeleteTrack={(tid) =>
+            void runStudioAction(() => window.dramacut.deleteEffectsTrack(tid))
           }
           onReorderLayerZ={(lid, dir) =>
             void runStudioAction(() => window.dramacut.reorderEffectsLayerZ(lid, dir))
@@ -3336,6 +4021,7 @@ export const EffectsWorkbench: React.FC = () => {
           stitchSlots={project.stitch.slots}
           allTags={allTags.filter((t) => t !== '全部' && t !== '已核验' && t !== '音效')}
           availableFonts={effectsFonts}
+          subtitleConfig={subtitleConfig}
           onOpenFontManager={() => setEffectsModal('fontManager')}
           onClose={() => setEffectsModal(null)}
         />
@@ -3347,6 +4033,7 @@ export const EffectsWorkbench: React.FC = () => {
           layers={layers}
           stitchSlots={project.stitch.slots}
           availableFonts={effectsFonts}
+          subtitleConfig={subtitleConfig}
           onOpenFontManager={() => setEffectsModal('fontManager')}
           onClose={() => setEffectsModal(null)}
         />
@@ -3418,13 +4105,23 @@ const EffectsExportPickerModal: React.FC<{ exports: ExportRecord[]; onClose: () 
   onClose
 }) => {
   const [picked, setPicked] = useState<Record<string, boolean>>({});
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !submitting) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [submitting, onClose]);
+
   const selected = exports.filter((e) => picked[e.id]);
   return (
-    <div className="dc-modal-backdrop" onClick={onClose}>
+    <div className="dc-modal-backdrop" onClick={() => { if (!submitting) onClose(); }}>
       <div className="dc-modal" onClick={(e) => e.stopPropagation()} style={{ width: 460, padding: 16, gap: 12 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <strong style={{ fontSize: 14 }}>从本剧导出成品导入待处理视频池</strong>
-          <button onClick={onClose}><X size={16} /></button>
+          <button disabled={submitting} onClick={onClose}><X size={16} /></button>
         </div>
         <div style={{ maxHeight: 280, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6 }}>
           {exports.map((ex) => (
@@ -3456,13 +4153,21 @@ const EffectsExportPickerModal: React.FC<{ exports: ExportRecord[]; onClose: () 
           ))}
         </div>
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-          <button className="dc-btn" onClick={onClose}>取消</button>
+          <button className="dc-btn" disabled={submitting} onClick={onClose}>取消</button>
           <button
             className="dc-btn dc-btn-primary"
-            disabled={selected.length === 0}
+            disabled={submitting || selected.length === 0}
             onClick={async () => {
-              await runStudioAction(() => window.dramacut.importExportsToEffects(selected, false));
-              onClose();
+              if (submitting) return;
+              setSubmitting(true);
+              try {
+                const snap = await runStudioAction(() =>
+                  window.dramacut.importExportsToEffects(selected, false)
+                );
+                if (snap) onClose();
+              } finally {
+                setSubmitting(false);
+              }
             }}
           >
             导入 ({selected.length})
@@ -3478,12 +4183,21 @@ const ImportStitchComboModal: React.FC<{
   onClose: () => void;
 }> = ({ combinations, onClose }) => {
   const [busyID, setBusyID] = useState<string | null>(null);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && busyID === null) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [busyID, onClose]);
+
   return (
-    <div className="dc-modal-backdrop" onClick={onClose}>
+    <div className="dc-modal-backdrop" onClick={() => { if (busyID === null) onClose(); }}>
       <div className="dc-modal" onClick={(e) => e.stopPropagation()} style={{ width: 480, padding: 16, gap: 12 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <strong style={{ fontSize: 14 }}>从拼接台导入多段组合（保留槽位边界）</strong>
-          <button onClick={onClose}><X size={16} /></button>
+          <button disabled={busyID !== null} onClick={onClose}><X size={16} /></button>
         </div>
         <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
           导入后特效台时间轴将自动标记各槽位起止时间，绑定指定槽位的特效将从该槽位开头计时。
@@ -3513,10 +4227,16 @@ const ImportStitchComboModal: React.FC<{
                 className="dc-btn dc-btn-primary dc-btn-xs"
                 disabled={busyID !== null}
                 onClick={async () => {
+                  if (busyID !== null) return;
                   setBusyID(c.id);
-                  await runStudioAction(() => window.dramacut.importStitchComboToEffects(c.id));
-                  setBusyID(null);
-                  onClose();
+                  try {
+                    const snap = await runStudioAction(() =>
+                      window.dramacut.importStitchComboToEffects(c.id)
+                    );
+                    if (snap) onClose();
+                  } finally {
+                    setBusyID(null);
+                  }
                 }}
               >
                 {busyID === c.id ? '生成中…' : '导入'}
@@ -3537,6 +4257,15 @@ const QuadCheckModal: React.FC<{
   onClose: () => void;
 }> = ({ items, layers, playhead, onSelectVideo, onClose }) => {
   const [page, setPage] = useState(0);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
   const pageCount = Math.max(1, Math.ceil(items.length / 4));
   const safePage = Math.min(page, pageCount - 1);
   const sample = items.slice(safePage * 4, safePage * 4 + 4);
@@ -3579,15 +4308,20 @@ const QuadCheckModal: React.FC<{
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 10 }}>
           {sample.map((item) => {
             const effDur = getEffectiveVideoDuration(item);
+            const itemSegs = getEffectiveVideoSegments(item);
             const hasOv = Boolean(item.layerOverrides && Object.keys(item.layerOverrides).length > 0);
             const checkT = Math.min(effDur * 0.4, Math.max(0.5, playhead));
+            const mappedSourceT = timelineToSourceTime(itemSegs, checkT).sourceTime;
             const activeVisuals = layers
               .filter((l) => l.kind !== 'audio' && isLayerVisibleOnVideo(l, item))
               .map((l) => getEffectiveLayerForVideo(l, item))
-              .filter((l) => {
-                if (!l.visible) return false;
+              .sort((a, b) => a.zIndex - b.zIndex)
+              .flatMap((l) => {
+                if (!l.visible) return [];
                 const rng = resolveLayerTimeRange(l, item);
-                return !rng.outOfBounds && checkT >= rng.start && checkT <= rng.end;
+                if (rng.outOfBounds || checkT < rng.start || checkT > rng.end) return [];
+                const anim = evaluateLayerTransformAtTime(l, rng, checkT);
+                return [{ ...l, ...anim }];
               });
 
             return (
@@ -3621,7 +4355,10 @@ const QuadCheckModal: React.FC<{
                     preload="metadata"
                     onLoadedMetadata={(e) => {
                       try {
-                        e.currentTarget.currentTime = Math.min(item.duration - 0.1, checkT);
+                        e.currentTarget.currentTime = Math.max(
+                          0,
+                          Math.min(Math.max(0, item.duration - 0.05), mappedSourceT)
+                        );
                       } catch {
                         // ignore
                       }
@@ -3638,6 +4375,7 @@ const QuadCheckModal: React.FC<{
                         width: `${Math.min(96, l.width * l.scale)}%`,
                         height: `${Math.min(96, l.height * l.scale)}%`,
                         transform: 'translate(-50%, -50%)',
+                        opacity: Math.max(0, Math.min(1, l.opacity ?? 1)),
                         borderRadius: 4,
                         border: '1px dashed var(--accent)',
                         background:
@@ -3687,13 +4425,24 @@ const QuadCheckModal: React.FC<{
 const BatchExportV2Modal: React.FC<{
   items: EffectsVideoItem[];
   layers: EffectsLayer[];
-  templates: Array<{ id: string; name: string; layers: EffectsLayer[] }>;
+  templates: Array<{ id: string; name: string; layers: EffectsLayer[]; subtitleConfig?: EffectsSubtitleConfig }>;
   stitchSlots: Array<{ id: string; name: string }>;
   allTags: string[];
   availableFonts: EffectsFontItem[];
+  subtitleConfig: EffectsSubtitleConfig;
   onOpenFontManager: () => void;
   onClose: () => void;
-}> = ({ items, layers, templates, stitchSlots, allTags, availableFonts, onOpenFontManager, onClose }) => {
+}> = ({
+  items,
+  layers,
+  templates,
+  stitchSlots,
+  allTags,
+  availableFonts,
+  subtitleConfig,
+  onOpenFontManager,
+  onClose
+}) => {
   const snapshot = useStudioStore((s) => s.snapshot);
   const project = getCurrentProject(snapshot);
   const checked = items.filter((i) => i.selectedForBatch);
@@ -3705,6 +4454,15 @@ const BatchExportV2Modal: React.FC<{
   const [rotByLayer, setRotByLayer] = useState<Record<string, string>>({});
   const [customParentDir, setCustomParentDir] = useState('');
   const [customBatchName, setCustomBatchName] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !submitting) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [submitting, onClose]);
 
   const selectedTemplates = templates.filter((t) => pickedTemplateIDs[t.id]);
   const mediaLayers = layers.filter((l) => l.kind === 'media' && l.scope === 'template');
@@ -3745,27 +4503,43 @@ const BatchExportV2Modal: React.FC<{
       : '';
 
   const missingFonts = useMemo(() => {
-    const checkLayers =
-      selectedTemplates.length > 0
-        ? [
-            ...selectedTemplates.flatMap((t) => t.layers),
-            ...layers.filter((l) => l.scope === 'videoOnly')
-          ]
-        : layers;
-    return findMissingFontsInLayers(
-      checkLayers,
-      items,
-      availableFonts,
-      targets.map((t) => t.id)
-    );
-  }, [selectedTemplates, layers, items, availableFonts, targets]);
+    const targetIDs = targets.map((t) => t.id);
+    if (selectedTemplates.length === 0) {
+      return findMissingFontsInLayers(layers, items, availableFonts, targetIDs, subtitleConfig);
+    }
+    const mergedMap = new Map<string, MissingFontReference>();
+    for (const tpl of selectedTemplates) {
+      const checkLayers = [
+        ...tpl.layers,
+        ...layers.filter((l) => l.scope === 'videoOnly')
+      ];
+      const tplMissing = findMissingFontsInLayers(
+        checkLayers,
+        items,
+        availableFonts,
+        targetIDs,
+        tpl.subtitleConfig ?? subtitleConfig
+      );
+      for (const mf of tplMissing) {
+        const existing = mergedMap.get(mf.fontId);
+        if (!existing) {
+          mergedMap.set(mf.fontId, { ...mf, layerNames: [...mf.layerNames] });
+        } else {
+          for (const ln of mf.layerNames) {
+            if (!existing.layerNames.includes(ln)) existing.layerNames.push(ln);
+          }
+        }
+      }
+    }
+    return Array.from(mergedMap.values());
+  }, [selectedTemplates, layers, items, availableFonts, targets, subtitleConfig]);
 
   return (
-    <div className="dc-modal-backdrop" onClick={onClose}>
+    <div className="dc-modal-backdrop" onClick={() => { if (!submitting) onClose(); }}>
       <div className="dc-modal" onClick={(e) => e.stopPropagation()} style={{ width: 500, padding: 16, gap: 12 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <strong style={{ fontSize: 14 }}>批量统一套用多层特效导出</strong>
-          <button onClick={onClose}><X size={16} /></button>
+          <button disabled={submitting} onClick={onClose}><X size={16} /></button>
         </div>
 
         <div style={{ padding: 10, borderRadius: 8, background: 'var(--card)', border: '1px solid var(--border)', fontSize: 12, display: 'flex', flexDirection: 'column', gap: 4 }}>
@@ -3915,12 +4689,19 @@ const BatchExportV2Modal: React.FC<{
               <button
                 className="dc-btn dc-btn-xs"
                 onClick={async () => {
-                  const picked = await window.dramacut.pickFilesOrFolders({
-                    title: '选择本次特效批量导出父目录',
-                    multiple: false,
-                    directories: true
-                  });
-                  if (picked[0]) setCustomParentDir(picked[0]);
+                  try {
+                    const picked = await window.dramacut.pickFilesOrFolders({
+                      title: '选择本次特效批量导出父目录',
+                      multiple: false,
+                      directories: true
+                    });
+                    if (picked[0]) setCustomParentDir(picked[0]);
+                  } catch (err) {
+                    const errSnap = await window.dramacut
+                      .setStatusMessage(formatIPCError(err))
+                      .catch(() => null);
+                    if (errSnap) useStudioStore.getState().setSnapshot(errSnap);
+                  }
                 }}
               >
                 <FolderOpen size={11} />
@@ -3960,26 +4741,32 @@ const BatchExportV2Modal: React.FC<{
         </div>
 
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-          <button className="dc-btn" onClick={onClose}>取消</button>
+          <button className="dc-btn" disabled={submitting} onClick={onClose}>取消</button>
           <button
             className="dc-btn dc-btn-primary"
-            disabled={targets.length === 0}
+            disabled={submitting || targets.length === 0}
             onClick={async () => {
-              const cleanedRot: Record<string, string> = {};
-              for (const [k, v] of Object.entries(rotByLayer)) {
-                if (v) cleanedRot[k] = v;
+              if (submitting) return;
+              setSubmitting(true);
+              try {
+                const cleanedRot: Record<string, string> = {};
+                for (const [k, v] of Object.entries(rotByLayer)) {
+                  if (v) cleanedRot[k] = v;
+                }
+                const snap = await runStudioAction(() =>
+                  window.dramacut.enqueueEffectsV2Batch({
+                    itemIDs: targets.map((i) => i.id),
+                    autoSendToStitchSlotID: sendToSlotID || null,
+                    templateIDs: selectedTemplates.map((t) => t.id),
+                    tagRotationByLayerID: cleanedRot,
+                    customParentDir: customParentDir.trim() || null,
+                    batchName: customBatchName.trim() || null
+                  })
+                );
+                if (snap) onClose();
+              } finally {
+                setSubmitting(false);
               }
-              await runStudioAction(() =>
-                window.dramacut.enqueueEffectsV2Batch({
-                  itemIDs: targets.map((i) => i.id),
-                  autoSendToStitchSlotID: sendToSlotID || null,
-                  templateIDs: selectedTemplates.map((t) => t.id),
-                  tagRotationByLayerID: cleanedRot,
-                  customParentDir: customParentDir.trim() || null,
-                  batchName: customBatchName.trim() || null
-                })
-              );
-              onClose();
             }}
           >
             加入导出队列 ({totalOutputs} 条){missingFonts.length > 0 ? ' · 按默认字体' : ''}
@@ -3996,27 +4783,46 @@ const SendToStitchModal: React.FC<{
   layers: EffectsLayer[];
   stitchSlots: Array<{ id: string; name: string }>;
   availableFonts: EffectsFontItem[];
+  subtitleConfig: EffectsSubtitleConfig;
   onOpenFontManager: () => void;
   onClose: () => void;
-}> = ({ items, baseItem, layers, stitchSlots, availableFonts, onOpenFontManager, onClose }) => {
+}> = ({
+  items,
+  baseItem,
+  layers,
+  stitchSlots,
+  availableFonts,
+  subtitleConfig,
+  onOpenFontManager,
+  onClose
+}) => {
   const checked = items.filter((i) => i.selectedForBatch);
   const [slotID, setSlotID] = useState(stitchSlots[0]?.id ?? '');
   const [mode, setMode] = useState<'single' | 'batch'>(checked.length > 1 ? 'batch' : 'single');
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !submitting) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [submitting, onClose]);
 
   const missingFonts = useMemo(() => {
     const targetIDs =
       mode === 'single' && baseItem
         ? [baseItem.id]
         : (checked.length > 0 ? checked : items).map((i) => i.id);
-    return findMissingFontsInLayers(layers, items, availableFonts, targetIDs);
-  }, [mode, baseItem, checked, items, layers, availableFonts]);
+    return findMissingFontsInLayers(layers, items, availableFonts, targetIDs, subtitleConfig);
+  }, [mode, baseItem, checked, items, layers, availableFonts, subtitleConfig]);
 
   return (
-    <div className="dc-modal-backdrop" onClick={onClose}>
+    <div className="dc-modal-backdrop" onClick={() => { if (!submitting) onClose(); }}>
       <div className="dc-modal" onClick={(e) => e.stopPropagation()} style={{ width: 420, padding: 16, gap: 12 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <strong style={{ fontSize: 14 }}>导出并一键送入拼接台槽位</strong>
-          <button onClick={onClose}><X size={16} /></button>
+          <button disabled={submitting} onClick={onClose}><X size={16} /></button>
         </div>
 
         <div style={{ display: 'flex', gap: 6 }}>
@@ -4077,25 +4883,32 @@ const SendToStitchModal: React.FC<{
         </label>
 
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-          <button className="dc-btn" onClick={onClose}>取消</button>
+          <button className="dc-btn" disabled={submitting} onClick={onClose}>取消</button>
           <button
             className="dc-btn dc-btn-primary"
-            disabled={!slotID}
+            disabled={submitting || !slotID}
             onClick={async () => {
-              if (mode === 'single' && baseItem) {
-                await runStudioAction(() =>
-                  window.dramacut.exportEffectsV2Single({ autoSendToStitchSlotID: slotID })
-                );
-              } else {
-                const targets = checked.length > 0 ? checked : items;
-                await runStudioAction(() =>
-                  window.dramacut.enqueueEffectsV2Batch({
-                    itemIDs: targets.map((i) => i.id),
-                    autoSendToStitchSlotID: slotID
-                  })
-                );
+              if (submitting) return;
+              setSubmitting(true);
+              try {
+                let snap = null;
+                if (mode === 'single' && baseItem) {
+                  snap = await runStudioAction(() =>
+                    window.dramacut.exportEffectsV2Single({ autoSendToStitchSlotID: slotID })
+                  );
+                } else {
+                  const targets = checked.length > 0 ? checked : items;
+                  snap = await runStudioAction(() =>
+                    window.dramacut.enqueueEffectsV2Batch({
+                      itemIDs: targets.map((i) => i.id),
+                      autoSendToStitchSlotID: slotID
+                    })
+                  );
+                }
+                if (snap) onClose();
+              } finally {
+                setSubmitting(false);
               }
-              onClose();
             }}
           >
             渲染并送入槽位
@@ -4108,12 +4921,35 @@ const SendToStitchModal: React.FC<{
 
 const SaveTemplateV2Modal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
   const [name, setName] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !submitting) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [submitting, onClose]);
+
+  const submit = async () => {
+    if (submitting || !name.trim()) return;
+    setSubmitting(true);
+    try {
+      const snap = await runStudioAction(() =>
+        window.dramacut.saveEffectsMultiLayerTemplate(name.trim())
+      );
+      if (snap) onClose();
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   return (
-    <div className="dc-modal-backdrop" onClick={onClose}>
+    <div className="dc-modal-backdrop" onClick={() => { if (!submitting) onClose(); }}>
       <div className="dc-modal" onClick={(e) => e.stopPropagation()} style={{ width: 390, padding: 16, gap: 12 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <strong style={{ fontSize: 14 }}>保存为跨项目多层特效模板</strong>
-          <button onClick={onClose}><X size={16} /></button>
+          <button disabled={submitting} onClick={onClose}><X size={16} /></button>
         </div>
         <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
           将保存所有「全局模板」作用域图层的位置、时间策略、槽位绑定与混音参数，跨剧项目随时一键复用。
@@ -4124,18 +4960,16 @@ const SaveTemplateV2Modal: React.FC<{ onClose: () => void }> = ({ onClose }) => 
           placeholder="例如：美区 PayPal 到账+金币雨+底部免责"
           value={name}
           onChange={(e) => setName(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing) void submit();
+          }}
         />
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-          <button className="dc-btn" onClick={onClose}>取消</button>
+          <button className="dc-btn" disabled={submitting} onClick={onClose}>取消</button>
           <button
             className="dc-btn dc-btn-primary"
-            disabled={!name.trim()}
-            onClick={async () => {
-              await runStudioAction(() =>
-                window.dramacut.saveEffectsMultiLayerTemplate(name.trim())
-              );
-              onClose();
-            }}
+            disabled={submitting || !name.trim()}
+            onClick={() => void submit()}
           >
             保存模板
           </button>
@@ -4151,6 +4985,13 @@ const TagPresetsModal: React.FC<{
   extraTags: string[];
   onClose: () => void;
 }> = ({ presets, tagCatalog, extraTags, onClose }) => {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
   const keys = Array.from(
     new Set([
       ...Object.keys(presets),

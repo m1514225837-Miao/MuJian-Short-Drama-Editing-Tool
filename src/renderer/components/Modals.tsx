@@ -35,6 +35,23 @@ const NewProjectModal: React.FC = () => {
   const open = useStudioStore((s) => s.showNewProjectModal);
   const setOpen = useStudioStore((s) => s.setShowNewProjectModal);
   const [name, setName] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!open) {
+      setName('');
+      setSubmitting(false);
+    }
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !submitting) setOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, submitting, setOpen]);
 
   if (!open) return null;
 
@@ -43,17 +60,25 @@ const NewProjectModal: React.FC = () => {
   const previewName = name.trim() || DEFAULT_PROJECT_NAME;
 
   const submit = async () => {
-    await runStudioAction(() => window.dramacut.createProject(name.trim()));
-    setName('');
-    setOpen(false);
+    if (submitting) return;
+    setSubmitting(true);
+    try {
+      const snap = await runStudioAction(() => window.dramacut.createProject(name.trim()));
+      if (snap) {
+        setName('');
+        setOpen(false);
+      }
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
-    <div className="dc-modal-backdrop" onClick={() => setOpen(false)}>
+    <div className="dc-modal-backdrop" onClick={() => { if (!submitting) setOpen(false); }}>
       <div className="dc-modal" onClick={(e) => e.stopPropagation()} style={{ width: 410, padding: 16, gap: 12 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <strong style={{ fontSize: 14 }}>新建短剧项目</strong>
-          <button onClick={() => setOpen(false)}><X size={16} /></button>
+          <button disabled={submitting} onClick={() => setOpen(false)}><X size={16} /></button>
         </div>
         <input
           className="dc-input"
@@ -61,7 +86,9 @@ const NewProjectModal: React.FC = () => {
           placeholder={`请输入剧名或项目名称（留空默认「${DEFAULT_PROJECT_NAME}」）…`}
           value={name}
           onChange={(e) => setName(e.target.value)}
-          onKeyDown={(e) => e.key === 'Enter' && void submit()}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing) void submit();
+          }}
         />
         {exportRoot && (
           <div style={{ fontSize: 11, color: 'var(--text-tertiary)', wordBreak: 'break-all' }}>
@@ -69,8 +96,10 @@ const NewProjectModal: React.FC = () => {
           </div>
         )}
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-          <button className="dc-btn" onClick={() => setOpen(false)}>取消</button>
-          <button className="dc-btn dc-btn-primary" onClick={() => void submit()}>创建项目</button>
+          <button className="dc-btn" disabled={submitting} onClick={() => setOpen(false)}>取消</button>
+          <button className="dc-btn dc-btn-primary" disabled={submitting} onClick={() => void submit()}>
+            创建项目
+          </button>
         </div>
       </div>
     </div>
@@ -83,13 +112,24 @@ const RenameProjectModal: React.FC = () => {
   const setTarget = useStudioStore((s) => s.setRenameProjectTarget);
   const [name, setName] = useState('');
   const [renameExportFolder, setRenameExportFolder] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
     if (target) {
       setName(target.name);
       setRenameExportFolder(true);
+      setSubmitting(false);
     }
   }, [target]);
+
+  useEffect(() => {
+    if (!target) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !submitting) setTarget(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [target, submitting, setTarget]);
 
   if (!target) return null;
 
@@ -115,28 +155,37 @@ const RenameProjectModal: React.FC = () => {
   );
 
   const submit = async () => {
-    if (!trimmed || nameTaken) return;
-    await runStudioAction(() =>
-      window.dramacut.renameProject(target.id, trimmed, {
-        renameExportFolder: hasExportFolder ? renameExportFolder : false
-      })
-    );
-    setTarget(null);
+    if (submitting || !trimmed || nameTaken) return;
+    setSubmitting(true);
+    try {
+      const snap = await runStudioAction(() =>
+        window.dramacut.renameProject(target.id, trimmed, {
+          renameExportFolder: hasExportFolder ? renameExportFolder : false
+        })
+      );
+      if (snap) {
+        setTarget(null);
+      }
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
-    <div className="dc-modal-backdrop" onClick={() => setTarget(null)}>
+    <div className="dc-modal-backdrop" onClick={() => { if (!submitting) setTarget(null); }}>
       <div className="dc-modal" onClick={(e) => e.stopPropagation()} style={{ width: 420, padding: 16, gap: 12 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <strong style={{ fontSize: 14 }}>重命名项目</strong>
-          <button onClick={() => setTarget(null)}><X size={16} /></button>
+          <button disabled={submitting} onClick={() => setTarget(null)}><X size={16} /></button>
         </div>
         <input
           className="dc-input"
           autoFocus
           value={name}
           onChange={(e) => setName(e.target.value)}
-          onKeyDown={(e) => e.key === 'Enter' && void submit()}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing) void submit();
+          }}
         />
         {nameTaken && (
           <div style={{ fontSize: 11.5, color: 'var(--danger)' }}>
@@ -172,10 +221,10 @@ const RenameProjectModal: React.FC = () => {
           </div>
         )}
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-          <button className="dc-btn" onClick={() => setTarget(null)}>取消</button>
+          <button className="dc-btn" disabled={submitting} onClick={() => setTarget(null)}>取消</button>
           <button
             className="dc-btn dc-btn-primary"
-            disabled={!trimmed || nameTaken}
+            disabled={submitting || !trimmed || nameTaken}
             onClick={() => void submit()}
           >
             确定
@@ -199,6 +248,7 @@ const AnalysisModal: React.FC = () => {
   const [customPrompt, setCustomPrompt] = useState(project?.customFocusPrompt ?? '');
   const [budget, setBudget] = useState(String(project?.budget ?? 15));
   const [estimate, setEstimate] = useState<{ voice: number; vision: number }>({ voice: 0, vision: 0 });
+  const [submitting, setSubmitting] = useState(false);
 
   const checkedIDs = getCheckedSourceIDs(project, checkedMap);
 
@@ -207,44 +257,71 @@ const AnalysisModal: React.FC = () => {
     setFocusStyle(project.focusStyle);
     setCustomPrompt(project.customFocusPrompt);
     setBudget(String(project.budget));
+    setSubmitting(false);
   }, [open, project?.id]);
 
   useEffect(() => {
     if (!open || !project) return;
+    let cancelled = false;
     void window.dramacut
       .estimateAnalysis(checkedIDs, includeAnalyzed, keepTranscript)
-      .then(setEstimate)
-      .catch(() => setEstimate({ voice: 0, vision: 0 }));
+      .then((res) => {
+        if (!cancelled) setEstimate(res);
+      })
+      .catch(() => {
+        if (!cancelled) setEstimate({ voice: 0, vision: 0 });
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [open, project?.id, checkedIDs.join(','), includeAnalyzed, keepTranscript]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !submitting) setOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, submitting, setOpen]);
 
   if (!open || !project) return null;
 
   const totalCost = estimate.voice + estimate.vision;
 
   const handleStart = async () => {
-    await runStudioAction(() =>
-      window.dramacut.updateProject({
-        focusStyle,
-        customFocusPrompt: customPrompt,
-        budget: Math.max(0.5, Number(budget) || 15)
-      })
-    );
-    await runStudioAction(() =>
-      window.dramacut.enqueueAnalyze({
-        checkedIDs,
-        includeAnalyzed,
-        keepTranscript
-      })
-    );
-    setOpen(false);
+    if (submitting || checkedIDs.length === 0) return;
+    setSubmitting(true);
+    try {
+      const snap1 = await runStudioAction(() =>
+        window.dramacut.updateProject({
+          focusStyle,
+          customFocusPrompt: customPrompt,
+          budget: Math.max(0.5, Number(budget) || 15)
+        })
+      );
+      if (!snap1) return;
+      const snap2 = await runStudioAction(() =>
+        window.dramacut.enqueueAnalyze({
+          checkedIDs,
+          includeAnalyzed,
+          keepTranscript
+        })
+      );
+      if (snap2) {
+        setOpen(false);
+      }
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
-    <div className="dc-modal-backdrop" onClick={() => setOpen(false)}>
+    <div className="dc-modal-backdrop" onClick={() => { if (!submitting) setOpen(false); }}>
       <div className="dc-modal" onClick={(e) => e.stopPropagation()} style={{ width: 520, padding: 16, gap: 12 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <strong style={{ fontSize: 14.5 }}>配置并启动 AI 剧集分析 ({checkedIDs.length} 集已勾选)</strong>
-          <button onClick={() => setOpen(false)}><X size={16} /></button>
+          <button disabled={submitting} onClick={() => setOpen(false)}><X size={16} /></button>
         </div>
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -334,10 +411,10 @@ const AnalysisModal: React.FC = () => {
         </div>
 
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-          <button className="dc-btn" onClick={() => setOpen(false)}>取消</button>
+          <button className="dc-btn" disabled={submitting} onClick={() => setOpen(false)}>取消</button>
           <button
             className="dc-btn dc-btn-primary"
-            disabled={checkedIDs.length === 0}
+            disabled={submitting || checkedIDs.length === 0}
             onClick={() => void handleStart()}
           >
             <Play size={12} fill="currentColor" />
@@ -353,12 +430,15 @@ const ImportConflictModal: React.FC = () => {
   const snapshot = useStudioStore((s) => s.snapshot);
   const conflict = snapshot?.pendingImportConflict;
   const [session, setSession] = useState<ImportConflictSession | null>(null);
+  const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
     if (conflict) {
       setSession(JSON.parse(JSON.stringify(conflict)));
+      setSubmitting(false);
     } else {
       setSession(null);
+      setSubmitting(false);
     }
   }, [conflict?.id]);
 
@@ -457,13 +537,31 @@ const ImportConflictModal: React.FC = () => {
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
           <button
             className="dc-btn"
-            onClick={() => void runStudioAction(() => window.dramacut.cancelImportConflicts())}
+            disabled={submitting}
+            onClick={async () => {
+              if (submitting) return;
+              setSubmitting(true);
+              try {
+                await runStudioAction(() => window.dramacut.cancelImportConflicts());
+              } finally {
+                setSubmitting(false);
+              }
+            }}
           >
             放弃冲突导入
           </button>
           <button
             className="dc-btn dc-btn-primary"
-            onClick={() => void runStudioAction(() => window.dramacut.resolveImportConflicts(session))}
+            disabled={submitting}
+            onClick={async () => {
+              if (submitting) return;
+              setSubmitting(true);
+              try {
+                await runStudioAction(() => window.dramacut.resolveImportConflicts(session));
+              } finally {
+                setSubmitting(false);
+              }
+            }}
           >
             确认处理并导入
           </button>
@@ -474,20 +572,28 @@ const ImportConflictModal: React.FC = () => {
 };
 
 const ExportPlayerModal: React.FC = () => {
-  const snapshot = useStudioStore((s) => s.snapshot);
-  const record = useStudioStore((s) => s.exportPlayerRecord);
-  const setRecord = useStudioStore((s) => s.setExportPlayerRecord);
+  const target = useStudioStore((s) => s.exportPlayerRecord);
+  const setTarget = useStudioStore((s) => s.setExportPlayerRecord);
   const setActiveModule = useStudioStore((s) => s.setActiveModule);
-  const project = getCurrentProject(snapshot);
 
-  if (!record || !project) return null;
+  useEffect(() => {
+    if (!target) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setTarget(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [target, setTarget]);
+
+  if (!target) return null;
+  const { record, projectID } = target;
 
   return (
-    <div className="dc-modal-backdrop" onClick={() => setRecord(null)}>
+    <div className="dc-modal-backdrop" onClick={() => setTarget(null)}>
       <div className="dc-modal" onClick={(e) => e.stopPropagation()} style={{ width: 520, padding: 14, gap: 10 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <strong className="truncate" style={{ fontSize: 13.5 }}>{record.title}</strong>
-          <button onClick={() => setRecord(null)}><X size={16} /></button>
+          <button onClick={() => setTarget(null)}><X size={16} /></button>
         </div>
         <div style={{ height: 480, background: '#05070B', borderRadius: 8, overflow: 'hidden' }}>
           <video
@@ -504,7 +610,7 @@ const ExportPlayerModal: React.FC = () => {
           <div style={{ display: 'flex', gap: 6 }}>
             <button
               className="dc-btn dc-btn-xs"
-              onClick={() => void window.dramacut.openInFileManager(record.path, true)}
+              onClick={() => void window.dramacut.openInFileManager(record.path, true).catch(() => {})}
             >
               <FolderOpen size={12} />
               打开位置
@@ -512,9 +618,13 @@ const ExportPlayerModal: React.FC = () => {
             <button
               className="dc-btn dc-btn-primary dc-btn-xs"
               onClick={async () => {
-                await runStudioAction(() => window.dramacut.sendExportRecordToEffects(record, project.id));
-                setRecord(null);
-                setActiveModule('effects');
+                const snap = await runStudioAction(() =>
+                  window.dramacut.sendExportRecordToEffects(record, projectID)
+                );
+                if (snap) {
+                  setTarget(null);
+                  setActiveModule('effects');
+                }
               }}
             >
               <Wand2 size={12} />
@@ -529,6 +639,18 @@ const ExportPlayerModal: React.FC = () => {
 
 const IssueAlertModal: React.FC = () => {
   const issue = useStudioStore((s) => s.snapshot?.issue ?? '');
+
+  useEffect(() => {
+    if (!issue) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        void runStudioAction(() => window.dramacut.clearIssue());
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [issue]);
+
   if (!issue) return null;
 
   return (

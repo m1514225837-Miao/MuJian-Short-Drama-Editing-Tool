@@ -8,7 +8,7 @@ const zhCollator = new Intl.Collator('zh-CN', { sensitivity: 'base' });
 
 // Standard Mandarin pinyin initial boundaries (sorted in zh-CN pinyin order)
 const PINYIN_BOUNDARIES: Array<[string, string]> = [
-  ['a', '阿'],
+  ['a', '吖'],
   ['b', '八'],
   ['c', '嚓'],
   ['d', '哒'],
@@ -21,13 +21,13 @@ const PINYIN_BOUNDARIES: Array<[string, string]> = [
   ['l', '垃'],
   ['m', '妈'],
   ['n', '拿'],
-  ['o', '噢'],
-  ['p', '啪'],
+  ['o', '喔'],
+  ['p', '趴'],
   ['q', '七'],
   ['r', '呥'],
   ['s', '仨'],
   ['t', '他'],
-  ['w', '哇'],
+  ['w', '挖'],
   ['x', '夕'],
   ['y', '丫'],
   ['z', '匝']
@@ -203,6 +203,16 @@ export function getChineseInitial(ch: string): string {
   return matched;
 }
 
+export function getChineseInitials(ch: string): string[] {
+  if (!ch) return [];
+  const known = COMMON_CHAR_PINYIN[ch];
+  if (known && known.length > 0) {
+    return Array.from(new Set(known.map((py) => py[0]).filter(Boolean)));
+  }
+  const single = getChineseInitial(ch);
+  return single ? [single] : [];
+}
+
 export function toPinyinInitials(text: string): string {
   let out = '';
   for (const ch of text) {
@@ -213,6 +223,30 @@ export function toPinyinInitials(text: string): string {
     }
   }
   return out;
+}
+
+export function toPinyinInitialVariants(text: string): string[] {
+  let variants = [''];
+  for (const ch of text) {
+    if (isCJKChar(ch)) {
+      const inits = getChineseInitials(ch);
+      if (inits.length > 1) {
+        const next: string[] = [];
+        for (const base of variants) {
+          for (const init of inits) {
+            if (next.length < 16) next.push(base + init);
+          }
+        }
+        variants = next;
+      } else if (inits.length === 1) {
+        variants = variants.map((v) => v + inits[0]);
+      }
+    } else if (/[a-zA-Z0-9]/.test(ch)) {
+      const low = ch.toLowerCase();
+      variants = variants.map((v) => v + low);
+    }
+  }
+  return variants;
 }
 
 export function toFullPinyinVariants(text: string): string[] {
@@ -250,8 +284,8 @@ export function matchesTextOrPinyin(target: string, token: string): boolean {
 
   // Only run pinyin matching when query contains ASCII letters
   if (/^[a-z0-9]+$/.test(q)) {
-    const initials = toPinyinInitials(target);
-    if (initials.includes(q)) return true;
+    const initialVariants = toPinyinInitialVariants(target);
+    if (initialVariants.some((v) => v.includes(q))) return true;
     const fullVariants = toFullPinyinVariants(target);
     if (fullVariants.some((v) => v.includes(q))) return true;
   }
@@ -417,38 +451,56 @@ export function buildHighlightSegments(text: string, rawQuery: string): Highligh
   if (tokens.length === 0) return [{ text, hit: false }];
 
   const chars = Array.from(text);
+  const lowerChars = chars.map((ch) => ch.toLowerCase());
   const hitMask = new Array<boolean>(chars.length).fill(false);
-  const lowerText = text.toLowerCase();
 
   for (const tok of tokens) {
-    // 1. Direct substring match
-    let idx = lowerText.indexOf(tok);
+    const tokChars = Array.from(tok.toLowerCase());
+    if (tokChars.length === 0) continue;
+
+    // 1. Direct substring match on code points (safe for surrogate pairs / emoji)
     let directMatched = false;
-    while (idx >= 0) {
-      directMatched = true;
-      for (let i = idx; i < Math.min(chars.length, idx + tok.length); i++) {
-        hitMask[i] = true;
+    for (let i = 0; i <= lowerChars.length - tokChars.length; i++) {
+      let ok = true;
+      for (let j = 0; j < tokChars.length; j++) {
+        if (lowerChars[i + j] !== tokChars[j]) {
+          ok = false;
+          break;
+        }
       }
-      idx = lowerText.indexOf(tok, idx + tok.length);
+      if (ok) {
+        directMatched = true;
+        for (let j = 0; j < tokChars.length; j++) {
+          hitMask[i + j] = true;
+        }
+      }
     }
 
-    // 2. Pinyin-initial match span fallback
+    // 2. Pinyin-initial match span fallback (supporting polyphones)
     if (!directMatched && /^[a-z0-9]+$/.test(tok)) {
-      const charInitials: Array<{ chIdx: number; init: string }> = [];
+      const charInitials: Array<{ chIdx: number; inits: string[] }> = [];
       for (let i = 0; i < chars.length; i++) {
         const ch = chars[i];
         if (isCJKChar(ch)) {
-          const init = getChineseInitial(ch);
-          if (init) charInitials.push({ chIdx: i, init });
+          const inits = getChineseInitials(ch);
+          if (inits.length > 0) charInitials.push({ chIdx: i, inits });
         } else if (/[a-zA-Z0-9]/.test(ch)) {
-          charInitials.push({ chIdx: i, init: ch.toLowerCase() });
+          charInitials.push({ chIdx: i, inits: [ch.toLowerCase()] });
         }
       }
-      const joined = charInitials.map((x) => x.init).join('');
-      const pIdx = joined.indexOf(tok);
-      if (pIdx >= 0) {
-        for (let k = pIdx; k < Math.min(charInitials.length, pIdx + tok.length); k++) {
-          hitMask[charInitials[k].chIdx] = true;
+      for (let start = 0; start <= charInitials.length - tokChars.length; start++) {
+        let ok = true;
+        for (let j = 0; j < tokChars.length; j++) {
+          if (!charInitials[start + j].inits.includes(tokChars[j])) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          for (let j = 0; j < tokChars.length; j++) {
+            hitMask[charInitials[start + j].chIdx] = true;
+          }
+          break;
         }
       }
     }

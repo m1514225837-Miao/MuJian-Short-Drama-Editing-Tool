@@ -63,7 +63,7 @@ export function loadSingleEffectsFont(font: EffectsFontItem): Promise<boolean> {
   }
   const sig = buildFontSignature(font);
   const existing = registry.get(font.id);
-  if (existing && existing.signature === sig) {
+  if (existing && existing.signature === sig && existing.status !== 'error') {
     return existing.promise;
   }
   if (existing) {

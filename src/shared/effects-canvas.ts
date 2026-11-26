@@ -203,19 +203,20 @@ export function evaluateEffectsFrameState(
     }
   }
 
+  const safeTime = Number.isFinite(time) ? Math.max(0, time) : 0;
   const rewardEvents = enabledEvents.filter((e) => e.kind === '领奖飞币');
   let watchProgress = 1.0;
   if (rewardEvents.length === 0) {
     const period = Math.max(3.0, getEffectiveIntervalSeconds(config));
-    watchProgress = (time % period) / period;
+    watchProgress = Math.max(0, Math.min(1, (safeTime % period) / period));
   } else {
-    const nextIdx = rewardEvents.findIndex((e) => e.timestamp >= time);
+    const nextIdx = rewardEvents.findIndex((e) => e.timestamp >= safeTime);
     if (nextIdx >= 0) {
       const nextTime = rewardEvents[nextIdx].timestamp;
       const prevReset =
         nextIdx === 0 ? 0.0 : Math.min(nextTime - 0.5, rewardEvents[nextIdx - 1].timestamp + 1.25);
       const span = Math.max(0.4, nextTime - prevReset);
-      watchProgress = Math.max(0, Math.min(1, (time - prevReset) / span));
+      watchProgress = Math.max(0, Math.min(1, (safeTime - prevReset) / span));
     } else {
       watchProgress = 1.0;
     }
@@ -373,6 +374,8 @@ function walletBadgeStyleSpec(style: EffectsWalletBadgeStyle): [string, string, 
       return ['rgb(31, 194, 82)', 'rgb(10, 148, 56)', '¥'];
     case '支付宝':
       return ['rgb(23, 128, 250)', 'rgb(10, 87, 209)', '支'];
+    default:
+      return ['rgb(0, 112, 217)', 'rgb(0, 51, 143)', '$'];
   }
 }
 
@@ -385,38 +388,40 @@ function drawWalletBadge(
 ): void {
   const radius = rect.w * 0.24;
   ctx.save();
-  ctx.beginPath();
-  ctx.roundRect(rect.x, rect.y, rect.w, rect.h, radius);
-  ctx.clip();
+  try {
+    ctx.beginPath();
+    ctx.roundRect(rect.x, rect.y, rect.w, rect.h, radius);
+    ctx.clip();
 
-  if (customIcon) {
-    ctx.drawImage(customIcon as never, rect.x, rect.y, rect.w, rect.h);
+    if (customIcon) {
+      ctx.drawImage(customIcon as never, rect.x, rect.y, rect.w, rect.h);
+      return;
+    }
+
+    const [c1, c2, glyph] = walletBadgeStyleSpec(style);
+    const grad = ctx.createLinearGradient(rect.x, rect.y, rect.x, rect.y + rect.h);
+    grad.addColorStop(0, c1);
+    grad.addColorStop(1, c2);
+    ctx.fillStyle = grad;
+    ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
+
+    drawText(
+      ctx,
+      glyph,
+      {
+        x: rect.x + 3 * unit,
+        y: rect.y + 3 * unit,
+        w: rect.w - 6 * unit,
+        h: rect.h - 6 * unit
+      },
+      glyph.length > 1 ? rect.h * 0.36 : rect.h * 0.56,
+      800,
+      '#ffffff',
+      'center'
+    );
+  } finally {
     ctx.restore();
-    return;
   }
-
-  const [c1, c2, glyph] = walletBadgeStyleSpec(style);
-  const grad = ctx.createLinearGradient(rect.x, rect.y, rect.x, rect.y + rect.h);
-  grad.addColorStop(0, c1);
-  grad.addColorStop(1, c2);
-  ctx.fillStyle = grad;
-  ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
-
-  drawText(
-    ctx,
-    glyph,
-    {
-      x: rect.x + 3 * unit,
-      y: rect.y + 3 * unit,
-      w: rect.w - 6 * unit,
-      h: rect.h - 6 * unit
-    },
-    glyph.length > 1 ? rect.h * 0.36 : rect.h * 0.56,
-    800,
-    '#ffffff',
-    'center'
-  );
-  ctx.restore();
 }
 
 export function drawEffectsOverlay(
@@ -428,13 +433,17 @@ export function drawEffectsOverlay(
   events: EffectsEvent[],
   customIcon: CanvasImageSourceLike | null = null
 ): void {
-  if (width <= 16 || height <= 16) return;
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 16 || height <= 16) return;
 
-  const clampedScale = Math.max(0.68, Math.min(1.4, config.overlayScale));
-  const clampedInset = Math.max(0.02, Math.min(0.14, config.topSafeInsetRatio));
+  const rawScale = Number.isFinite(config.overlayScale) ? config.overlayScale : 1;
+  const rawInset = Number.isFinite(config.topSafeInsetRatio) ? config.topSafeInsetRatio : 0.055;
+  const clampedScale = Math.max(0.68, Math.min(1.4, rawScale));
+  const clampedInset = Math.max(0.02, Math.min(0.14, rawInset));
   const unit = (Math.min(width, height) / 1080) * clampedScale;
-  const state = evaluateEffectsFrameState(time, config, events);
+  const safeTime = Number.isFinite(time) ? Math.max(0, time) : 0;
+  const state = evaluateEffectsFrameState(safeTime, config, events);
   const toggles = config.toggles;
+  const currencyGlyph = (config.currencySymbol || '').trim().slice(0, 1) || '$';
 
   const topMargin = Math.max(12 * unit, height * clampedInset);
   const sideMargin = Math.max(16 * unit, width * 0.036);
@@ -482,7 +491,7 @@ export function drawEffectsOverlay(
     ctx.arc(ringCx, ringCy, ringR, -Math.PI * 0.5, endAngle, false);
     ctx.stroke();
 
-    drawCoin(ctx, ringCx, ringCy, ringR * 0.58, 1.0, '$', unit * 0.7);
+    drawCoin(ctx, ringCx, ringCy, ringR * 0.58, 1.0, currencyGlyph, unit * 0.7);
 
     drawText(
       ctx,
@@ -953,13 +962,21 @@ export function renderEffectsOverlaySoftwareRGBA(
   events: EffectsEvent[],
   target?: Uint8Array
 ): Uint8Array {
-  const buf = target ?? new Uint8Array(width * height * 4);
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return target ?? new Uint8Array(0);
+  }
+  const safeW = Math.floor(width);
+  const safeH = Math.floor(height);
+  const buf = target ?? new Uint8Array(safeW * safeH * 4);
   buf.fill(0);
 
-  const clampedScale = Math.max(0.68, Math.min(1.4, config.overlayScale));
-  const clampedInset = Math.max(0.02, Math.min(0.14, config.topSafeInsetRatio));
-  const unit = (Math.min(width, height) / 1080) * clampedScale;
-  const state = evaluateEffectsFrameState(time, config, events);
+  const rawScale = Number.isFinite(config.overlayScale) ? config.overlayScale : 1;
+  const rawInset = Number.isFinite(config.topSafeInsetRatio) ? config.topSafeInsetRatio : 0.055;
+  const clampedScale = Math.max(0.68, Math.min(1.4, rawScale));
+  const clampedInset = Math.max(0.02, Math.min(0.14, rawInset));
+  const unit = (Math.min(safeW, safeH) / 1080) * clampedScale;
+  const safeTime = Number.isFinite(time) ? Math.max(0, time) : 0;
+  const state = evaluateEffectsFrameState(safeTime, config, events);
   const topMargin = Math.max(12 * unit, height * clampedInset);
   const sideMargin = Math.max(16 * unit, width * 0.036);
   const hudHeight = 68 * unit;

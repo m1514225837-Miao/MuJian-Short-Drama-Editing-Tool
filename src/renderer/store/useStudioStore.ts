@@ -115,7 +115,7 @@ export interface StudioUIState {
   showQueuePopover: boolean;
   trimTarget: TrimModalTarget | null;
   editEpisodeSourceID: string | null;
-  exportPlayerRecord: ExportRecord | null;
+  exportPlayerRecord: { record: ExportRecord; projectID: string } | null;
 
   stitchTrimTarget: { slotID: string; itemID: string } | null;
   stitchMontagePickerSlotID: string | null;
@@ -161,7 +161,7 @@ export interface StudioUIState {
   setShowQueuePopover: (open: boolean) => void;
   setTrimTarget: (target: TrimModalTarget | null) => void;
   setEditEpisodeSourceID: (sourceID: string | null) => void;
-  setExportPlayerRecord: (record: ExportRecord | null) => void;
+  setExportPlayerRecord: (target: { record: ExportRecord; projectID: string } | null) => void;
 
   setStitchTrimTarget: (target: { slotID: string; itemID: string } | null) => void;
   setStitchMontagePickerSlotID: (slotID: string | null) => void;
@@ -252,7 +252,18 @@ export const useStudioStore = create<StudioUIState>((set) => ({
 
   setSnapshot: (snapshot) =>
     set((state) => {
+      if (
+        snapshot.stateVersion != null &&
+        state.snapshot?.stateVersion != null &&
+        snapshot.stateVersion < state.snapshot.stateVersion
+      ) {
+        return state;
+      }
+
+      const prevProj = getCurrentProject(state.snapshot);
       const proj = getCurrentProject(snapshot);
+      const projectChanged = (prevProj?.id ?? null) !== (proj?.id ?? null);
+
       let nextFocus = state.focusSourceID;
       if (proj) {
         if (!nextFocus || !proj.sources.some((s) => s.id === nextFocus)) {
@@ -289,9 +300,20 @@ export const useStudioStore = create<StudioUIState>((set) => ({
         nextStitchComboID = null;
       }
 
-      // Keep montage playback & source-bound modals valid if referenced sources/clips were removed
+      // Keep montage playback & source-bound modals valid if project switched or referenced sources/clips changed
       let nextMontagePlayback = state.montagePlayback;
-      if (state.montagePlayback.mode === 'source' || state.montagePlayback.mode === 'pick') {
+      if (projectChanged) {
+        nextMontagePlayback = {
+          mode: 'idle',
+          sourceID: null,
+          from: 0,
+          to: 0,
+          clipIndex: 0,
+          isPlaying: false,
+          playhead: 0,
+          playToken: state.montagePlayback.playToken + 1
+        };
+      } else if (state.montagePlayback.mode === 'source' || state.montagePlayback.mode === 'pick') {
         const stillExists =
           Boolean(proj) &&
           Boolean(state.montagePlayback.sourceID) &&
@@ -308,27 +330,76 @@ export const useStudioStore = create<StudioUIState>((set) => ({
             playToken: state.montagePlayback.playToken + 1
           };
         }
-      } else if (state.montagePlayback.mode === 'timeline' && (!proj || proj.clips.length === 0)) {
-        nextMontagePlayback = {
-          mode: 'idle',
-          sourceID: null,
-          from: 0,
-          to: 0,
-          clipIndex: 0,
-          isPlaying: false,
-          playhead: 0,
-          playToken: state.montagePlayback.playToken + 1
-        };
+      } else if (state.montagePlayback.mode === 'timeline') {
+        if (!proj || proj.clips.length === 0) {
+          nextMontagePlayback = {
+            mode: 'idle',
+            sourceID: null,
+            from: 0,
+            to: 0,
+            clipIndex: 0,
+            isPlaying: false,
+            playhead: 0,
+            playToken: state.montagePlayback.playToken + 1
+          };
+        } else {
+          const totalDur = proj.clips.reduce((s, c) => s + clipLength(c), 0);
+          if (
+            state.montagePlayback.clipIndex >= proj.clips.length ||
+            state.montagePlayback.playhead > totalDur + 0.05
+          ) {
+            const clampedIdx = Math.max(
+              0,
+              Math.min(proj.clips.length - 1, state.montagePlayback.clipIndex)
+            );
+            nextMontagePlayback = {
+              ...state.montagePlayback,
+              clipIndex: clampedIdx,
+              sourceID: proj.clips[clampedIdx]?.source ?? null,
+              to: totalDur,
+              playhead: Math.max(0, Math.min(totalDur, state.montagePlayback.playhead))
+            };
+          }
+        }
       }
+
+      const stitchComboChanged = projectChanged || nextStitchComboID !== state.selectedStitchComboID;
+      const nextStitchPlayback = stitchComboChanged
+        ? {
+            isPlaying: false,
+            playhead: 0,
+            activeSegmentIndex: 0,
+            playToken: state.stitchPlayback.playToken + 1
+          }
+        : state.stitchPlayback;
 
       const nextEditEpisodeSourceID =
         state.editEpisodeSourceID && proj?.sources.some((s) => s.id === state.editEpisodeSourceID)
           ? state.editEpisodeSourceID
           : null;
-      const nextTrimTarget =
-        state.trimTarget && proj?.sources.some((s) => s.id === state.trimTarget!.sourceID)
-          ? state.trimTarget
-          : null;
+
+      let nextTrimTarget: TrimModalTarget | null = null;
+      const curTrim = state.trimTarget;
+      if (curTrim && proj) {
+        const refSource = proj.sources.find((s) => s.id === curTrim.sourceID);
+        if (refSource) {
+          if (curTrim.kind === 'timelineClip') {
+            if (proj.clips.some((c) => c.id === curTrim.clipID)) {
+              nextTrimTarget = curTrim;
+            }
+          } else if (curTrim.kind === 'pickEdit') {
+            if (refSource.reviewed?.[curTrim.pickIndex]) {
+              nextTrimTarget = curTrim;
+            }
+          } else {
+            nextTrimTarget = curTrim;
+          }
+        }
+      }
+
+      const hasStitchSlot = (slotID: string | null): string | null =>
+        slotID && proj?.stitch.slots.some((sl) => sl.id === slotID) ? slotID : null;
+
       const nextStitchTrimTarget =
         state.stitchTrimTarget &&
         proj?.stitch.slots
@@ -343,20 +414,64 @@ export const useStudioStore = create<StudioUIState>((set) => ({
           ?.items.some((it) => it.id === state.stitchSaveToPoolTarget!.itemID)
           ? state.stitchSaveToPoolTarget
           : null;
+      const nextStitchMontagePickerSlotID = hasStitchSlot(state.stitchMontagePickerSlotID);
+      const nextStitchLibraryPickerSlotID = hasStitchSlot(state.stitchLibraryPickerSlotID);
+      const nextStitchExportPickerSlotID = hasStitchSlot(state.stitchExportPickerSlotID);
+
+      const nextRenameProjectTarget =
+        state.renameProjectTarget &&
+        snapshot.library.projects.some((p) => p.id === state.renameProjectTarget!.id)
+          ? state.renameProjectTarget
+          : null;
+      const nextExportPlayerRecord =
+        state.exportPlayerRecord &&
+        snapshot.library.projects
+          .find((p) => p.id === state.exportPlayerRecord!.projectID)
+          ?.exports.some((e) => e.id === state.exportPlayerRecord!.record.id)
+          ? state.exportPlayerRecord
+          : null;
+
+      // Prune checkedSourceMap keys belonging to removed sources/projects
+      let nextCheckedSourceMap = state.checkedSourceMap;
+      const checkedKeys = Object.keys(state.checkedSourceMap);
+      if (checkedKeys.length > 0) {
+        const liveSourceIDs = new Set<string>();
+        for (const p of snapshot.library.projects) {
+          for (const s of p.sources) liveSourceIDs.add(s.id);
+        }
+        if (checkedKeys.some((k) => !liveSourceIDs.has(k))) {
+          nextCheckedSourceMap = {};
+          for (const k of checkedKeys) {
+            if (liveSourceIDs.has(k)) nextCheckedSourceMap[k] = state.checkedSourceMap[k];
+          }
+        }
+      }
 
       // Sync active effects item tracking when switching project or selecting item
-      const selectedFxID = proj?.effects.selectedItemID ?? proj?.effects.items[0]?.id ?? null;
-      const fxChanged = selectedFxID !== state.effectsRuntime.activeItemID;
+      const selectedFxID =
+        proj &&
+        proj.effects.selectedItemID &&
+        proj.effects.items.some((i) => i.id === proj.effects.selectedItemID)
+          ? proj.effects.selectedItemID
+          : proj?.effects.items[0]?.id ?? null;
+      const fxChanged = projectChanged || selectedFxID !== state.effectsRuntime.activeItemID;
 
       return {
         snapshot,
         focusSourceID: nextFocus,
+        checkedSourceMap: nextCheckedSourceMap,
         activeTimelineClipID: nextClipID,
         montagePlayback: nextMontagePlayback,
+        stitchPlayback: nextStitchPlayback,
         editEpisodeSourceID: nextEditEpisodeSourceID,
         trimTarget: nextTrimTarget,
+        renameProjectTarget: nextRenameProjectTarget,
+        exportPlayerRecord: nextExportPlayerRecord,
         stitchTrimTarget: nextStitchTrimTarget,
         stitchSaveToPoolTarget: nextStitchSaveToPoolTarget,
+        stitchMontagePickerSlotID: nextStitchMontagePickerSlotID,
+        stitchLibraryPickerSlotID: nextStitchLibraryPickerSlotID,
+        stitchExportPickerSlotID: nextStitchExportPickerSlotID,
         selectedStitchSlotID: nextStitchSlotID,
         selectedStitchComboID: nextStitchComboID,
         effectsRuntime: fxChanged
@@ -364,7 +479,15 @@ export const useStudioStore = create<StudioUIState>((set) => ({
               ...state.effectsRuntime,
               activeItemID: selectedFxID,
               playhead: 0,
-              isPlaying: false
+              isPlaying: false,
+              ...(projectChanged
+                ? {
+                    proxyBasePath: null,
+                    proxyOverlayKey: null,
+                    proxyOverlayPath: null,
+                    isPreparingProxy: false
+                  }
+                : {})
             }
           : state.effectsRuntime
       };
@@ -528,7 +651,10 @@ export async function runStudioAction(
     return snap;
   } catch (err) {
     const msg = formatIPCError(err);
-    await window.dramacut.setStatusMessage(msg).catch(() => undefined);
+    const errSnap = await window.dramacut.setStatusMessage(msg).catch(() => null);
+    if (errSnap) {
+      useStudioStore.getState().setSnapshot(errSnap);
+    }
     return null;
   }
 }

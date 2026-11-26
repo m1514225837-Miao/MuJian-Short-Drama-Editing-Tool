@@ -157,7 +157,7 @@ export const MyProjectsView: React.FC = () => {
                   )}
                   {st === 'processing' && (
                     <span className="dc-badge" style={{ background: 'color-mix(in srgb, var(--processing) 20%, transparent)', color: 'var(--processing)' }}>
-                      <Loader2 size={11} />
+                      <Loader2 size={11} className="dc-spin" />
                       处理中
                     </span>
                   )}
@@ -179,8 +179,8 @@ export const MyProjectsView: React.FC = () => {
                   <button
                     className="dc-btn dc-btn-primary dc-btn-xs"
                     onClick={async () => {
-                      await runStudioAction(() => window.dramacut.selectProjectByID(proj.id));
-                      setActiveModule('montage');
+                      const snap = await runStudioAction(() => window.dramacut.selectProjectByID(proj.id));
+                      if (snap) setActiveModule('montage');
                     }}
                   >
                     打开工作台
@@ -188,8 +188,8 @@ export const MyProjectsView: React.FC = () => {
                   <button
                     className="dc-btn dc-btn-xs"
                     onClick={async () => {
-                      await runStudioAction(() => window.dramacut.selectProjectByID(proj.id));
-                      setActiveModule('effects');
+                      const snap = await runStudioAction(() => window.dramacut.selectProjectByID(proj.id));
+                      if (snap) setActiveModule('effects');
                     }}
                   >
                     <Wand2 size={11} />
@@ -200,10 +200,9 @@ export const MyProjectsView: React.FC = () => {
                       className="dc-btn dc-btn-xs"
                       title={`打开项目导出目录：${getProjectExportDirPreview(exportRoot, proj.name)}`}
                       onClick={() =>
-                        void window.dramacut.openInFileManager(
-                          getProjectExportDirPreview(exportRoot, proj.name),
-                          false
-                        )
+                        void window.dramacut
+                          .openInFileManager(getProjectExportDirPreview(exportRoot, proj.name), false)
+                          .catch(() => {})
                       }
                     >
                       <FolderOpen size={11} />
@@ -359,7 +358,7 @@ export const MyProjectsView: React.FC = () => {
                       <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
                         <button
                           className="dc-btn dc-btn-xs dc-btn-primary"
-                          onClick={() => setExportPlayerRecord(rec)}
+                          onClick={() => setExportPlayerRecord({ record: rec, projectID: proj.id })}
                         >
                           <Play size={11} fill="currentColor" />
                           试看
@@ -367,8 +366,10 @@ export const MyProjectsView: React.FC = () => {
                         <button
                           className="dc-btn dc-btn-xs"
                           onClick={async () => {
-                            await runStudioAction(() => window.dramacut.sendExportRecordToEffects(rec, proj.id));
-                            setActiveModule('effects');
+                            const snap = await runStudioAction(() =>
+                              window.dramacut.sendExportRecordToEffects(rec, proj.id)
+                            );
+                            if (snap) setActiveModule('effects');
                           }}
                         >
                           <Wand2 size={11} />
@@ -377,7 +378,9 @@ export const MyProjectsView: React.FC = () => {
                         <button
                           className="dc-btn dc-btn-xs"
                           title={rec.path}
-                          onClick={() => void window.dramacut.openInFileManager(rec.path, true)}
+                          onClick={() =>
+                            void window.dramacut.openInFileManager(rec.path, true).catch(() => {})
+                          }
                         >
                           <FolderOpen size={11} />
                         </button>

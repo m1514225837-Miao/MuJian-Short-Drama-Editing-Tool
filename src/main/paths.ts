@@ -54,6 +54,21 @@ export function getStorageRoot(): string {
   return path.join(defaultAppDataRoot(), 'DramaCutStudio');
 }
 
+export function getCrashLogsFolder(): string {
+  if (process.env.DRAMACUT_STORAGE_ROOT) {
+    return path.join(getStorageRoot(), 'logs');
+  }
+  const el = getElectronModule();
+  if (el?.app) {
+    try {
+      return path.join(el.app.getPath('userData'), 'logs');
+    } catch {
+      // fallback below
+    }
+  }
+  return path.join(getStorageRoot(), 'logs');
+}
+
 export function getVideosRoot(): string {
   const el = getElectronModule();
   if (el?.app) {
@@ -100,21 +115,34 @@ export function normalizeMediaLibraryRoot(selectedPath: string): string {
 
 export type BundledToolName = 'ffmpeg' | 'ffprobe' | 'whisper-cli';
 
+function isExecutableFile(candidate: string): boolean {
+  try {
+    const st = fs.statSync(candidate);
+    if (!st.isFile()) return false;
+    if (process.platform !== 'win32') {
+      fs.accessSync(candidate, fs.constants.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function resolveBinaryPath(tool: BundledToolName): string {
   const exeName = process.platform === 'win32' ? `${tool}.exe` : tool;
 
   const envRuntime = process.env.DRAMACUT_RUNTIME_DIR;
   if (envRuntime) {
     const p1 = path.join(envRuntime, 'bin', exeName);
-    if (fs.existsSync(p1)) return p1;
+    if (isExecutableFile(p1)) return p1;
     const p2 = path.join(envRuntime, exeName);
-    if (fs.existsSync(p2)) return p2;
+    if (isExecutableFile(p2)) return p2;
   }
 
   const resPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
   if (resPath) {
     const packagedBin = path.join(resPath, 'runtime', 'bin', exeName);
-    if (fs.existsSync(packagedBin)) return packagedBin;
+    if (isExecutableFile(packagedBin)) return packagedBin;
   }
 
   const projectRoot = findProjectRoot();
@@ -126,14 +154,15 @@ export function resolveBinaryPath(tool: BundledToolName): string {
     'bin',
     exeName
   );
-  if (fs.existsSync(devPlatformBin)) return devPlatformBin;
+  if (isExecutableFile(devPlatformBin)) return devPlatformBin;
 
   // Fallback to PATH
   const pathEnv = process.env.PATH || '';
-  for (const dir of pathEnv.split(path.delimiter)) {
+  for (const rawDir of pathEnv.split(path.delimiter)) {
+    const dir = rawDir.trim().replace(/^"(.*)"$/, '$1');
     if (!dir) continue;
     const candidate = path.join(dir, exeName);
-    if (fs.existsSync(candidate)) return candidate;
+    if (isExecutableFile(candidate)) return candidate;
   }
 
   throw new Error(`找不到视频处理组件：${exeName}。请确认安装包完整性或运行 npm run fetch:runtime。`);
@@ -147,5 +176,17 @@ export function resolveBundledPresetsRoot(): string | null {
   }
   const devPresets = path.join(findProjectRoot(), 'resources', '预置素材');
   if (fs.existsSync(devPresets)) return devPresets;
+  return null;
+}
+
+export function resolveAppIconPath(): string | null {
+  const resPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  const candidates = [
+    path.join(findProjectRoot(), 'resources', 'icons', 'icon.png'),
+    ...(resPath ? [path.join(resPath, 'icons', 'icon.png')] : [])
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
   return null;
 }

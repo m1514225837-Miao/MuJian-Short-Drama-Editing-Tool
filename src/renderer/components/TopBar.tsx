@@ -6,13 +6,13 @@ import {
   Play,
   Plus,
   Redo2,
-  Scissors,
   SlidersHorizontal,
   Trash2,
   Undo2
 } from 'lucide-react';
 import { modShortcutLabel } from '@shared/theme';
 import { getCurrentProject, runStudioAction, useStudioStore } from '../store/useStudioStore';
+import { BrandIcon } from './BrandIcon';
 
 export const TopBar: React.FC = () => {
   const snapshot = useStudioStore((s) => s.snapshot);
@@ -32,16 +32,21 @@ export const TopBar: React.FC = () => {
   const modKey = modShortcutLabel(snapshot?.platform ?? 'darwin');
   const isStitchModule = activeModule === 'stitch';
   const isEffectsModule = activeModule === 'effects';
+  const isMontageModule = activeModule === 'montage';
   const canUndo = isStitchModule
     ? Boolean(snapshot?.canUndoStitch)
     : isEffectsModule
       ? Boolean(snapshot?.canUndoEffects)
-      : Boolean(snapshot?.canUndo);
+      : isMontageModule
+        ? Boolean(snapshot?.canUndo)
+        : false;
   const canRedo = isStitchModule
     ? Boolean(snapshot?.canRedoStitch)
     : isEffectsModule
       ? Boolean(snapshot?.canRedoEffects)
-      : Boolean(snapshot?.canRedo);
+      : isMontageModule
+        ? Boolean(snapshot?.canRedo)
+        : false;
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -55,14 +60,18 @@ export const TopBar: React.FC = () => {
   }, [menuOpen]);
 
   const handleImportMedia = async () => {
-    const paths = await window.dramacut.pickFilesOrFolders({
-      title: '选择视频文件或剧集文件夹',
-      multiple: true,
-      directories: true
-    });
-    if (paths.length > 0) {
-      await runStudioAction(() => window.dramacut.addSources(paths));
-      setActiveModule('montage');
+    try {
+      const paths = await window.dramacut.pickFilesOrFolders({
+        title: '选择视频文件或剧集文件夹',
+        multiple: true,
+        directories: true
+      });
+      if (paths.length > 0) {
+        const snap = await runStudioAction(() => window.dramacut.addSources(paths));
+        if (snap) setActiveModule('montage');
+      }
+    } catch {
+      // ignore dialog errors
     }
   };
 
@@ -81,25 +90,35 @@ export const TopBar: React.FC = () => {
     >
       {/* Left: Brand & Project Switcher */}
       <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <div
-            style={{
-              width: 30,
-              height: 30,
-              borderRadius: 8,
-              background: 'linear-gradient(135deg, #2AD3C0 0%, #0D9487 100%)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              color: '#071316',
-              boxShadow: '0 2px 10px rgba(56, 222, 194, 0.25)'
-            }}
-          >
-            <Scissors size={16} strokeWidth={2.5} />
-          </div>
-          <div>
-            <div style={{ fontSize: 14, fontWeight: 700, letterSpacing: 0.4 }}>幕剪</div>
-            <div style={{ fontSize: 10, color: 'var(--text-tertiary)', lineHeight: 1 }}>
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 9,
+            paddingRight: 2
+          }}
+        >
+          <BrandIcon size={32} variant="topbar" />
+          <div style={{ display: 'flex', flexDirection: 'column', justifyContent: 'center', gap: 2 }}>
+            <div
+              style={{
+                fontSize: 14,
+                fontWeight: 700,
+                letterSpacing: 0.5,
+                lineHeight: 1.1,
+                color: 'var(--text-primary)'
+              }}
+            >
+              幕剪
+            </div>
+            <div
+              style={{
+                fontSize: 10,
+                color: 'var(--text-tertiary)',
+                letterSpacing: 0.2,
+                lineHeight: 1.1
+              }}
+            >
               短剧爆款投放工坊
             </div>
           </div>

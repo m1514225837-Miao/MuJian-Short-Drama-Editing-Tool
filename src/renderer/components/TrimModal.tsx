@@ -27,10 +27,20 @@ export const TrimModal: React.FC = () => {
   const [isPlaying, setIsPlaying] = useState(false);
   const [zoomLocal, setZoomLocal] = useState(true);
   const [reason, setReason] = useState('手动精修片段');
+  const [submitting, setSubmitting] = useState(false);
 
   const duration = Math.max(0.5, source?.duration ?? 10);
   const isDark = resolveIsDark(snapshot?.displaySettings.appearance ?? '黑夜模式', systemPrefersDark);
   const palette = getPalette(isDark);
+
+  const startRef = useRef(start);
+  const endRef = useRef(end);
+  const playheadRef = useRef(playhead);
+  const durationRef = useRef(duration);
+  startRef.current = start;
+  endRef.current = end;
+  playheadRef.current = playhead;
+  durationRef.current = duration;
 
   const existingClip: Clip | undefined = useMemo(() => {
     if (!project || !trimTarget || trimTarget.kind !== 'timelineClip') return undefined;
@@ -42,19 +52,28 @@ export const TrimModal: React.FC = () => {
     return source.highlights?.[trimTarget.pickIndex];
   }, [source, trimTarget]);
 
+  const targetIdentityKey = useMemo(() => {
+    if (!trimTarget) return '';
+    if (trimTarget.kind === 'timelineClip') return `clip:${trimTarget.clipID}`;
+    if (trimTarget.kind === 'pickEdit') return `pick:${trimTarget.sourceID}:${trimTarget.pickIndex}`;
+    return `append:${trimTarget.sourceID}:${trimTarget.start}:${trimTarget.end}:${trimTarget.initialPlayhead ?? ''}`;
+  }, [trimTarget]);
+
   useEffect(() => {
-    if (!trimTarget) return;
+    if (!trimTarget || !targetIdentityKey) return;
     const s = Math.max(0, Math.min(duration - 0.5, trimTarget.start));
     const e = Math.max(s + 0.5, Math.min(duration, trimTarget.end));
     setStart(s);
     setEnd(e);
     setPlayhead(trimTarget.kind === 'appendFromSource' ? (trimTarget.initialPlayhead ?? s) : s);
     setIsPlaying(false);
+    setSubmitting(false);
     setReason(existingClip?.pick.reason ?? sourcePickClip?.pick.reason ?? '手动精修片段');
-  }, [trimTarget, duration, existingClip, sourcePickClip]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [targetIdentityKey]);
 
   const seekTo = (t: number) => {
-    const clamped = Math.max(0, Math.min(duration, t));
+    const clamped = Math.max(0, Math.min(durationRef.current, t));
     setPlayhead(clamped);
     if (videoRef.current) {
       try {
@@ -69,14 +88,14 @@ export const TrimModal: React.FC = () => {
     const v = videoRef.current;
     if (!v || !trimTarget) return;
     if (isPlaying) {
-      if (v.currentTime < start || v.currentTime >= end - 0.04) {
-        v.currentTime = start;
+      if (v.currentTime < startRef.current || v.currentTime >= endRef.current - 0.04) {
+        v.currentTime = startRef.current;
       }
       void v.play().catch(() => undefined);
     } else {
       v.pause();
     }
-  }, [isPlaying, trimTarget, start, end]);
+  }, [isPlaying, targetIdentityKey]);
 
   useEffect(() => {
     if (!isPlaying) return;
@@ -86,10 +105,10 @@ export const TrimModal: React.FC = () => {
       if (!v) return;
       const t = v.currentTime;
       setPlayhead(t);
-      if (t >= end - 0.04) {
+      if (t >= endRef.current - 0.04) {
         v.pause();
-        v.currentTime = start;
-        setPlayhead(start);
+        v.currentTime = startRef.current;
+        setPlayhead(startRef.current);
         setIsPlaying(false);
         return;
       }
@@ -97,14 +116,17 @@ export const TrimModal: React.FC = () => {
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [isPlaying, start, end]);
+  }, [isPlaying]);
 
   // Keyboard shortcuts while TrimModal is open
   useEffect(() => {
-    if (!trimTarget) return;
+    if (!targetIdentityKey) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      const el = e.target as HTMLElement | null;
+      const tag = el?.tagName;
+      const isRangeInput =
+        tag === 'INPUT' && ((el as HTMLInputElement).type || '').toLowerCase() === 'range';
+      if (tag === 'TEXTAREA' || (tag === 'INPUT' && !isRangeInput)) return;
       if (e.code === 'Escape') {
         e.preventDefault();
         setTrimTarget(null);
@@ -114,22 +136,27 @@ export const TrimModal: React.FC = () => {
       } else if (e.code === 'ArrowLeft') {
         e.preventDefault();
         const step = e.shiftKey ? 0.5 : 0.1;
-        seekTo(playhead - step);
+        seekTo(playheadRef.current - step);
       } else if (e.code === 'ArrowRight') {
         e.preventDefault();
         const step = e.shiftKey ? 0.5 : 0.1;
-        seekTo(playhead + step);
+        seekTo(playheadRef.current + step);
       } else if (e.key === '[') {
         e.preventDefault();
-        setStart(Math.max(0, Math.min(end - 0.4, playhead)));
+        setStart(Math.max(0, Math.min(endRef.current - 0.4, Number(playheadRef.current.toFixed(2)))));
       } else if (e.key === ']') {
         e.preventDefault();
-        setEnd(Math.min(duration, Math.max(start + 0.4, playhead)));
+        setEnd(
+          Math.min(
+            durationRef.current,
+            Math.max(startRef.current + 0.4, Number(playheadRef.current.toFixed(2)))
+          )
+        );
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [trimTarget, playhead, start, end, duration, setTrimTarget]);
+  }, [targetIdentityKey, setTrimTarget]);
 
   if (!trimTarget || !source || !project) return null;
 
@@ -154,38 +181,45 @@ export const TrimModal: React.FC = () => {
   };
 
   const handleSave = async () => {
-    const cleanStart = Number(Math.max(0, start).toFixed(2));
-    const cleanEnd = Number(Math.min(duration, Math.max(cleanStart + 0.4, end)).toFixed(2));
-    if (trimTarget.kind === 'timelineClip' && existingClip) {
-      const updated: Clip = {
-        ...existingClip,
-        pick: {
-          ...existingClip.pick,
-          start: cleanStart,
-          end: cleanEnd,
-          reason: reason.trim() || existingClip.pick.reason
-        }
-      };
-      await runStudioAction(() => window.dramacut.replaceTimelineClip(existingClip.id, updated));
-    } else {
-      const newClip: Clip = {
-        id: crypto.randomUUID().toUpperCase(),
-        source: source.id,
-        audio: source.audio ?? null,
-        pick: {
-          start: cleanStart,
-          end: cleanEnd,
-          kind: sourcePickClip?.pick.kind ?? '手动精修',
-          reason: reason.trim() || sourcePickClip?.pick.reason || '手动入出点片段',
-          score: sourcePickClip?.pick.score ?? 88,
-          role: sourcePickClip?.pick.role ?? 'climax'
-        }
-      };
-      await runStudioAction(() =>
-        window.dramacut.appendClipsToTimeline([newClip], '精修并加入时间线')
-      );
+    if (submitting) return;
+    setSubmitting(true);
+    try {
+      const cleanStart = Number(Math.max(0, start).toFixed(2));
+      const cleanEnd = Number(Math.min(duration, Math.max(cleanStart + 0.4, end)).toFixed(2));
+      let snap = null;
+      if (trimTarget.kind === 'timelineClip' && existingClip) {
+        const updated: Clip = {
+          ...existingClip,
+          pick: {
+            ...existingClip.pick,
+            start: cleanStart,
+            end: cleanEnd,
+            reason: reason.trim() || existingClip.pick.reason
+          }
+        };
+        snap = await runStudioAction(() => window.dramacut.replaceTimelineClip(existingClip.id, updated));
+      } else {
+        const newClip: Clip = {
+          id: crypto.randomUUID().toUpperCase(),
+          source: source.id,
+          audio: source.audio ?? null,
+          pick: {
+            start: cleanStart,
+            end: cleanEnd,
+            kind: sourcePickClip?.pick.kind ?? '手动精修',
+            reason: reason.trim() || sourcePickClip?.pick.reason || '手动入出点片段',
+            score: sourcePickClip?.pick.score ?? 88,
+            role: sourcePickClip?.pick.role ?? 'climax'
+          }
+        };
+        snap = await runStudioAction(() =>
+          window.dramacut.appendClipsToTimeline([newClip], '精修并加入时间线')
+        );
+      }
+      if (snap) setTrimTarget(null);
+    } finally {
+      setSubmitting(false);
     }
-    setTrimTarget(null);
   };
 
   return (
@@ -495,11 +529,19 @@ export const TrimModal: React.FC = () => {
             gap: 8
           }}
         >
-          <button className="dc-btn" onClick={() => setTrimTarget(null)}>
+          <button className="dc-btn" disabled={submitting} onClick={() => setTrimTarget(null)}>
             取消
           </button>
-          <button className="dc-btn dc-btn-primary" onClick={() => void handleSave()}>
-            {trimTarget.kind === 'timelineClip' ? '保存精修区间' : '追加到初剪时间线'}
+          <button
+            className="dc-btn dc-btn-primary"
+            disabled={submitting}
+            onClick={() => void handleSave()}
+          >
+            {submitting
+              ? '保存中…'
+              : trimTarget.kind === 'timelineClip'
+                ? '保存精修区间'
+                : '追加到初剪时间线'}
           </button>
         </div>
       </div>

@@ -68,10 +68,18 @@ function setup() {
     }
     if (process.platform === 'darwin') {
       for (const file of fs.readdirSync(darwinLibDst)) {
-        execFileSync('codesign', ['--force', '--sign', '-', path.join(darwinLibDst, file)], { stdio: 'ignore' });
+        if (file.startsWith('.')) continue;
+        const p = path.join(darwinLibDst, file);
+        if (fs.lstatSync(p).isFile()) {
+          execFileSync('codesign', ['--force', '--sign', '-', p], { stdio: 'ignore' });
+        }
       }
       for (const file of fs.readdirSync(darwinBinDst)) {
-        execFileSync('codesign', ['--force', '--sign', '-', path.join(darwinBinDst, file)], { stdio: 'ignore' });
+        if (file.startsWith('.')) continue;
+        const p = path.join(darwinBinDst, file);
+        if (fs.lstatSync(p).isFile()) {
+          execFileSync('codesign', ['--force', '--sign', '-', p], { stdio: 'ignore' });
+        }
       }
     }
     console.log('Copied darwin-arm64 runtime binaries & dylibs from:', legacyMacOS);
@@ -105,12 +113,18 @@ function setup() {
   if (process.platform === 'darwin' && process.arch === 'arm64' && fs.existsSync(path.join(darwinBinDst, 'ffmpeg'))) {
     const ffOut = execFileSync(path.join(darwinBinDst, 'ffmpeg'), ['-version'], { encoding: 'utf8' });
     console.log('Verified ffmpeg:', ffOut.split('\n')[0]);
-    try {
-      execFileSync(path.join(darwinBinDst, 'whisper-cli'), ['-h'], { stdio: 'pipe' });
-      console.log('Verified whisper-cli.');
-    } catch (err) {
-      // whisper-cli -h exits 0 or prints usage on stderr
-      console.log('Verified whisper-cli.');
+    const whisperBin = path.join(darwinBinDst, 'whisper-cli');
+    if (fs.existsSync(whisperBin)) {
+      try {
+        execFileSync(whisperBin, ['-h'], { stdio: 'pipe' });
+        console.log('Verified whisper-cli.');
+      } catch (err) {
+        if (err && typeof err === 'object' && 'status' in err && err.status != null && !('signal' in err && err.signal)) {
+          console.log('Verified whisper-cli (usage exit code).');
+        } else {
+          console.warn('Warning: whisper-cli failed to execute:', err instanceof Error ? err.message : String(err));
+        }
+      }
     }
   }
 }

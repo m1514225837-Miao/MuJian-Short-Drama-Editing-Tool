@@ -771,6 +771,62 @@ export function resolvePresetForTags(
 // Layer Factories
 // ============================================================================
 
+export function getLayerTrackID(
+  layer: Pick<EffectsLayer, 'id' | 'trackID' | 'kind'>
+): string {
+  if (layer.kind === 'audio') return '__audio__';
+  const raw = typeof layer.trackID === 'string' ? layer.trackID.trim() : '';
+  return raw || layer.id;
+}
+
+export function getTrackDisplayBaseName(layerName: string): string {
+  const trimmed = (layerName || '特效轨').trim();
+  const base = trimmed
+    .replace(/\s*副本(?:\s+\d+)?$/, '')
+    .replace(/\s*\(\d+\)$/, '')
+    .trim();
+  return base || trimmed;
+}
+
+/**
+ * Re-assigns contiguous integer zIndex values while keeping all clips belonging to the
+ * same visual track adjacent so higher tracks strictly render above lower tracks.
+ */
+export function normalizeEffectsLayerZIndices(layers: EffectsLayer[]): void {
+  const visual = layers.filter((l) => l.kind !== 'audio');
+  const audio = layers.filter((l) => l.kind === 'audio');
+
+  const trackMap = new Map<string, EffectsLayer[]>();
+  for (const l of visual) {
+    const tid = getLayerTrackID(l);
+    const list = trackMap.get(tid);
+    if (list) list.push(l);
+    else trackMap.set(tid, [l]);
+  }
+
+  const orderedTracks = Array.from(trackMap.values()).sort((a, b) => {
+    const minA = Math.min(...a.map((l) => l.zIndex));
+    const minB = Math.min(...b.map((l) => l.zIndex));
+    if (minA !== minB) return minA - minB;
+    const maxA = Math.max(...a.map((l) => l.zIndex));
+    const maxB = Math.max(...b.map((l) => l.zIndex));
+    return maxA - maxB;
+  });
+
+  let z = 0;
+  for (const clips of orderedTracks) {
+    clips.sort((a, b) => a.zIndex - b.zIndex || a.startOffset - b.startOffset);
+    for (const c of clips) {
+      c.zIndex = z++;
+    }
+  }
+
+  audio.sort((a, b) => a.zIndex - b.zIndex);
+  for (const a of audio) {
+    a.zIndex = z++;
+  }
+}
+
 export function nextLayerZIndex(layers: EffectsLayer[]): number {
   const maxZ = layers.reduce((m, l) => Math.max(m, l.zIndex), 0);
   return maxZ + 1;
@@ -829,9 +885,11 @@ export function createMediaEffectLayer(params: {
   }
 
   const hasCustomPos = params.x !== undefined && params.y !== undefined;
+  const id = makeID();
 
   return {
-    id: makeID(),
+    id,
+    trackID: id,
     name: params.name,
     kind: 'media',
     visible: true,
@@ -1250,8 +1308,10 @@ export function createTextTitleLayer(params: {
   const hasCustomPos = params.x !== undefined && params.y !== undefined;
   const timingMode = params.timingMode ?? 'fromStart';
   const defaultStyle = BUILTIN_TEXT_STYLE_PRESETS[0].style;
+  const id = makeID();
   return {
-    id: makeID(),
+    id,
+    trackID: id,
     name: params.name ?? '标题文字',
     kind: 'text',
     visible: true,
@@ -1314,8 +1374,10 @@ export function createTextDisclaimerLayer(params: {
   const preset = resolvePresetForTags(['免责声明'], params.tagPresets);
   const hasCustomPos = params.x !== undefined && params.y !== undefined;
   const timingMode = params.timingMode ?? 'fullDuration';
+  const id = makeID();
   return {
-    id: makeID(),
+    id,
+    trackID: id,
     name: params.name ?? '底部免责声明',
     kind: 'text',
     visible: true,
@@ -1377,8 +1439,10 @@ export function createDynamicBannerLayer(params: {
 }): EffectsLayer {
   const preset = resolvePresetForTags(['银行到账'], params.tagPresets);
   const hasCustomPos = params.x !== undefined && params.y !== undefined;
+  const id = makeID();
   return {
-    id: makeID(),
+    id,
+    trackID: id,
     name: params.appName ? `到账通知·${params.appName}` : '银行到账通知（动态）',
     kind: 'dynamicBanner',
     visible: true,
@@ -1422,8 +1486,10 @@ export function createMosaicMaskLayer(params: {
   name?: string;
 }): EffectsLayer {
   const isCustomBox = params.x !== undefined && params.y !== undefined;
+  const id = makeID();
   return {
-    id: makeID(),
+    id,
+    trackID: id,
     name: params.name ?? '隐私打码遮罩',
     kind: 'mosaicMask',
     visible: true,
@@ -1604,13 +1670,431 @@ export function nextDuplicateLayerName(
   return `${base} 副本 ${idx}`;
 }
 
+export interface TrackTimeInterval {
+  start: number;
+  end: number;
+}
+
+export function findNonOverlappingTrackSlot(params: {
+  occupied: TrackTimeInterval[];
+  preferredStart: number;
+  duration: number;
+  scopeStart: number;
+  scopeEnd: number;
+  explicitTargetTime?: boolean;
+  searchBeforeFallback?: boolean;
+}): number | null {
+  const EPS = 0.02;
+  const MIN_TAIL_ROOM = 0.25;
+  const {
+    scopeStart,
+    scopeEnd,
+    explicitTargetTime = false,
+    searchBeforeFallback = true
+  } = params;
+  const dur = Math.max(0.2, params.duration);
+  if (scopeEnd - scopeStart < 0.2) return null;
+
+  const intervals = params.occupied
+    .map((iv) => ({
+      start: Math.max(scopeStart, iv.start),
+      end: Math.min(scopeEnd, iv.end)
+    }))
+    .filter((iv) => iv.end - iv.start > EPS)
+    .sort((a, b) => a.start - b.start || a.end - b.end);
+
+  const merged: TrackTimeInterval[] = [];
+  for (const iv of intervals) {
+    const last = merged[merged.length - 1];
+    if (last && iv.start <= last.end + EPS) {
+      last.end = Math.max(last.end, iv.end);
+    } else {
+      merged.push({ start: iv.start, end: iv.end });
+    }
+  }
+
+  const gaps: TrackTimeInterval[] = [];
+  let cursor = scopeStart;
+  for (const iv of merged) {
+    if (iv.start > cursor + EPS) {
+      gaps.push({ start: cursor, end: iv.start });
+    }
+    cursor = Math.max(cursor, iv.end);
+  }
+  if (scopeEnd > cursor + EPS) {
+    gaps.push({ start: cursor, end: scopeEnd });
+  }
+
+  if (gaps.length === 0) return null;
+
+  const pref = Math.max(scopeStart, Math.min(scopeEnd, params.preferredStart));
+
+  // Pass 1: First full-duration fit at or after preferredStart (or direct empty open-tail paste)
+  for (const g of gaps) {
+    if (g.end <= pref + EPS) continue;
+    const cand = Math.max(g.start, pref);
+    if (cand + dur <= g.end + EPS) {
+      return Number(cand.toFixed(2));
+    }
+    const isOpenTail = Math.abs(g.end - scopeEnd) <= EPS;
+    if (
+      explicitTargetTime &&
+      isOpenTail &&
+      Math.abs(cand - pref) <= EPS &&
+      scopeEnd - cand >= Math.min(dur, MIN_TAIL_ROOM)
+    ) {
+      return Number(cand.toFixed(2));
+    }
+  }
+
+  // Pass 2: Full-duration gap earlier on the same track (nearest before preferredStart)
+  if (searchBeforeFallback) {
+    for (let i = gaps.length - 1; i >= 0; i--) {
+      const g = gaps[i];
+      if (g.start >= pref - EPS) continue;
+      if (g.end - g.start + EPS >= dur) {
+        const cand = Math.max(g.start, Math.min(pref, g.end - dur));
+        return Number(cand.toFixed(2));
+      }
+    }
+  }
+
+  // Pass 3: Meaningful open-tail space at or after preferredStart
+  const lastGap = gaps[gaps.length - 1];
+  if (lastGap && Math.abs(lastGap.end - scopeEnd) <= EPS) {
+    const cand = Math.max(lastGap.start, pref);
+    if (scopeEnd - cand >= Math.min(dur, MIN_TAIL_ROOM)) {
+      return Number(cand.toFixed(2));
+    }
+  }
+
+  return null;
+}
+
+export function clampDragStartOnTrack(params: {
+  siblings: TrackTimeInterval[];
+  candidateStart: number;
+  duration: number;
+  scopeStart: number;
+  scopeEnd: number;
+  fallbackStart: number;
+}): number {
+  const EPS = 0.02;
+  const { scopeStart, scopeEnd, fallbackStart } = params;
+  const dur = Math.max(0.2, params.duration);
+  const maxAllowedStart = Math.max(scopeStart, scopeEnd - 0.2);
+  const rawCand = Math.max(scopeStart, Math.min(maxAllowedStart, params.candidateStart));
+
+  const intervals = params.siblings
+    .map((iv) => ({
+      start: Math.max(scopeStart, iv.start),
+      end: Math.min(scopeEnd, iv.end)
+    }))
+    .filter((iv) => iv.end - iv.start > EPS)
+    .sort((a, b) => a.start - b.start || a.end - b.end);
+
+  if (intervals.length === 0) return Number(rawCand.toFixed(2));
+
+  const merged: TrackTimeInterval[] = [];
+  for (const iv of intervals) {
+    const last = merged[merged.length - 1];
+    if (last && iv.start <= last.end + EPS) {
+      last.end = Math.max(last.end, iv.end);
+    } else {
+      merged.push({ start: iv.start, end: iv.end });
+    }
+  }
+
+  const gaps: TrackTimeInterval[] = [];
+  let cursor = scopeStart;
+  for (const iv of merged) {
+    if (iv.start > cursor + EPS) {
+      gaps.push({ start: cursor, end: iv.start });
+    }
+    cursor = Math.max(cursor, iv.end);
+  }
+  if (scopeEnd > cursor + EPS) {
+    gaps.push({ start: cursor, end: scopeEnd });
+  }
+
+  const validRanges: Array<{ min: number; max: number }> = [];
+  for (const g of gaps) {
+    const isOpenTail = Math.abs(g.end - scopeEnd) <= EPS;
+    if (isOpenTail) {
+      if (g.end - g.start >= 0.2 - EPS) {
+        validRanges.push({ min: g.start, max: Math.max(g.start, maxAllowedStart) });
+      }
+    } else if (g.end - g.start + EPS >= dur) {
+      validRanges.push({ min: g.start, max: Math.max(g.start, g.end - dur) });
+    }
+  }
+
+  if (validRanges.length === 0) {
+    return Number(Math.max(scopeStart, Math.min(maxAllowedStart, fallbackStart)).toFixed(2));
+  }
+
+  let bestStart = validRanges[0].min;
+  let bestDist = Infinity;
+  for (const r of validRanges) {
+    const clamped = Math.max(r.min, Math.min(r.max, rawCand));
+    const dist = Math.abs(clamped - rawCand);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestStart = clamped;
+    }
+  }
+
+  return Number(bestStart.toFixed(2));
+}
+
+export interface VisualTrackRow {
+  trackID: string;
+  displayName: string;
+  accentLayer: EffectsLayer;
+  zIndex: number;
+  clips: EffectsLayer[];
+  clipSubRows: Map<string, number>;
+  subRowCount: number;
+  allVideoOnly: boolean;
+  anyVisible: boolean;
+  allLocked: boolean;
+}
+
+export function groupVisualLayersIntoTracks(
+  layers: EffectsLayer[],
+  baseItem: Pick<EffectsVideoItem, 'duration' | 'segments' | 'slotSpans'> | null
+): VisualTrackRow[] {
+  const visual = layers.filter((l) => l.kind !== 'audio');
+  const map = new Map<string, EffectsLayer[]>();
+  for (const l of visual) {
+    const tid = getLayerTrackID(l);
+    const list = map.get(tid);
+    if (list) list.push(l);
+    else map.set(tid, [l]);
+  }
+
+  const rows: VisualTrackRow[] = [];
+  const EPS = 0.02;
+
+  for (const [trackID, rawClips] of map.entries()) {
+    const ranges = new Map<string, ResolvedLayerTimeRange>();
+    for (const c of rawClips) {
+      ranges.set(
+        c.id,
+        baseItem
+          ? resolveLayerTimeRange(c, baseItem)
+          : {
+              start: c.startOffset,
+              end: c.startOffset + c.duration,
+              duration: c.duration,
+              clipped: false,
+              outOfBounds: false,
+              boundSlotName: null
+            }
+      );
+    }
+
+    const clips = [...rawClips].sort((a, b) => {
+      const ra = ranges.get(a.id)!;
+      const rb = ranges.get(b.id)!;
+      if (ra.outOfBounds !== rb.outOfBounds) return ra.outOfBounds ? 1 : -1;
+      if (Math.abs(ra.start - rb.start) > 0.005) return ra.start - rb.start;
+      return a.zIndex - b.zIndex;
+    });
+
+    const laneEnds: number[] = [];
+    const clipSubRows = new Map<string, number>();
+    for (const clip of clips) {
+      const rng = ranges.get(clip.id)!;
+      if (rng.outOfBounds) {
+        clipSubRows.set(clip.id, 0);
+        continue;
+      }
+      let laneIdx = -1;
+      for (let i = 0; i < laneEnds.length; i++) {
+        if (laneEnds[i] <= rng.start + EPS) {
+          laneIdx = i;
+          laneEnds[i] = rng.end;
+          break;
+        }
+      }
+      if (laneIdx < 0) {
+        laneIdx = laneEnds.length;
+        laneEnds.push(rng.end);
+      }
+      clipSubRows.set(clip.id, laneIdx);
+    }
+
+    const lowestZClip = [...rawClips].sort((a, b) => a.zIndex - b.zIndex)[0];
+    const displayName =
+      clips.length === 1 ? clips[0].name : getTrackDisplayBaseName(lowestZClip.name);
+    const maxZ = Math.max(...rawClips.map((c) => c.zIndex));
+
+    rows.push({
+      trackID,
+      displayName,
+      accentLayer: lowestZClip,
+      zIndex: maxZ,
+      clips,
+      clipSubRows,
+      subRowCount: Math.max(1, laneEnds.length),
+      allVideoOnly: clips.every((c) => c.scope === 'videoOnly'),
+      anyVisible: clips.some((c) => c.visible),
+      allLocked: clips.every((c) => c.locked)
+    });
+  }
+
+  return rows.sort((a, b) => b.zIndex - a.zIndex);
+}
+
+export interface TimelineRulerTick {
+  time: number;
+  pct: number;
+}
+
+export interface TimelineRulerTicks {
+  majorStep: number;
+  major: TimelineRulerTick[];
+  minor: TimelineRulerTick[];
+}
+
+const RULER_CANDIDATE_STEPS = [0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600];
+
+export function computeTimelineRulerTicks(
+  totalDuration: number,
+  trackWidthPx: number
+): TimelineRulerTicks {
+  const safeDur = Math.max(0.1, Number.isFinite(totalDuration) ? totalDuration : 10);
+  const safeW = Math.max(120, Number.isFinite(trackWidthPx) ? trackWidthPx : 600);
+  const minMajorGapPx = 86;
+
+  let majorStep = RULER_CANDIDATE_STEPS[RULER_CANDIDATE_STEPS.length - 1];
+  for (const step of RULER_CANDIDATE_STEPS) {
+    if ((step / safeDur) * safeW >= minMajorGapPx) {
+      majorStep = step;
+      break;
+    }
+  }
+  if ((majorStep / safeDur) * safeW < minMajorGapPx) {
+    const desiredCount = Math.max(2, Math.floor(safeW / minMajorGapPx));
+    majorStep = Math.max(60, Math.ceil(safeDur / desiredCount / 60) * 60);
+  }
+
+  let subdivisions = 5;
+  if (majorStep <= 0.2) subdivisions = 2;
+  else if (majorStep === 2) subdivisions = 4;
+  else if (majorStep === 15) subdivisions = 3;
+  else if (majorStep >= 30) subdivisions = 6;
+
+  const minorStepCandidate = majorStep / subdivisions;
+  if ((minorStepCandidate / safeDur) * safeW < 10) {
+    subdivisions = (majorStep / 2 / safeDur) * safeW >= 10 ? 2 : 1;
+  }
+
+  const major: TimelineRulerTick[] = [];
+  const minor: TimelineRulerTick[] = [];
+  const maxMajorSteps = Math.min(240, Math.floor((safeDur + 1e-6) / majorStep));
+
+  for (let i = 0; i <= maxMajorSteps; i++) {
+    const t = Math.min(safeDur, Math.round(i * majorStep * 1000) / 1000);
+    major.push({ time: t, pct: Math.max(0, Math.min(100, (t / safeDur) * 100)) });
+    if (subdivisions > 1) {
+      for (let sub = 1; sub < subdivisions; sub++) {
+        const mt = Math.round((i * majorStep + (majorStep * sub) / subdivisions) * 1000) / 1000;
+        if (mt >= safeDur - 1e-4) break;
+        minor.push({ time: mt, pct: Math.max(0, Math.min(100, (mt / safeDur) * 100)) });
+      }
+    }
+  }
+
+  return { majorStep, major, minor };
+}
+
+export interface PlayheadScrubResult {
+  time: number;
+  snappedTo: number | null;
+}
+
+export function computePlayheadScrubTime(params: {
+  clientX: number;
+  trackLeft: number;
+  trackWidth: number;
+  totalDuration: number;
+  snapEnabled: boolean;
+  snapAnchors?: number[];
+  snapThresholdPx?: number;
+  grabOffsetPx?: number;
+}): PlayheadScrubResult {
+  const safeDur = Math.max(0.01, Number.isFinite(params.totalDuration) ? params.totalDuration : 0.01);
+  const safeWidth = Math.max(1, Number.isFinite(params.trackWidth) ? params.trackWidth : 1);
+  const effectiveX = params.clientX - (params.grabOffsetPx ?? 0);
+  const pct = Math.max(0, Math.min(1, (effectiveX - params.trackLeft) / safeWidth));
+  const rawTime = pct * safeDur;
+
+  if (params.snapEnabled && params.snapAnchors && params.snapAnchors.length > 0) {
+    const thresholdPx = Math.max(0, params.snapThresholdPx ?? 6);
+    const thresholdSec = (thresholdPx / safeWidth) * safeDur;
+    let bestAnchor: number | null = null;
+    let bestDist = thresholdSec;
+    for (const a of params.snapAnchors) {
+      if (!Number.isFinite(a) || a < -0.001 || a > safeDur + 0.001) continue;
+      const dist = Math.abs(rawTime - a);
+      if (dist <= bestDist) {
+        bestDist = dist;
+        bestAnchor = a;
+      }
+    }
+    if (bestAnchor !== null) {
+      const snapped = Math.max(0, Math.min(safeDur, Number(bestAnchor.toFixed(2))));
+      return { time: snapped, snappedTo: snapped };
+    }
+  }
+
+  const clamped = Math.max(0, Math.min(safeDur, Number(rawTime.toFixed(2))));
+  return { time: clamped, snappedTo: null };
+}
+
+export function computeEdgeAutoScrollDelta(params: {
+  clientX: number;
+  viewportLeft: number;
+  viewportRight: number;
+  edgeZonePx?: number;
+  maxSpeedPx?: number;
+}): number {
+  const zone = Math.max(4, params.edgeZonePx ?? 28);
+  const maxSpeed = Math.max(1, params.maxSpeedPx ?? 14);
+  const rightOverflow = params.clientX - (params.viewportRight - zone);
+  if (rightOverflow > 0) {
+    const ratio = Math.min(1, rightOverflow / zone);
+    return Math.max(1, Math.round(ratio * maxSpeed));
+  }
+  const leftOverflow = params.viewportLeft + zone - params.clientX;
+  if (leftOverflow > 0) {
+    const ratio = Math.min(1, leftOverflow / zone);
+    return -Math.max(1, Math.round(ratio * maxSpeed));
+  }
+  return 0;
+}
+
 export interface CloneEffectsLayerOptions {
   existingLayers: EffectsLayer[];
   sourceLayer: EffectsLayer;
   pasteAtTime?: number | null;
-  targetVideo?: Pick<EffectsVideoItem, 'id' | 'duration' | 'segments' | 'slotSpans'> | null;
+  targetVideo?:
+    | (Pick<EffectsVideoItem, 'id' | 'duration' | 'segments' | 'slotSpans'> & {
+        layerOverrides?: EffectsVideoItem['layerOverrides'];
+      })
+    | null;
   scope?: EffectsLayerScope;
   keepOriginalTiming?: boolean;
+  /**
+   * 'sameTrack' (default): place onto the same track as sourceLayer (finding the nearest
+   * non-overlapping slot on that track; only spills to a new track when completely full).
+   * 'newTrack': explicitly place onto a fresh separate track above existing tracks.
+   */
+  placement?: 'sameTrack' | 'newTrack';
+  /** When true (used by duplicate), prefer placing directly after the source clip on the same track. */
+  preferAfterSource?: boolean;
 }
 
 export function cloneEffectsLayerForPaste(options: CloneEffectsLayerOptions): EffectsLayer {
@@ -1620,7 +2104,8 @@ export function cloneEffectsLayerForPaste(options: CloneEffectsLayerOptions): Ef
     pasteAtTime,
     targetVideo,
     scope,
-    keepOriginalTiming
+    keepOriginalTiming,
+    preferAfterSource = false
   } = options;
 
   const cloned: EffectsLayer = structuredClone(sourceLayer);
@@ -1629,50 +2114,206 @@ export function cloneEffectsLayerForPaste(options: CloneEffectsLayerOptions): Ef
 
   cloned.id = makeID();
   cloned.name = nextDuplicateLayerName(sourceLayer.name, existingLayers);
-  cloned.zIndex = nextLayerZIndex(existingLayers);
   cloned.locked = false;
 
   const resolvedScope: EffectsLayerScope = scope ?? sourceLayer.scope;
   cloned.scope = resolvedScope;
-  cloned.ownerVideoID = resolvedScope === 'videoOnly' ? (targetVideo?.id ?? sourceLayer.ownerVideoID ?? null) : null;
+  cloned.ownerVideoID =
+    resolvedScope === 'videoOnly' ? (targetVideo?.id ?? sourceLayer.ownerVideoID ?? null) : null;
 
   if (isLayerSpeedAdjustable(cloned)) {
     cloned.playbackRate = normalizePlaybackRate(cloned.playbackRate);
   }
 
-  if (!keepOriginalTiming && pasteAtTime != null && Number.isFinite(pasteAtTime)) {
-    const t = Math.max(0, pasteAtTime);
-    if (cloned.timingMode === 'fullDuration') {
-      cloned.startOffset = 0;
-    } else {
-      let scopeStart = 0;
-      let scopeEnd = targetVideo ? getEffectiveVideoDuration(targetVideo) : Math.max(t + cloned.duration, 10);
-      const binding = (cloned.slotBinding || '').trim();
-      if (binding && binding !== '整条视频' && targetVideo?.slotSpans?.length) {
-        const matched = targetVideo.slotSpans.find(
-          (s) => s.name === binding || s.name.includes(binding) || binding.includes(s.name)
-        );
-        if (matched) {
-          scopeStart = Math.max(0, Math.min(scopeEnd, matched.start));
-          scopeEnd = Math.max(scopeStart + 0.05, Math.min(scopeEnd, matched.end));
-        }
-      }
-      const scopeLen = Math.max(0.05, scopeEnd - scopeStart);
+  const effectivePlacement: 'sameTrack' | 'newTrack' =
+    options.placement ?? (keepOriginalTiming ? 'newTrack' : 'sameTrack');
 
-      if (cloned.timingMode === 'percent') {
-        const pct = Math.max(0, Math.min(99, ((t - scopeStart) / scopeLen) * 100));
-        cloned.startOffset = Number(pct.toFixed(1));
-      } else {
-        // Both 'fromStart' and 'fromEnd' land directly at the playhead when pasted at a target time
-        if (cloned.timingMode === 'fromEnd') {
-          cloned.timingMode = 'fromStart';
-        }
-        const rel = Math.max(0, t - scopeStart);
-        cloned.startOffset = Number(rel.toFixed(2));
+  const resolveScope = (fallbackEnd: number): { scopeStart: number; scopeEnd: number } => {
+    let scopeStart = 0;
+    let scopeEnd = targetVideo ? getEffectiveVideoDuration(targetVideo) : Math.max(fallbackEnd, 10);
+    const binding = (cloned.slotBinding || '').trim();
+    if (binding && binding !== '整条视频' && targetVideo?.slotSpans?.length) {
+      const matched = targetVideo.slotSpans.find(
+        (s) => s.name === binding || s.name.includes(binding) || binding.includes(s.name)
+      );
+      if (matched) {
+        scopeStart = Math.max(0, Math.min(scopeEnd, matched.start));
+        scopeEnd = Math.max(scopeStart + 0.05, Math.min(scopeEnd, matched.end));
       }
     }
+    return { scopeStart, scopeEnd };
+  };
+
+  const applyTimelineStart = (targetStart: number, scopeStart: number, scopeEnd: number): void => {
+    const scopeLen = Math.max(0.05, scopeEnd - scopeStart);
+    if (cloned.timingMode === 'percent') {
+      const pct = Math.max(0, Math.min(99, ((targetStart - scopeStart) / scopeLen) * 100));
+      cloned.startOffset = Number(pct.toFixed(1));
+    } else {
+      if (cloned.timingMode === 'fromEnd') {
+        cloned.timingMode = 'fromStart';
+      }
+      const rel = Math.max(0, targetStart - scopeStart);
+      cloned.startOffset = Number(rel.toFixed(2));
+    }
+  };
+
+  const resolveExistingInterval = (l: EffectsLayer): TrackTimeInterval | null => {
+    const eff = targetVideo ? getEffectiveLayerForVideo(l, targetVideo) : l;
+    if (targetVideo) {
+      const rng = resolveLayerTimeRange(eff, targetVideo);
+      if (rng.outOfBounds) return null;
+      return { start: rng.start, end: rng.end };
+    }
+    if (eff.timingMode === 'fullDuration') {
+      return { start: 0, end: Math.max(10, eff.duration || 10) };
+    }
+    const s = Math.max(0, eff.startOffset || 0);
+    return { start: s, end: s + Math.max(0.2, eff.duration || 3) };
+  };
+
+  // Audio layers always share the single Independent Audio Track lane
+  if (cloned.kind === 'audio') {
+    cloned.zIndex = nextLayerZIndex(existingLayers);
+    delete cloned.trackID;
+    if (!keepOriginalTiming && preferAfterSource) {
+      const srcRange = resolveExistingInterval(sourceLayer);
+      const srcDur = Math.max(0.2, cloned.duration || (srcRange ? srcRange.end - srcRange.start : 2));
+      const desiredStart =
+        pasteAtTime != null && Number.isFinite(pasteAtTime)
+          ? Math.max(0, pasteAtTime)
+          : srcRange
+            ? srcRange.end
+            : Math.max(0, (sourceLayer.startOffset || 0) + srcDur);
+      const { scopeStart, scopeEnd } = resolveScope(desiredStart + srcDur);
+      // Avoid overlapping only identical-source SFX clips so BGM never blocks SFX duplication
+      const srcKey =
+        sourceLayer.audioPath?.trim() ||
+        `${sourceLayer.builtinSoundPack ?? ''}:${sourceLayer.builtinSFXSlot ?? ''}`;
+      const sameSourceAudio = existingLayers.filter((l) => {
+        if (l.kind !== 'audio') return false;
+        if (targetVideo && !isLayerVisibleOnVideo(l, targetVideo)) return false;
+        const k = l.audioPath?.trim() || `${l.builtinSoundPack ?? ''}:${l.builtinSFXSlot ?? ''}`;
+        return k === srcKey;
+      });
+      const occupied = sameSourceAudio
+        .map(resolveExistingInterval)
+        .filter((iv): iv is TrackTimeInterval => iv !== null);
+      const slot = findNonOverlappingTrackSlot({
+        occupied,
+        preferredStart: desiredStart,
+        duration: srcDur,
+        scopeStart,
+        scopeEnd,
+        explicitTargetTime: false,
+        searchBeforeFallback: true
+      });
+      if (slot !== null && cloned.timingMode !== 'fullDuration') {
+        applyTimelineStart(slot, scopeStart, scopeEnd);
+      }
+    } else if (!keepOriginalTiming && pasteAtTime != null && Number.isFinite(pasteAtTime)) {
+      const t = Math.max(0, pasteAtTime);
+      if (cloned.timingMode === 'fullDuration') {
+        cloned.startOffset = 0;
+      } else {
+        const { scopeStart, scopeEnd } = resolveScope(t + cloned.duration);
+        applyTimelineStart(t, scopeStart, scopeEnd);
+      }
+    }
+    return cloned;
   }
 
+  // Visual layers
+  if (effectivePlacement === 'newTrack') {
+    cloned.trackID = cloned.id;
+    cloned.zIndex = nextLayerZIndex(existingLayers);
+    if (!keepOriginalTiming && pasteAtTime != null && Number.isFinite(pasteAtTime)) {
+      const t = Math.max(0, pasteAtTime);
+      if (cloned.timingMode === 'fullDuration') {
+        cloned.startOffset = 0;
+      } else {
+        const { scopeStart, scopeEnd } = resolveScope(t + cloned.duration);
+        applyTimelineStart(t, scopeStart, scopeEnd);
+      }
+    }
+    return cloned;
+  }
+
+  // Same-track visual placement (default for Copy/Paste and Duplicate)
+  const rawSourceTrackID = getLayerTrackID(sourceLayer);
+  const sourceTrackID =
+    resolvedScope === 'videoOnly' &&
+    targetVideo?.id &&
+    sourceLayer.ownerVideoID &&
+    targetVideo.id !== sourceLayer.ownerVideoID
+      ? `${rawSourceTrackID}::${targetVideo.id}`
+      : rawSourceTrackID;
+  const sameTrackLayers = existingLayers.filter((l) => {
+    if (l.kind === 'audio') return false;
+    if (getLayerTrackID(l) !== sourceTrackID) return false;
+    if (targetVideo && !isLayerVisibleOnVideo(l, targetVideo)) return false;
+    return true;
+  });
+
+  const occupied = sameTrackLayers
+    .map(resolveExistingInterval)
+    .filter((iv): iv is TrackTimeInterval => iv !== null);
+
+  if (cloned.timingMode === 'fullDuration') {
+    if (occupied.length === 0) {
+      cloned.trackID = sourceTrackID;
+      cloned.zIndex = nextLayerZIndex(existingLayers);
+      cloned.startOffset = 0;
+    } else {
+      // A full-duration layer fills 100% of the track; spill cleanly to a new track
+      cloned.trackID = cloned.id;
+      cloned.zIndex = nextLayerZIndex(existingLayers);
+      cloned.startOffset = 0;
+    }
+    return cloned;
+  }
+
+  const srcInterval = resolveExistingInterval(sourceLayer);
+  const dur = Math.max(0.2, cloned.duration || (srcInterval ? srcInterval.end - srcInterval.start : 3));
+  const hasExplicitPasteTime = !preferAfterSource && pasteAtTime != null && Number.isFinite(pasteAtTime);
+  const desiredStart =
+    pasteAtTime != null && Number.isFinite(pasteAtTime)
+      ? Math.max(0, pasteAtTime)
+      : preferAfterSource && srcInterval
+        ? srcInterval.end
+        : srcInterval
+          ? srcInterval.start
+          : Math.max(0, sourceLayer.startOffset || 0);
+
+  const maxOccEnd = occupied.reduce((m, iv) => Math.max(m, iv.end), 0);
+  const { scopeStart, scopeEnd } = resolveScope(Math.max(desiredStart + dur, maxOccEnd + dur));
+
+  const slotStart = findNonOverlappingTrackSlot({
+    occupied,
+    preferredStart: desiredStart,
+    duration: dur,
+    scopeStart,
+    scopeEnd,
+    explicitTargetTime: hasExplicitPasteTime,
+    searchBeforeFallback: true
+  });
+
+  if (slotStart !== null) {
+    cloned.trackID = sourceTrackID;
+    cloned.zIndex =
+      sameTrackLayers.length > 0
+        ? Math.max(...sameTrackLayers.map((l) => l.zIndex)) + 1
+        : nextLayerZIndex(existingLayers);
+    applyTimelineStart(slotStart, scopeStart, scopeEnd);
+    return cloned;
+  }
+
+  // Fallback only when the entire track has zero non-overlapping space left
+  cloned.trackID = cloned.id;
+  cloned.zIndex = nextLayerZIndex(existingLayers);
+  if (!keepOriginalTiming && pasteAtTime != null && Number.isFinite(pasteAtTime)) {
+    applyTimelineStart(Math.max(0, pasteAtTime), scopeStart, scopeEnd);
+  }
   return cloned;
 }
 
@@ -1699,8 +2340,13 @@ export function getEffectiveVideoSegments(
   }
   const cleaned = item.segments
     .map((s) => {
-      const start = Math.max(0, Math.min(maxDur - 0.05, Number(s.start) || 0));
-      const end = Math.max(start + 0.05, Math.min(maxDur, Number(s.end) || maxDur));
+      const rawStart = Number(s.start);
+      const start = Math.max(0, Math.min(maxDur - 0.05, Number.isFinite(rawStart) ? rawStart : 0));
+      const rawEnd = s.end != null ? Number(s.end) : maxDur;
+      const end = Math.max(
+        start + 0.05,
+        Math.min(maxDur, Number.isFinite(rawEnd) ? rawEnd : maxDur)
+      );
       return {
         id: s.id || makeID(),
         start: Number(start.toFixed(3)),
@@ -1748,13 +2394,29 @@ export function timelineToSourceTime(
   segmentStartOnTimeline: number;
   playbackRate: number;
 } {
-  const t = Math.max(0, timelineTime);
+  if (!segments || segments.length === 0) {
+    const fallback: EffectsVideoSegment = {
+      id: 'EMPTY',
+      start: 0,
+      end: 0.1,
+      muted: false,
+      playbackRate: 1.0
+    };
+    return {
+      segmentIndex: 0,
+      segment: fallback,
+      sourceTime: 0,
+      segmentStartOnTimeline: 0,
+      playbackRate: 1.0
+    };
+  }
+  const t = Number.isFinite(timelineTime) ? Math.max(0, timelineTime) : 0;
   let cursor = 0;
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i];
     const rate = normalizePlaybackRate(seg.playbackRate);
     const effLen = segmentEffectiveDuration(seg);
-    if (t <= cursor + effLen + 1e-4 || i === segments.length - 1) {
+    if (t < cursor + effLen - 1e-6 || i === segments.length - 1) {
       const localTL = Math.max(0, Math.min(effLen, t - cursor));
       const src = Math.min(seg.end, seg.start + localTL * rate);
       return {
@@ -1835,9 +2497,12 @@ export function trimVideoSegment(
   rawDuration: number
 ): EffectsVideoSegment[] {
   if (index < 0 || index >= segments.length) return segments;
-  const maxD = Math.max(0.2, rawDuration);
-  const clampedStart = Math.max(0, Math.min(maxD - 0.15, newStart));
-  const clampedEnd = Math.max(clampedStart + 0.15, Math.min(maxD, newEnd));
+  const cur = segments[index];
+  const maxD = Math.max(0.2, Number.isFinite(rawDuration) ? rawDuration : cur.end);
+  const safeStart = Number.isFinite(newStart) ? newStart : cur.start;
+  const safeEnd = Number.isFinite(newEnd) ? newEnd : cur.end;
+  const clampedStart = Math.max(0, Math.min(maxD - 0.15, safeStart));
+  const clampedEnd = Math.max(clampedStart + 0.15, Math.min(maxD, safeEnd));
   return segments.map((s, i) =>
     i === index
       ? {
@@ -1900,20 +2565,35 @@ export function upsertLayerKeyframe(
   tolerance = 0.08
 ): EffectsLayerKeyframe[] {
   const sorted = sortLayerKeyframes(keyframes);
-  const cleanTime = Math.max(0, Number(point.time.toFixed(3)));
+  const safeTime = Number.isFinite(point.time) ? point.time : 0;
+  const safeX = Number.isFinite(point.x) ? point.x : 50;
+  const safeY = Number.isFinite(point.y) ? point.y : 50;
+  const safeW = Number.isFinite(point.width) ? point.width : 40;
+  const safeH = Number.isFinite(point.height) ? point.height : 20;
+  const safeScale = Number.isFinite(point.scale) ? point.scale : 1;
+  const safeOpacity = Number.isFinite(point.opacity) ? point.opacity : 1;
+  const cleanTime = Math.max(0, Number(safeTime.toFixed(3)));
   const clean: EffectsLayerKeyframe = {
     id: point.id || makeID(),
     time: cleanTime,
-    x: Number(Math.max(0, Math.min(100, point.x)).toFixed(1)),
-    y: Number(Math.max(0, Math.min(100, point.y)).toFixed(1)),
-    width: Number(Math.max(4, Math.min(100, point.width)).toFixed(1)),
-    height: Number(Math.max(3, Math.min(100, point.height)).toFixed(1)),
-    scale: Number(Math.max(0.25, Math.min(2.5, point.scale)).toFixed(2)),
-    opacity: Number(Math.max(0.05, Math.min(1, point.opacity)).toFixed(2))
+    x: Number(Math.max(0, Math.min(100, safeX)).toFixed(1)),
+    y: Number(Math.max(0, Math.min(100, safeY)).toFixed(1)),
+    width: Number(Math.max(4, Math.min(100, safeW)).toFixed(1)),
+    height: Number(Math.max(3, Math.min(100, safeH)).toFixed(1)),
+    scale: Number(Math.max(0.25, Math.min(2.5, safeScale)).toFixed(2)),
+    opacity: Number(Math.max(0.05, Math.min(1, safeOpacity)).toFixed(2))
   };
-  const idx = sorted.findIndex((k) => Math.abs(k.time - cleanTime) <= tolerance);
-  if (idx >= 0) {
-    sorted[idx] = { ...clean, id: sorted[idx].id };
+  let bestIdx = -1;
+  let bestDist = tolerance;
+  for (let i = 0; i < sorted.length; i++) {
+    const d = Math.abs(sorted[i].time - cleanTime);
+    if (d <= bestDist) {
+      bestDist = d;
+      bestIdx = i;
+    }
+  }
+  if (bestIdx >= 0) {
+    sorted[bestIdx] = { ...clean, id: sorted[bestIdx].id };
   } else {
     sorted.push(clean);
   }
@@ -1936,7 +2616,7 @@ export function hasLayerMotionOrKeyframes(
 ): boolean {
   const hasEnter = Boolean(layer.enterAnim && layer.enterAnim !== 'none');
   const hasExit = Boolean(layer.exitAnim && layer.exitAnim !== 'none');
-  const hasKf = Boolean(layer.keyframes && layer.keyframes.length >= 2);
+  const hasKf = Boolean(layer.keyframes && layer.keyframes.length >= 1);
   return hasEnter || hasExit || hasKf;
 }
 
@@ -2105,6 +2785,7 @@ export function buildPiecewiseLinearFFmpegExpr(
 
 export interface LayerFFmpegMotionSpec {
   animated: boolean;
+  needsTransform: boolean;
   cxExpr: string;
   cyExpr: string;
   scaleRatioExpr: string;
@@ -2135,8 +2816,10 @@ export function buildLayerFFmpegMotionSpec(
 ): LayerFFmpegMotionSpec {
   const animated = hasLayerMotionOrKeyframes(layer);
   const kfs = sortLayerKeyframes(layer.keyframes);
-  const baseScale = Math.max(0.25, Math.min(2.5, Number(layer.scale) || 1));
-  const baseOpacity = Math.max(0.05, Math.min(1, Number(layer.opacity) ?? 1));
+  const rawScale = Number(layer.scale);
+  const baseScale = Math.max(0.25, Math.min(2.5, Number.isFinite(rawScale) && rawScale > 0 ? rawScale : 1));
+  const rawOpacity = layer.opacity != null ? Number(layer.opacity) : 1;
+  const baseOpacity = Math.max(0.05, Math.min(1, Number.isFinite(rawOpacity) ? rawOpacity : 1));
   const t0 = range.start;
   const t1 = range.end;
   const { enterDur, exitDur } = clampMotionDuration(
@@ -2159,14 +2842,17 @@ export function buildLayerFFmpegMotionSpec(
       )
     : (((kfs[0]?.y ?? layer.y) / 100) * canvasH).toFixed(2);
 
+  let hasPositionMotion = kfs.length >= 1;
   const slidePx = (0.14 * canvasH).toFixed(2);
   if (enterDur > 0 && (layer.enterAnim === 'slideTop' || layer.enterAnim === 'slideBottom')) {
     const sign = layer.enterAnim === 'slideTop' ? '-' : '+';
     cyExpr = `(${cyExpr}${sign}${slidePx}*pow(1-clip((t-${t0.toFixed(3)})/${enterDur.toFixed(3)},0,1),3))`;
+    hasPositionMotion = true;
   }
   if (exitDur > 0 && (layer.exitAnim === 'slideTop' || layer.exitAnim === 'slideBottom')) {
     const sign = layer.exitAnim === 'slideTop' ? '-' : '+';
     cyExpr = `(${cyExpr}${sign}${slidePx}*pow(1-clip((${t1.toFixed(3)}-t)/${exitDur.toFixed(3)},0,1),3))`;
+    hasPositionMotion = true;
   }
 
   // Scale ratio relative to baseScale
@@ -2177,6 +2863,12 @@ export function buildLayerFFmpegMotionSpec(
     const varies = ratios.some((r) => Math.abs(r.v - 1) > 0.015);
     if (varies) {
       scaleRatioExpr = buildPiecewiseLinearFFmpegExpr(ratios);
+      needsDynamicScale = true;
+    }
+  } else if (kfs.length === 1) {
+    const ratio = kfs[0].scale / baseScale;
+    if (Math.abs(ratio - 1) > 0.015) {
+      scaleRatioExpr = ratio.toFixed(3);
       needsDynamicScale = true;
     }
   }
@@ -2200,6 +2892,7 @@ export function buildLayerFFmpegMotionSpec(
 
   return {
     animated,
+    needsTransform: hasPositionMotion || needsDynamicScale,
     cxExpr,
     cyExpr,
     scaleRatioExpr,
@@ -2281,10 +2974,23 @@ export function trimEffectsLayerLeftEdge(
 
   // Shift keyframes so they remain locked to their timeline positions
   if (layer.keyframes && layer.keyframes.length > 0) {
-    patch.keyframes = sortLayerKeyframes(layer.keyframes).map((k) => ({
-      ...k,
-      time: Math.max(0, Number((k.time - delta).toFixed(3)))
-    }));
+    const sortedKfs = sortLayerKeyframes(layer.keyframes);
+    if (delta > 0 && sortedKfs.some((k) => k.time < delta - 0.001)) {
+      const mid = evaluateLayerTransformAtTime(
+        { ...layer, enterAnim: 'none', exitAnim: 'none' },
+        rng,
+        rng.start + delta
+      );
+      const remaining = sortedKfs
+        .filter((k) => k.time > delta + 0.03)
+        .map((k) => ({ ...k, time: Math.max(0, Number((k.time - delta).toFixed(3))) }));
+      patch.keyframes = [{ id: makeID(), time: 0, ...mid }, ...remaining];
+    } else {
+      patch.keyframes = sortedKfs.map((k) => ({
+        ...k,
+        time: Math.max(0, Number((k.time - delta).toFixed(3)))
+      }));
+    }
   }
 
   return patch;
@@ -2314,8 +3020,8 @@ export function splitEffectsLayerAt(
   const rng = resolveLayerTimeRange(layer, video);
   if (
     rng.outOfBounds ||
-    splitTime <= rng.start + minPieceSeconds ||
-    splitTime >= rng.end - minPieceSeconds
+    !Number.isFinite(splitTime) ||
+    !(splitTime > rng.start + minPieceSeconds && splitTime < rng.end - minPieceSeconds)
   ) {
     return { didSplit: false };
   }
@@ -2324,9 +3030,16 @@ export function splitEffectsLayerAt(
   const leftDur = Number((splitTime - rng.start).toFixed(2));
   const rightDur = Number((rng.end - splitTime).toFixed(2));
 
+  const sharedTrackID = layer.kind === 'audio' ? undefined : getLayerTrackID(layer);
+
   const leftPatch: Partial<EffectsLayer> = {
-    duration: leftDur
+    duration: leftDur,
+    exitAnim: 'none',
+    fadeOutDuration: 0
   };
+  if (sharedTrackID) {
+    leftPatch.trackID = sharedTrackID;
+  }
   if (layer.timingMode === 'fullDuration' || layer.timingMode === 'fromEnd') {
     leftPatch.timingMode = 'fromStart';
     leftPatch.startOffset = Math.max(0, Number((rng.start - scopeStart).toFixed(2)));
@@ -2336,11 +3049,22 @@ export function splitEffectsLayerAt(
   delete (rightLayer as unknown as Record<string, unknown>).hasOverride;
   rightLayer.id = makeID();
   rightLayer.name = nextSplitLayerName(layer.name, existingLayers);
-  rightLayer.zIndex = nextLayerZIndex(existingLayers);
+  if (sharedTrackID) {
+    rightLayer.trackID = sharedTrackID;
+    const sameTrackMaxZ = existingLayers
+      .filter((l) => l.kind !== 'audio' && getLayerTrackID(l) === sharedTrackID)
+      .reduce((m, l) => Math.max(m, l.zIndex), layer.zIndex);
+    rightLayer.zIndex = sameTrackMaxZ + 1;
+  } else {
+    delete rightLayer.trackID;
+    rightLayer.zIndex = nextLayerZIndex(existingLayers);
+  }
   rightLayer.locked = false;
   rightLayer.timingMode = 'fromStart';
   rightLayer.startOffset = Math.max(0, Number((splitTime - scopeStart).toFixed(2)));
   rightLayer.duration = rightDur;
+  rightLayer.enterAnim = 'none';
+  rightLayer.fadeInDuration = 0;
   if (rightLayer.scope === 'videoOnly') {
     rightLayer.ownerVideoID = video.id;
   }
@@ -2387,7 +3111,10 @@ export function splitEffectsLayerAt(
 // Multi-Layer Resolution, Per-Video Overrides & 4 Timing Modes + Slot Binding
 // ============================================================================
 
-export function isLayerVisibleOnVideo(layer: EffectsLayer, video: EffectsVideoItem | null): boolean {
+export function isLayerVisibleOnVideo(
+  layer: EffectsLayer,
+  video: Pick<EffectsVideoItem, 'id'> | null
+): boolean {
   if (!video) return layer.scope === 'template';
   if (layer.scope === 'videoOnly') {
     return !layer.ownerVideoID || layer.ownerVideoID === video.id;
@@ -2397,7 +3124,7 @@ export function isLayerVisibleOnVideo(layer: EffectsLayer, video: EffectsVideoIt
 
 export function getEffectiveLayerForVideo(
   layer: EffectsLayer,
-  video: EffectsVideoItem | null
+  video: { layerOverrides?: EffectsVideoItem['layerOverrides'] } | null
 ): EffectsLayer & { hasOverride: boolean } {
   const override: EffectsLayerOverride | undefined = video?.layerOverrides?.[layer.id];
   if (!override) {
@@ -2436,7 +3163,18 @@ export function resolveLayerTimeRange(
     }
   }
 
-  const scopeLen = Math.max(0.05, scopeEnd - scopeStart);
+  const rawScopeLen = scopeEnd - scopeStart;
+  if (rawScopeLen < 0.05) {
+    return {
+      start: Number(scopeStart.toFixed(3)),
+      end: Number(scopeStart.toFixed(3)),
+      duration: 0,
+      clipped: true,
+      outOfBounds: true,
+      boundSlotName
+    };
+  }
+  const scopeLen = rawScopeLen;
   const reqDur = Math.max(0.1, Number.isFinite(layer.duration) ? layer.duration : 3.0);
 
   if (layer.timingMode === 'fullDuration') {
@@ -2452,15 +3190,25 @@ export function resolveLayerTimeRange(
 
   if (layer.timingMode === 'fromEnd') {
     const tailOffset = Math.max(0, Number(layer.startOffset) || 0);
-    const desiredEnd = Math.max(scopeStart, scopeEnd - tailOffset);
-    const start = Math.max(scopeStart, desiredEnd - reqDur);
-    const end = Math.min(scopeEnd, start + reqDur);
+    const desiredEnd = scopeEnd - tailOffset;
+    if (desiredEnd <= scopeStart + 0.05) {
+      return {
+        start: Number(scopeStart.toFixed(3)),
+        end: Number(scopeStart.toFixed(3)),
+        duration: 0,
+        clipped: true,
+        outOfBounds: true,
+        boundSlotName
+      };
+    }
+    const end = Math.min(scopeEnd, desiredEnd);
+    const start = Math.max(scopeStart, end - reqDur);
     const actualDur = Math.max(0, end - start);
     return {
       start: Number(start.toFixed(3)),
       end: Number(end.toFixed(3)),
       duration: Number(actualDur.toFixed(3)),
-      clipped: reqDur > scopeLen - tailOffset + 0.02,
+      clipped: reqDur > end - scopeStart + 0.02,
       outOfBounds: actualDur < 0.05,
       boundSlotName
     };
@@ -2519,11 +3267,16 @@ export function resolveLayerPixelRect(
   canvasW: number,
   canvasH: number
 ): { x: number; y: number; width: number; height: number } {
-  const scale = Math.max(0.25, Math.min(2.5, Number(layer.scale) || 1));
-  const w = Math.max(12, Math.round(((Math.max(4, Math.min(100, layer.width)) / 100) * canvasW) * scale));
-  const h = Math.max(12, Math.round(((Math.max(3, Math.min(100, layer.height)) / 100) * canvasH) * scale));
-  const cx = (Math.max(0, Math.min(100, layer.x)) / 100) * canvasW;
-  const cy = (Math.max(0, Math.min(100, layer.y)) / 100) * canvasH;
+  const rawScale = Number(layer.scale);
+  const scale = Math.max(0.1, Math.min(2.5, Number.isFinite(rawScale) && rawScale > 0 ? rawScale : 1));
+  const rawW = Number.isFinite(layer.width) ? layer.width : 40;
+  const rawH = Number.isFinite(layer.height) ? layer.height : 20;
+  const rawX = Number.isFinite(layer.x) ? layer.x : 50;
+  const rawY = Number.isFinite(layer.y) ? layer.y : 50;
+  const w = Math.max(12, Math.round(((Math.max(4, Math.min(100, rawW)) / 100) * canvasW) * scale));
+  const h = Math.max(12, Math.round(((Math.max(3, Math.min(100, rawH)) / 100) * canvasH) * scale));
+  const cx = (Math.max(-50, Math.min(150, rawX)) / 100) * canvasW;
+  const cy = (Math.max(-50, Math.min(150, rawY)) / 100) * canvasH;
   return {
     x: Math.round(cx - w / 2),
     y: Math.round(cy - h / 2),
@@ -2707,7 +3460,11 @@ export function measureTextLayerLayout(
   const rect = resolveLayerPixelRect(layer, canvasW, canvasH);
   const { x, y, width: w, height: h } = rect;
   const scaleRatio = canvasW / 1080;
-  const layerScale = Math.max(0.25, Math.min(2.5, Number(layer.scale) || 1));
+  const rawLayerScale = Number(layer.scale);
+  const layerScale = Math.max(
+    0.1,
+    Math.min(2.5, Number.isFinite(rawLayerScale) && rawLayerScale > 0 ? rawLayerScale : 1)
+  );
   const clampedFontSize = Math.max(16, Math.min(140, Number(layer.fontSize ?? 30) || 30));
   const fontSize = Math.max(10, Math.round(clampedFontSize * scaleRatio * layerScale));
   const letterSpacingPx =
@@ -2787,7 +3544,7 @@ export function drawDynamicBannerOnCanvas(
   const accent = layer.bannerAccentColor || '#22C55E';
 
   ctx.save();
-  ctx.globalAlpha = Math.max(0.05, Math.min(1, layer.opacity ?? 1));
+  ctx.globalAlpha = Math.max(0, Math.min(1, layer.opacity ?? 1));
 
   // Shadow & frosted card backdrop
   ctx.shadowColor = 'rgba(0, 0, 0, 0.42)';
@@ -2834,19 +3591,29 @@ export function drawDynamicBannerOnCanvas(
   const subFontSize = Math.max(10, Math.round(h * 0.19));
   const amountFontSize = Math.max(13, Math.round(h * 0.27));
 
-  // Top row: App Name + Amount + Time label
+  // Top row: App Name + Amount
   const topY = y + Math.round(h * 0.34);
-  ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
-  ctx.fillStyle = '#FFFFFF';
-  ctx.font = `700 ${titleFontSize}px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif`;
-  ctx.fillText(layer.bannerAppName || '银行到账通知', textLeft, topY);
 
-  // Amount on right
+  // Measure Amount on right first so long App Name never overlaps Amount
+  const amountText = layer.bannerAmountText || '+$50.00';
   ctx.textAlign = 'right';
   ctx.fillStyle = accent;
   ctx.font = `800 ${amountFontSize}px -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif`;
-  ctx.fillText(layer.bannerAmountText || '+$50.00', textRight, topY);
+  const amountWidth = ctx.measureText(amountText).width + 10;
+  ctx.fillText(amountText, textRight, topY);
+
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#FFFFFF';
+  ctx.font = `700 ${titleFontSize}px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif`;
+  const rawTitle = layer.bannerAppName || '银行到账通知';
+  const maxTitleW = Math.max(36, textRight - textLeft - amountWidth);
+  let title = rawTitle;
+  while (title.length > 2 && ctx.measureText(title + '…').width > maxTitleW) {
+    title = title.slice(0, -1);
+  }
+  if (title !== rawTitle) title += '…';
+  ctx.fillText(title, textLeft, topY);
 
   // Bottom row: Subtitle + time label
   const botY = y + Math.round(h * 0.7);
@@ -2881,7 +3648,11 @@ export function drawTextLayerOnCanvas(
   if (fadeAlpha <= 0.004) return;
 
   const scaleRatio = canvasW / 1080;
-  const layerScale = Math.max(0.25, Math.min(2.5, Number(layer.scale) || 1));
+  const rawLayerScale = Number(layer.scale);
+  const layerScale = Math.max(
+    0.1,
+    Math.min(2.5, Number.isFinite(rawLayerScale) && rawLayerScale > 0 ? rawLayerScale : 1)
+  );
 
   ctx.save();
   const layout = measureTextLayerLayout(ctx, canvasW, canvasH, layer, options);
@@ -3051,6 +3822,11 @@ export function normalizeEffectsSubtitleConfig(
 ): EffectsSubtitleConfig {
   const base = defaultEffectsSubtitleConfig();
   if (!raw || typeof raw !== 'object') return base;
+  const finiteNum = (val: unknown, fallback: number): number => {
+    if (val == null || val === '') return fallback;
+    const n = Number(val);
+    return Number.isFinite(n) ? n : fallback;
+  };
   const workMode: SubtitleWorkMode =
     raw.workMode === 'patchSelected' ? 'patchSelected' : 'addAll';
   const displayMode: SubtitleDisplayMode =
@@ -3065,87 +3841,50 @@ export function normalizeEffectsSubtitleConfig(
     raw.textAlign === 'left' || raw.textAlign === 'right' ? raw.textAlign : 'center';
 
   return {
-    ...base,
-    ...raw,
     enabled: raw.enabled !== undefined ? Boolean(raw.enabled) : base.enabled,
     workMode,
     displayMode,
+    x: Math.max(5, Math.min(95, finiteNum(raw.x, base.x))),
+    y: Math.max(5, Math.min(96, finiteNum(raw.y, base.y))),
+    width: Math.max(24, Math.min(98, finiteNum(raw.width, base.width))),
+    fontId: raw.fontId !== undefined ? raw.fontId : base.fontId,
+    fontLabel: typeof raw.fontLabel === 'string' ? raw.fontLabel : base.fontLabel,
+    fontSize: Math.max(18, Math.min(120, finiteNum(raw.fontSize, base.fontSize))),
+    fontBold: raw.fontBold !== undefined ? Boolean(raw.fontBold) : base.fontBold,
+    fontItalic: raw.fontItalic !== undefined ? Boolean(raw.fontItalic) : base.fontItalic,
+    textColor: typeof raw.textColor === 'string' && raw.textColor ? raw.textColor : base.textColor,
+    secondaryColor:
+      typeof raw.secondaryColor === 'string' && raw.secondaryColor
+        ? raw.secondaryColor
+        : base.secondaryColor,
+    secondaryScale: Math.max(0.55, Math.min(1.1, finiteNum(raw.secondaryScale, base.secondaryScale))),
     textAlign,
+    letterSpacing: Math.max(-4, Math.min(20, finiteNum(raw.letterSpacing, base.letterSpacing))),
+    lineHeight: Math.max(1.0, Math.min(2.2, finiteNum(raw.lineHeight, base.lineHeight))),
+    strokeEnabled:
+      raw.strokeEnabled !== undefined ? Boolean(raw.strokeEnabled) : base.strokeEnabled,
+    strokeColor:
+      typeof raw.strokeColor === 'string' && raw.strokeColor ? raw.strokeColor : base.strokeColor,
+    strokeWidth: Math.max(0, Math.min(20, finiteNum(raw.strokeWidth, base.strokeWidth))),
+    shadowEnabled:
+      raw.shadowEnabled !== undefined ? Boolean(raw.shadowEnabled) : base.shadowEnabled,
+    shadowColor:
+      typeof raw.shadowColor === 'string' && raw.shadowColor ? raw.shadowColor : base.shadowColor,
+    shadowBlur: Math.max(0, Math.min(32, finiteNum(raw.shadowBlur, base.shadowBlur))),
+    bgEnabled: raw.bgEnabled !== undefined ? Boolean(raw.bgEnabled) : base.bgEnabled,
+    bgColor: typeof raw.bgColor === 'string' && raw.bgColor ? raw.bgColor : base.bgColor,
+    bgAlpha: Math.max(0, Math.min(1, finiteNum(raw.bgAlpha, base.bgAlpha))),
+    bgRadius: Math.max(0, Math.min(40, finiteNum(raw.bgRadius, base.bgRadius))),
+    bgFitText: raw.bgFitText !== undefined ? Boolean(raw.bgFitText) : base.bgFitText,
     coverStyle,
-    x: Math.max(5, Math.min(95, Number.isFinite(Number(raw.x)) ? Number(raw.x) : base.x)),
-    y: Math.max(5, Math.min(96, Number.isFinite(Number(raw.y)) ? Number(raw.y) : base.y)),
-    width: Math.max(
-      24,
-      Math.min(98, Number.isFinite(Number(raw.width)) ? Number(raw.width) : base.width)
-    ),
-    fontSize: Math.max(
-      18,
-      Math.min(120, Number.isFinite(Number(raw.fontSize)) ? Number(raw.fontSize) : base.fontSize)
-    ),
-    secondaryScale: Math.max(
-      0.55,
-      Math.min(
-        1.1,
-        Number.isFinite(Number(raw.secondaryScale)) ? Number(raw.secondaryScale) : base.secondaryScale
-      )
-    ),
-    letterSpacing: Math.max(
-      -4,
-      Math.min(
-        20,
-        Number.isFinite(Number(raw.letterSpacing)) ? Number(raw.letterSpacing) : base.letterSpacing
-      )
-    ),
-    lineHeight: Math.max(
-      1.0,
-      Math.min(2.2, Number.isFinite(Number(raw.lineHeight)) ? Number(raw.lineHeight) : base.lineHeight)
-    ),
-    strokeWidth: Math.max(
-      0,
-      Math.min(20, Number.isFinite(Number(raw.strokeWidth)) ? Number(raw.strokeWidth) : base.strokeWidth)
-    ),
-    shadowBlur: Math.max(
-      0,
-      Math.min(32, Number.isFinite(Number(raw.shadowBlur)) ? Number(raw.shadowBlur) : base.shadowBlur)
-    ),
-    bgAlpha: Math.max(
-      0,
-      Math.min(1, Number.isFinite(Number(raw.bgAlpha)) ? Number(raw.bgAlpha) : base.bgAlpha)
-    ),
-    bgRadius: Math.max(
-      0,
-      Math.min(40, Number.isFinite(Number(raw.bgRadius)) ? Number(raw.bgRadius) : base.bgRadius)
-    ),
-    coverIntensity: Math.max(
-      4,
-      Math.min(
-        36,
-        Number.isFinite(Number(raw.coverIntensity)) ? Number(raw.coverIntensity) : base.coverIntensity
-      )
-    ),
-    coverOpacity: Math.max(
-      0.2,
-      Math.min(
-        1,
-        Number.isFinite(Number(raw.coverOpacity)) ? Number(raw.coverOpacity) : base.coverOpacity
-      )
-    ),
-    coverX: Math.max(
-      5,
-      Math.min(95, Number.isFinite(Number(raw.coverX)) ? Number(raw.coverX) : base.coverX)
-    ),
-    coverY: Math.max(
-      5,
-      Math.min(96, Number.isFinite(Number(raw.coverY)) ? Number(raw.coverY) : base.coverY)
-    ),
-    coverWidth: Math.max(
-      10,
-      Math.min(100, Number.isFinite(Number(raw.coverWidth)) ? Number(raw.coverWidth) : base.coverWidth)
-    ),
-    coverHeight: Math.max(
-      3,
-      Math.min(45, Number.isFinite(Number(raw.coverHeight)) ? Number(raw.coverHeight) : base.coverHeight)
-    )
+    coverIntensity: Math.max(4, Math.min(36, finiteNum(raw.coverIntensity, base.coverIntensity))),
+    coverColor:
+      typeof raw.coverColor === 'string' && raw.coverColor ? raw.coverColor : base.coverColor,
+    coverOpacity: Math.max(0.2, Math.min(1, finiteNum(raw.coverOpacity, base.coverOpacity))),
+    coverX: Math.max(5, Math.min(95, finiteNum(raw.coverX, base.coverX))),
+    coverY: Math.max(5, Math.min(96, finiteNum(raw.coverY, base.coverY))),
+    coverWidth: Math.max(10, Math.min(100, finiteNum(raw.coverWidth, base.coverWidth))),
+    coverHeight: Math.max(3, Math.min(45, finiteNum(raw.coverHeight, base.coverHeight)))
   };
 }
 
@@ -3311,7 +4050,12 @@ export function splitSubtitleCueAt(
   splitTime: number,
   minPieceSeconds = 0.15
 ): { didSplit: boolean; left?: SubtitleCue; right?: SubtitleCue } {
-  if (splitTime <= cue.start + minPieceSeconds || splitTime >= cue.end - minPieceSeconds) {
+  if (
+    !Number.isFinite(splitTime) ||
+    !Number.isFinite(cue.start) ||
+    !Number.isFinite(cue.end) ||
+    !(splitTime > cue.start + minPieceSeconds && splitTime < cue.end - minPieceSeconds)
+  ) {
     return { didSplit: false };
   }
   const t = Number(splitTime.toFixed(3));
@@ -3345,12 +4089,19 @@ export function splitSubtitleCueAt(
   const [leftTrans, rightTrans] = cue.translation?.trim()
     ? splitStringSmart(cue.translation)
     : ['', ''];
+  const [leftOrig, rightOrig] =
+    cue.originalText !== undefined
+      ? cue.originalText.trim() === cue.text.trim()
+        ? [leftText, rightText]
+        : splitStringSmart(cue.originalText)
+      : [undefined, undefined];
 
   const left: SubtitleCue = {
     ...cue,
     end: t,
     text: leftText,
-    translation: leftTrans
+    translation: leftTrans,
+    ...(leftOrig !== undefined ? { originalText: leftOrig } : {})
   };
   const right: SubtitleCue = {
     ...cue,
@@ -3358,6 +4109,7 @@ export function splitSubtitleCueAt(
     start: t,
     text: rightText,
     translation: rightTrans,
+    ...(rightOrig !== undefined ? { originalText: rightOrig } : {}),
     ...(cue.coverBox ? { coverBox: structuredClone(cue.coverBox) } : {})
   };
   return { didSplit: true, left, right };
@@ -3458,9 +4210,10 @@ export function remapMontageDialoguesToSubtitleCues(
       for (const seg of src.segments) {
         const text = (seg.text ?? '').trim();
         if (!text) continue;
+        if (!Number.isFinite(seg.start) || !Number.isFinite(seg.end)) continue;
         const ovStart = Math.max(clipStart, seg.start);
         const ovEnd = Math.min(clipEnd, seg.end);
-        if (ovEnd - ovStart < 0.12) continue;
+        if (!(ovEnd - ovStart >= 0.12)) continue;
 
         const mappedStart = Number((cursor + (ovStart - clipStart)).toFixed(3));
         const mappedEnd = Number((cursor + (ovEnd - clipStart)).toFixed(3));
@@ -3504,13 +4257,14 @@ export function remapRawDialoguesToEffectsTimeline(
     for (const d of dialogues) {
       const text = (d.text ?? '').trim();
       if (!text) continue;
+      if (!Number.isFinite(d.start) || !Number.isFinite(d.end)) continue;
       const ovStart = Math.max(seg.start, d.start);
       const ovEnd = Math.min(seg.end, d.end);
-      if (ovEnd - ovStart < 0.08) continue;
+      if (!(ovEnd - ovStart >= 0.08)) continue;
 
       const mappedStart = Number((tlCursor + (ovStart - seg.start) / rate).toFixed(3));
       const mappedEnd = Number((tlCursor + (ovEnd - seg.start) / rate).toFixed(3));
-      if (mappedEnd - mappedStart < 0.1) continue;
+      if (!(mappedEnd - mappedStart >= 0.1)) continue;
 
       const trans = targetCode ? (d.translations?.[targetCode] ?? '').trim() : '';
       out.push({
@@ -3546,12 +4300,12 @@ export function formatSRTTimestamp(rawSeconds: number): string {
 export function parseSRTTimestamp(raw: string): number | null {
   const m = raw
     .trim()
-    .match(/^(?:(\d{1,2}):)?(\d{1,2}):(\d{1,2})(?:[,.](\d{1,3}))?$/);
+    .match(/^(?:(\d{1,2}):)?(\d{1,2}):(\d{1,2})(?:[,.](\d+))?$/);
   if (!m) return null;
   const h = m[1] ? Number.parseInt(m[1], 10) : 0;
   const min = Number.parseInt(m[2], 10);
   const sec = Number.parseInt(m[3], 10);
-  const msStr = (m[4] ?? '0').padEnd(3, '0');
+  const msStr = (m[4] ?? '0').slice(0, 3).padEnd(3, '0');
   const ms = Number.parseInt(msStr, 10);
   if (![h, min, sec, ms].every(Number.isFinite)) return null;
   return Number((h * 3600 + min * 60 + sec + ms / 1000).toFixed(3));
@@ -3563,7 +4317,7 @@ export function parseSRTToSubtitleCues(
   options?: { splitSecondLineAsTranslation?: boolean }
 ): SubtitleCue[] {
   const clean = srtText.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
-  const blocks = clean.split(/\n{2,}/);
+  const blocks = clean.split(/\n[ \t]*\n+/);
   const cues: SubtitleCue[] = [];
 
   for (const block of blocks) {
@@ -3580,11 +4334,16 @@ export function parseSRTToSubtitleCues(
     if (timeParts.length < 2) continue;
     const start = parseSRTTimestamp(timeParts[0]);
     const end = parseSRTTimestamp(timeParts[1].trim().split(/\s+/)[0]);
-    if (start == null || end == null || end <= start + 0.04) continue;
+    if (start == null || end == null || !(end > start + 0.04)) continue;
 
     const textLines = lines
       .slice(timeLineIdx + 1)
-      .map((l) => l.replace(/<[^>]+>/g, '').trim())
+      .map((l) =>
+        l
+          .replace(/<\/?(?:[a-z][a-z0-9]*)(?:\s[^>]*)?>/gi, '')
+          .replace(/\{\\[^}]*\}/g, '')
+          .trim()
+      )
       .filter(Boolean);
     if (textLines.length === 0) continue;
 
@@ -3615,14 +4374,24 @@ export function formatSubtitleCuesToSRT(
   displayMode: SubtitleDisplayMode = 'original',
   onlyEnabled = true
 ): string {
-  const sorted = sortSubtitleCues(cues).filter((c) => (!onlyEnabled || c.enabled) && c.end > c.start + 0.04);
+  const sorted = sortSubtitleCues(cues)
+    .map((c) => ({
+      ...c,
+      start: Math.max(0, Number.isFinite(c.start) ? c.start : 0),
+      end: Math.max(0, Number.isFinite(c.end) ? c.end : 0)
+    }))
+    .filter((c) => (!onlyEnabled || c.enabled) && c.end > c.start + 0.04);
   const blocks: string[] = [];
   let seq = 1;
 
   for (const cue of sorted) {
     const { primary, secondary } = resolveCueDisplayLines(cue, displayMode);
     if (!primary && !secondary) continue;
-    const body = secondary ? `${primary}\n${secondary}` : primary;
+    const sanitizeBody = (s: string) => s.replace(/\r\n?/g, '\n').replace(/\n[ \t]*\n+/g, '\n').trim();
+    const pClean = sanitizeBody(primary);
+    const sClean = sanitizeBody(secondary);
+    const body = sClean ? `${pClean}\n${sClean}` : pClean;
+    if (!body) continue;
     blocks.push(
       `${seq++}\n${formatSRTTimestamp(cue.start)} --> ${formatSRTTimestamp(cue.end)}\n${body}`
     );
@@ -3647,7 +4416,8 @@ export function buildSubtitleConcatTimeline(
   config: EffectsSubtitleConfig,
   totalDuration: number
 ): SubtitleConcatSegment[] {
-  const total = Math.max(0.05, Number(totalDuration) || 0.05);
+  const total = Math.max(0.05, Number.isFinite(Number(totalDuration)) ? Number(totalDuration) : 0.05);
+  const totalMs = Math.max(50, Math.round(total * 1000));
   const active = sortSubtitleCues(cues)
     .filter((c) => {
       if (!c.enabled) return false;
@@ -3656,56 +4426,75 @@ export function buildSubtitleConcatTimeline(
     })
     .map((c) => ({
       cue: c,
-      start: Math.max(0, Math.min(total, c.start)),
-      end: Math.max(0, Math.min(total, c.end))
+      startMs: Math.max(0, Math.min(totalMs, Math.round((Number.isFinite(c.start) ? c.start : 0) * 1000))),
+      endMs: Math.max(0, Math.min(totalMs, Math.round((Number.isFinite(c.end) ? c.end : 0) * 1000)))
     }))
-    .filter((entry) => entry.end - entry.start >= 0.02);
+    .filter((entry) => entry.endMs - entry.startMs >= 20);
 
   if (active.length === 0) return [];
 
   // Resolve any minor overlaps deterministically so intervals are strictly non-overlapping
-  const normalized: Array<{ cue: SubtitleCue; start: number; end: number }> = [];
+  const normalized: Array<{ cue: SubtitleCue; startMs: number; endMs: number }> = [];
   for (let i = 0; i < active.length; i++) {
     const cur = active[i];
-    const nextStart = i + 1 < active.length ? active[i + 1].start : total;
-    const clippedEnd = Math.min(cur.end, Math.max(cur.start, nextStart));
-    if (clippedEnd - cur.start >= 0.02) {
-      normalized.push({ cue: cur.cue, start: cur.start, end: clippedEnd });
+    const nextStartMs = i + 1 < active.length ? active[i + 1].startMs : totalMs;
+    const clippedEndMs = Math.min(cur.endMs, Math.max(cur.startMs, nextStartMs));
+    if (clippedEndMs - cur.startMs >= 20) {
+      normalized.push({ cue: cur.cue, startMs: cur.startMs, endMs: clippedEndMs });
     }
   }
 
   if (normalized.length === 0) return [];
 
   const timeline: SubtitleConcatSegment[] = [];
-  let cursor = 0;
+  let emittedMs = 0;
   for (const item of normalized) {
-    if (item.start - cursor >= 0.015) {
+    const gapMs = item.startMs - emittedMs;
+    if (gapMs >= 15) {
       timeline.push({
         kind: 'empty',
-        start: Number(cursor.toFixed(3)),
-        end: Number(item.start.toFixed(3)),
-        duration: Number((item.start - cursor).toFixed(3))
+        start: Number((emittedMs / 1000).toFixed(3)),
+        end: Number((item.startMs / 1000).toFixed(3)),
+        duration: Number((gapMs / 1000).toFixed(3))
       });
+      emittedMs = item.startMs;
+    } else if (gapMs > 0 && timeline.length > 0) {
+      // Absorb tiny (<15ms) gap into the previous segment so cumulative ffconcat timestamps never drift
+      const prev = timeline[timeline.length - 1];
+      const newPrevDurMs = Math.round(prev.duration * 1000) + gapMs;
+      prev.end = Number((item.startMs / 1000).toFixed(3));
+      prev.duration = Number((newPrevDurMs / 1000).toFixed(3));
+      emittedMs = item.startMs;
     }
-    const segStart = Math.max(cursor, item.start);
-    const segDur = Math.max(0.02, item.end - segStart);
+
+    const segStartMs = emittedMs;
+    const segEndMs = Math.min(totalMs, Math.max(segStartMs + 20, item.endMs));
+    const segDurMs = segEndMs - segStartMs;
+    if (segDurMs < 20) continue;
+
     timeline.push({
       kind: 'cue',
       cue: item.cue,
-      start: Number(segStart.toFixed(3)),
-      end: Number((segStart + segDur).toFixed(3)),
-      duration: Number(segDur.toFixed(3))
+      start: Number((segStartMs / 1000).toFixed(3)),
+      end: Number((segEndMs / 1000).toFixed(3)),
+      duration: Number((segDurMs / 1000).toFixed(3))
     });
-    cursor = segStart + segDur;
+    emittedMs = segEndMs;
   }
 
-  if (total - cursor >= 0.015) {
+  const tailMs = totalMs - emittedMs;
+  if (tailMs >= 15) {
     timeline.push({
       kind: 'empty',
-      start: Number(cursor.toFixed(3)),
-      end: Number(total.toFixed(3)),
-      duration: Number((total - cursor).toFixed(3))
+      start: Number((emittedMs / 1000).toFixed(3)),
+      end: Number((totalMs / 1000).toFixed(3)),
+      duration: Number((tailMs / 1000).toFixed(3))
     });
+  } else if (tailMs > 0 && timeline.length > 0) {
+    const prev = timeline[timeline.length - 1];
+    const newPrevDurMs = Math.round(prev.duration * 1000) + tailMs;
+    prev.end = Number((totalMs / 1000).toFixed(3));
+    prev.duration = Number((newPrevDurMs / 1000).toFixed(3));
   }
 
   return timeline;

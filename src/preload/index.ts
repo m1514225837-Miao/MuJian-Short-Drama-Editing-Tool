@@ -193,9 +193,15 @@ const api: DramaCutAPI = {
     ipcRenderer.invoke('studio:reorderEffectsLayerZ', lid, dir),
   pasteEffectsLayer: (sourceLayer, opts) =>
     ipcRenderer.invoke('studio:pasteEffectsLayer', sourceLayer, opts),
-  duplicateEffectsLayer: (lid) => ipcRenderer.invoke('studio:duplicateEffectsLayer', lid),
+  duplicateEffectsLayer: (lid, opts) =>
+    ipcRenderer.invoke('studio:duplicateEffectsLayer', lid, opts),
   splitEffectsLayerAt: (lid, t) => ipcRenderer.invoke('studio:splitEffectsLayerAt', lid, t),
   deleteEffectsLayer: (lid) => ipcRenderer.invoke('studio:deleteEffectsLayer', lid),
+  updateEffectsTrack: (tid, patch) =>
+    ipcRenderer.invoke('studio:updateEffectsTrack', tid, patch),
+  deleteEffectsTrack: (tid) => ipcRenderer.invoke('studio:deleteEffectsTrack', tid),
+  detachEffectsLayerToNewTrack: (lid) =>
+    ipcRenderer.invoke('studio:detachEffectsLayerToNewTrack', lid),
   updateEffectsV2Settings: (patch) =>
     ipcRenderer.invoke('studio:updateEffectsV2Settings', patch),
   splitEffectsVideoAt: (iid, t) => ipcRenderer.invoke('studio:splitEffectsVideoAt', iid, t),
@@ -208,6 +214,25 @@ const api: DramaCutAPI = {
   setEffectsVideoSegmentSpeed: (iid, idx, rate) =>
     ipcRenderer.invoke('studio:setEffectsVideoSegmentSpeed', iid, idx, rate),
   resetEffectsVideoCuts: (iid) => ipcRenderer.invoke('studio:resetEffectsVideoCuts', iid),
+  updateEffectsSubtitleConfig: (patch) =>
+    ipcRenderer.invoke('studio:updateEffectsSubtitleConfig', patch),
+  setEffectsSubtitleWorkMode: (iid, mode, apply) =>
+    ipcRenderer.invoke('studio:setEffectsSubtitleWorkMode', iid, mode, apply),
+  addEffectsSubtitleCue: (iid, opts) =>
+    ipcRenderer.invoke('studio:addEffectsSubtitleCue', iid, opts),
+  updateEffectsSubtitleCue: (iid, cid, patch) =>
+    ipcRenderer.invoke('studio:updateEffectsSubtitleCue', iid, cid, patch),
+  deleteEffectsSubtitleCue: (iid, cid) =>
+    ipcRenderer.invoke('studio:deleteEffectsSubtitleCue', iid, cid),
+  splitEffectsSubtitleCueAt: (iid, cid, t) =>
+    ipcRenderer.invoke('studio:splitEffectsSubtitleCueAt', iid, cid, t),
+  clearEffectsSubtitleCues: (iid) => ipcRenderer.invoke('studio:clearEffectsSubtitleCues', iid),
+  importSRTToEffectsVideo: (iid, srtPath, mode) =>
+    ipcRenderer.invoke('studio:importSRTToEffectsVideo', iid, srtPath, mode),
+  exportEffectsVideoSRT: (iid, dest, dm, onlyEn) =>
+    ipcRenderer.invoke('studio:exportEffectsVideoSRT', iid, dest, dm, onlyEn),
+  enqueueTranscribeEffectsSubtitles: (iid, mode) =>
+    ipcRenderer.invoke('studio:enqueueTranscribeEffectsSubtitles', iid, mode),
   setEffectsPoolAssetTags: (key, tags) =>
     ipcRenderer.invoke('studio:setEffectsPoolAssetTags', key, tags),
   batchUpdateEffectsAssetTags: (params) =>
@@ -268,6 +293,8 @@ const api: DramaCutAPI = {
   toggleQuickAppearance: () => ipcRenderer.invoke('studio:toggleQuickAppearance'),
   selectMediaLibraryFolder: () => ipcRenderer.invoke('studio:selectMediaLibraryFolder'),
   selectExportFolder: () => ipcRenderer.invoke('studio:selectExportFolder'),
+  getStorageCacheSummary: () => ipcRenderer.invoke('studio:getStorageCacheSummary'),
+  clearStorageCache: (categories) => ipcRenderer.invoke('studio:clearStorageCache', categories),
   getSecretsAvailability: () => ipcRenderer.invoke('studio:getSecretsAvailability'),
   saveAPISettings: (params) => ipcRenderer.invoke('studio:saveAPISettings', params),
   clearMagpieKey: () => ipcRenderer.invoke('studio:clearMagpieKey'),
@@ -305,6 +332,13 @@ const api: DramaCutAPI = {
   sendRenderedEffectsFrameChunk: (requestId, chunkRGBA, done) => {
     ipcRenderer.send('effects:renderedFrameChunk', requestId, chunkRGBA, done);
   },
+  pushRenderedEffectsFrameChunk: (requestId, chunkRGBA, done, failed) =>
+    ipcRenderer.invoke('effects:pushFrameChunk', requestId, chunkRGBA, done, failed),
+  onCancelEffectsFramesRequest: (listener) => {
+    const handler = (_: Electron.IpcRendererEvent, requestId: string) => listener(requestId);
+    ipcRenderer.on('effects:cancelFrameBatch', handler);
+    return () => ipcRenderer.removeListener('effects:cancelFrameBatch', handler);
+  },
   onRenderEffectsLayerPNGRequest: (listener) => {
     const handler = (
       _: Electron.IpcRendererEvent,
@@ -315,6 +349,17 @@ const api: DramaCutAPI = {
   },
   sendRenderedEffectsLayerPNG: (requestId, pngBytes) => {
     ipcRenderer.send('effects:renderedLayerPNG', requestId, pngBytes);
+  },
+  onRenderEffectsSubtitlePNGRequest: (listener) => {
+    const handler = (
+      _: Electron.IpcRendererEvent,
+      req: Parameters<typeof listener>[0]
+    ) => listener(req);
+    ipcRenderer.on('effects:renderSubtitlePNG', handler);
+    return () => ipcRenderer.removeListener('effects:renderSubtitlePNG', handler);
+  },
+  sendRenderedEffectsSubtitlePNG: (requestId, pngBytes) => {
+    ipcRenderer.send('effects:renderedSubtitlePNG', requestId, pngBytes);
   },
   reportRendererError: (payload) => {
     ipcRenderer.send('app:reportRendererError', payload);

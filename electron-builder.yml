@@ -7,14 +7,15 @@ directories:
 files:
   - out/**
   - package.json
+  - resources/icons/icon.png
 extraResources:
   - from: resources/预置素材
     to: 预置素材
     filter:
       - "**/*"
-      - "!*.txt"
-      - "!*.md"
-      - "!.*"
+      - "!**/*.txt"
+      - "!**/*.md"
+      - "!**/.*"
   - from: resources/第三方许可
     to: 第三方许可
 mac:

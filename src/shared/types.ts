@@ -615,6 +615,8 @@ export interface EffectsLayerKeyframe {
 
 export interface EffectsLayer {
   id: string;
+  /** Visual timeline track / lane ID. Clips sharing the same trackID render on one horizontal track row. */
+  trackID?: string;
   name: string;
   kind: EffectsLayerKind;
   visible: boolean;
@@ -728,6 +730,7 @@ export type EffectsLayerOverrideKey =
   | 'playbackMode'
   | 'playbackRate'
   | 'mediaTrimStart'
+  | 'mediaTrimEnd'
   | 'enterAnim'
   | 'exitAnim'
   | 'animDuration'
@@ -759,6 +762,7 @@ export type EffectsLayerOverrideKey =
   | 'bannerAppName'
   | 'bannerAmountText'
   | 'bannerSubText'
+  | 'bannerWalletStyle'
   | 'bannerTimeLabel'
   | 'maskStyle'
   | 'maskIntensity'
@@ -769,7 +773,9 @@ export type EffectsLayerOverrideKey =
   | 'lumaThreshold'
   | 'mediaVolume'
   | 'muteMediaAudio'
-  | 'audioVolume';
+  | 'audioVolume'
+  | 'builtinSoundPack'
+  | 'builtinSFXSlot';
 
 export type EffectsLayerOverride = {
   [K in EffectsLayerOverrideKey]?: EffectsLayer[K];
@@ -1213,6 +1219,11 @@ export type QueuedJobKind =
   | {
       kind: 'exportStitchBatch';
       comboIDs: string[];
+      combinations?: StitchCombination[];
+      sourcesSnapshot?: Source[];
+      namingMode?: StitchNamingMode;
+      activeTemplateName?: string | null;
+      projectName?: string;
       folder: string;
       resolution: ExportResolution;
       aspectFit: StitchAspectFitMode;
@@ -1457,9 +1468,37 @@ export interface SecretsAvailability {
   bailianRegions: BailianRegion[];
 }
 
+export type CacheCategoryKey = 'previews' | 'proxies' | 'thumbnails' | 'sfx';
+
+export interface CacheCategoryStats {
+  key: CacheCategoryKey;
+  label: string;
+  description: string;
+  sizeBytes: number;
+  fileCount: number;
+}
+
+export interface StorageCacheSummary {
+  totalBytes: number;
+  totalFiles: number;
+  categories: CacheCategoryStats[];
+  protectedDataBytes: number;
+  whisperModelsBytes: number;
+  computedAt: number;
+}
+
+export interface CacheCleanupResult {
+  freedBytes: number;
+  deletedFiles: number;
+  skippedFiles: number;
+  summary: StorageCacheSummary;
+}
+
 export interface StudioStateSnapshot {
+  stateVersion?: number;
   platform: NodeJS.Platform;
   storageRoot: string;
+  crashLogsDir: string;
   defaultExportFolderPath: string;
   defaultMediaLibraryFolderPath: string;
   locked: boolean;

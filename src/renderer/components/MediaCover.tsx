@@ -3,15 +3,60 @@ import { Film, Image as ImageIcon, Pause, Play, Volume2 } from 'lucide-react';
 import type { LocalMediaFile, MediaAssetThumbMeta } from '@shared/types';
 import { buildHighlightSegments } from '@shared/media-search';
 import { clock, toMediaURL } from '@shared/theme';
+import { clipThumbCache } from '../utils/clipThumbCache';
 
 // ============================================================================
 // Shared Renderer Thumbnail & Metadata Cache (MediaLibrary + EffectsWorkbench)
 // ============================================================================
 
+const MAX_THUMB_CACHE = 2000;
+const MAX_PROXY_CACHE = 500;
 const thumbCache = new Map<string, MediaAssetThumbMeta>();
+const thumbFailedKeys = new Set<string>();
 const thumbInFlight = new Map<string, Promise<MediaAssetThumbMeta | null>>();
 const playableProxyCache = new Map<string, string>();
 const cacheListeners = new Set<() => void>();
+const cacheResetListeners = new Set<() => void>();
+let cacheGeneration = 0;
+let notifyTimer: number | null = null;
+
+function setThumbCacheEntry(key: string, meta: MediaAssetThumbMeta): void {
+  if (thumbCache.size >= MAX_THUMB_CACHE && !thumbCache.has(key)) {
+    const oldest = thumbCache.keys().next().value;
+    if (oldest !== undefined) thumbCache.delete(oldest);
+  }
+  thumbFailedKeys.delete(key);
+  thumbCache.set(key, meta);
+}
+
+function setProxyCacheEntry(key: string, proxyPath: string): void {
+  if (playableProxyCache.size >= MAX_PROXY_CACHE && !playableProxyCache.has(key)) {
+    const oldest = playableProxyCache.keys().next().value;
+    if (oldest !== undefined) playableProxyCache.delete(oldest);
+  }
+  playableProxyCache.set(key, proxyPath);
+}
+
+export function subscribeRendererMediaCacheCleared(listener: () => void): () => void {
+  cacheResetListeners.add(listener);
+  return () => {
+    cacheResetListeners.delete(listener);
+  };
+}
+
+export function clearRendererMediaCaches(): void {
+  cacheGeneration += 1;
+  thumbCache.clear();
+  thumbFailedKeys.clear();
+  playableProxyCache.clear();
+  clipThumbCache.clear();
+  if (notifyTimer !== null) {
+    window.clearTimeout(notifyTimer);
+    notifyTimer = null;
+  }
+  notifyThumbCacheImmediate();
+  for (const fn of cacheResetListeners) fn();
+}
 
 export function mediaThumbCacheKey(
   file: Pick<LocalMediaFile, 'path' | 'fileSizeBytes' | 'modifiedAt'>
@@ -32,8 +77,16 @@ export function subscribeMediaThumbCache(listener: () => void): () => void {
   };
 }
 
-function notifyThumbCache(): void {
+function notifyThumbCacheImmediate(): void {
   for (const fn of cacheListeners) fn();
+}
+
+function notifyThumbCache(): void {
+  if (notifyTimer !== null) return;
+  notifyTimer = window.setTimeout(() => {
+    notifyTimer = null;
+    notifyThumbCacheImmediate();
+  }, 100);
 }
 
 export async function loadMediaThumbMeta(
@@ -42,20 +95,28 @@ export async function loadMediaThumbMeta(
   const key = mediaThumbCacheKey(file);
   const existing = thumbCache.get(key);
   if (existing) return existing;
+  if (thumbFailedKeys.has(key)) return null;
 
   const pending = thumbInFlight.get(key);
   if (pending) return await pending;
 
+  const gen = cacheGeneration;
   const promise = window.dramacut
     .getMediaAssetThumbMeta(file.path)
     .then((meta) => {
+      if (gen !== cacheGeneration) return null;
       if (meta) {
-        thumbCache.set(key, meta);
+        setThumbCacheEntry(key, meta);
         notifyThumbCache();
+      } else {
+        thumbFailedKeys.add(key);
       }
       return meta;
     })
-    .catch(() => null)
+    .catch(() => {
+      if (gen === cacheGeneration) thumbFailedKeys.add(key);
+      return null;
+    })
     .finally(() => {
       thumbInFlight.delete(key);
     });
@@ -65,19 +126,25 @@ export async function loadMediaThumbMeta(
 }
 
 export async function preloadMediaThumbMetaBatch(files: LocalMediaFile[]): Promise<void> {
-  const missing = files.filter((f) => !thumbCache.has(mediaThumbCacheKey(f)));
+  const missing = files.filter((f) => {
+    const k = mediaThumbCacheKey(f);
+    return !thumbCache.has(k) && !thumbFailedKeys.has(k);
+  });
   if (missing.length === 0) return;
 
+  const gen = cacheGeneration;
   const chunkSize = 18;
   for (let i = 0; i < missing.length; i += chunkSize) {
+    if (gen !== cacheGeneration) return;
     const slice = missing.slice(i, i + chunkSize);
     try {
       const batch = await window.dramacut.getMediaAssetThumbMetaBatch(slice.map((f) => f.path));
+      if (gen !== cacheGeneration) return;
       let updated = false;
       for (const file of slice) {
         const meta = batch[file.path];
         if (meta) {
-          thumbCache.set(mediaThumbCacheKey(file), meta);
+          setThumbCacheEntry(mediaThumbCacheKey(file), meta);
           updated = true;
         }
       }
@@ -91,25 +158,38 @@ export async function preloadMediaThumbMetaBatch(files: LocalMediaFile[]): Promi
 export function useMediaThumbMeta(
   file: LocalMediaFile,
   enabled = true
-): MediaAssetThumbMeta | null {
+): { meta: MediaAssetThumbMeta | null; failed: boolean } {
   const key = mediaThumbCacheKey(file);
   const [meta, setMeta] = useState<MediaAssetThumbMeta | null>(() => thumbCache.get(key) ?? null);
+  const [failed, setFailed] = useState<boolean>(() => thumbFailedKeys.has(key));
+  const [resetTick, setResetTick] = useState(0);
+  const fileRef = useRef(file);
+  fileRef.current = file;
+
+  useEffect(() => subscribeRendererMediaCacheCleared(() => setResetTick((n) => n + 1)), []);
 
   useEffect(() => {
     const hit = thumbCache.get(key) ?? null;
     setMeta(hit);
-    if (!enabled || hit) return;
+    setFailed(thumbFailedKeys.has(key));
+    if (!enabled || hit || thumbFailedKeys.has(key)) return;
 
     let cancelled = false;
-    void loadMediaThumbMeta(file).then((loaded) => {
-      if (!cancelled && loaded) setMeta(loaded);
+    void loadMediaThumbMeta(fileRef.current).then((loaded) => {
+      if (cancelled) return;
+      if (loaded) {
+        setMeta(loaded);
+        setFailed(false);
+      } else {
+        setFailed(true);
+      }
     });
     return () => {
       cancelled = true;
     };
-  }, [key, enabled, file]);
+  }, [key, file.path, enabled, resetTick]);
 
-  return meta;
+  return { meta, failed };
 }
 
 // ============================================================================
@@ -216,12 +296,16 @@ export const MediaCover: React.FC<MediaCoverProps> = ({
   const containerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const hoverTimerRef = useRef<number | null>(null);
+  const isHoveredRef = useRef(false);
+  const mountedRef = useRef(true);
+  const hoverSeqRef = useRef(0);
 
   const [inView, setInView] = useState(() => Boolean(getCachedMediaThumbMeta(file)));
   const [hoverPlaying, setHoverPlaying] = useState(false);
   const [videoSrc, setVideoSrc] = useState<string>('');
   const [videoReady, setVideoReady] = useState(false);
   const [videoFailed, setVideoFailed] = useState(false);
+  const [imgFailed, setImgFailed] = useState(false);
   const [playProgress, setPlayProgress] = useState(0);
   const [scrubTime, setScrubTime] = useState<number | null>(null);
   const [isAudioPlaying, setIsAudioPlaying] = useState(() => sharedAuditionPath === file.path);
@@ -247,20 +331,33 @@ export const MediaCover: React.FC<MediaCoverProps> = ({
     return () => obs.disconnect();
   }, [inView]);
 
-  // Sync audio audition indicator across cards
+  // Sync audio audition indicator across cards and stop orphan playback on last unmount
   useEffect(() => {
     if (file.kind !== 'audio') return;
     const sync = () => setIsAudioPlaying(sharedAuditionPath === file.path);
     audioStateListeners.add(sync);
     return () => {
       audioStateListeners.delete(sync);
+      if (audioStateListeners.size === 0 && sharedAuditionAudio) {
+        sharedAuditionAudio.pause();
+        sharedAuditionAudio = null;
+        sharedAuditionPath = '';
+      }
     };
   }, [file.kind, file.path]);
 
-  const meta = useMediaThumbMeta(file, inView);
+  const { meta, failed: metaFailed } = useMediaThumbMeta(file, inView);
 
   useEffect(() => {
+    setImgFailed(false);
+  }, [file.path, meta?.thumbPath]);
+
+  useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      isHoveredRef.current = false;
+      hoverSeqRef.current += 1;
       if (hoverTimerRef.current !== null) {
         window.clearTimeout(hoverTimerRef.current);
       }
@@ -277,9 +374,13 @@ export const MediaCover: React.FC<MediaCoverProps> = ({
 
   const handleMouseEnter = () => {
     if (!enableHoverPlay || file.kind !== 'video') return;
+    isHoveredRef.current = true;
+    const seq = ++hoverSeqRef.current;
     if (hoverTimerRef.current !== null) window.clearTimeout(hoverTimerRef.current);
 
     hoverTimerRef.current = window.setTimeout(async () => {
+      hoverTimerRef.current = null;
+      if (!mountedRef.current || !isHoveredRef.current || hoverSeqRef.current !== seq) return;
       setVideoFailed(false);
       setVideoReady(false);
       let src = toMediaURL(file.path);
@@ -292,14 +393,19 @@ export const MediaCover: React.FC<MediaCoverProps> = ({
           codec.includes('hevc'));
 
       if (needsAlphaProxy) {
-        const cachedProxy = playableProxyCache.get(file.path);
+        const proxyKey = mediaThumbCacheKey(file);
+        const cachedProxy = playableProxyCache.get(proxyKey);
         if (cachedProxy) {
           src = toMediaURL(cachedProxy);
         } else {
+          const gen = cacheGeneration;
           try {
             const proxyPath = await window.dramacut.resolvePlayableOverlayProxy(file.path, true);
+            if (!mountedRef.current || !isHoveredRef.current || hoverSeqRef.current !== seq) return;
             if (proxyPath) {
-              playableProxyCache.set(file.path, proxyPath);
+              if (gen === cacheGeneration) {
+                setProxyCacheEntry(proxyKey, proxyPath);
+              }
               src = toMediaURL(proxyPath);
             }
           } catch {
@@ -307,12 +413,15 @@ export const MediaCover: React.FC<MediaCoverProps> = ({
           }
         }
       }
+      if (!mountedRef.current || !isHoveredRef.current || hoverSeqRef.current !== seq) return;
       setVideoSrc(src);
       setHoverPlaying(true);
     }, 300);
   };
 
   const handleMouseLeave = () => {
+    isHoveredRef.current = false;
+    hoverSeqRef.current += 1;
     if (hoverTimerRef.current !== null) {
       window.clearTimeout(hoverTimerRef.current);
       hoverTimerRef.current = null;
@@ -441,11 +550,12 @@ export const MediaCover: React.FC<MediaCoverProps> = ({
       ) : (
         <>
           {/* STATIC COVER IMAGE */}
-          {thumbUrl ? (
+          {thumbUrl && !imgFailed ? (
             <img
               src={thumbUrl}
               alt={file.fileName}
               draggable={false}
+              onError={() => setImgFailed(true)}
               style={{
                 width: '100%',
                 height: '100%',
@@ -466,7 +576,9 @@ export const MediaCover: React.FC<MediaCoverProps> = ({
               }}
             >
               {file.kind === 'video' ? <Film size={compact ? 18 : 24} /> : <ImageIcon size={compact ? 18 : 24} />}
-              <span style={{ fontSize: 10 }}>{inView ? '生成封面中…' : file.fileExtension.toUpperCase()}</span>
+              <span style={{ fontSize: 10 }}>
+                {inView && !metaFailed && !imgFailed ? '生成封面中…' : file.fileExtension.toUpperCase()}
+              </span>
             </div>
           )}
 

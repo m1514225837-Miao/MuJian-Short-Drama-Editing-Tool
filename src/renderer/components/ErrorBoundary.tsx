@@ -26,6 +26,14 @@ const INITIAL_STATE: ErrorBoundaryState = {
 
 export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoundaryState> {
   state: ErrorBoundaryState = INITIAL_STATE;
+  private copyTimer: number | null = null;
+
+  componentWillUnmount(): void {
+    if (this.copyTimer !== null) {
+      window.clearTimeout(this.copyTimer);
+      this.copyTimer = null;
+    }
+  }
 
   static getDerivedStateFromError(error: Error): Partial<ErrorBoundaryState> {
     return {
@@ -43,7 +51,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
     // eslint-disable-next-line no-console
     console.error(`[DramaCut ${source}]`, error, compStack);
     try {
-      window.dramacut?.reportRendererError({
+      window.dramacut?.reportRendererError?.({
         source,
         message: error?.message || String(error),
         stack: error?.stack,
@@ -85,7 +93,11 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
     try {
       await navigator.clipboard.writeText(text);
       this.setState({ copied: true });
-      window.setTimeout(() => this.setState({ copied: false }), 1800);
+      if (this.copyTimer !== null) window.clearTimeout(this.copyTimer);
+      this.copyTimer = window.setTimeout(() => {
+        this.copyTimer = null;
+        this.setState({ copied: false });
+      }, 1800);
     } catch {
       // ignore clipboard errors
     }

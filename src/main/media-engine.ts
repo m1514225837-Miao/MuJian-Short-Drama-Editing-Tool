@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import type {
   Clip,
   ExportResolution,
@@ -26,12 +26,45 @@ export interface RunResult {
   stderr: string;
 }
 
+const MAX_STDERR_BYTES = 64 * 1024;
+const activeToolProcesses = new Set<ChildProcess>();
+
+export function registerActiveToolProcess(child: ChildProcess): () => void {
+  activeToolProcesses.add(child);
+  const cleanup = () => activeToolProcesses.delete(child);
+  child.once('close', cleanup);
+  child.once('error', cleanup);
+  return cleanup;
+}
+
+export function killAllActiveTools(): void {
+  for (const child of Array.from(activeToolProcesses)) {
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+    const killTimer = setTimeout(() => {
+      try {
+        if (child.exitCode === null && !child.killed) {
+          child.kill('SIGKILL');
+        }
+      } catch {
+        // ignore
+      }
+    }, 1500);
+    killTimer.unref?.();
+  }
+}
+
 export async function runTool(
   tool: 'ffmpeg' | 'ffprobe' | 'whisper-cli',
   args: string[],
   options?: {
     signal?: AbortSignal;
     stdinData?: Buffer;
+    timeoutMs?: number;
+    captureStdout?: boolean;
     onStderrLine?: (line: string) => void;
     onStdoutLine?: (line: string) => void;
   }
@@ -40,28 +73,73 @@ export async function runTool(
     throw new DOMException('已取消', 'AbortError');
   }
   const binPath = resolveBinaryPath(tool);
+  const captureStdout = options?.captureStdout !== false;
   return await new Promise<RunResult>((resolve, reject) => {
     const child = spawn(binPath, args, {
       stdio: [options?.stdinData ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       windowsHide: true
     });
+    const unregister = registerActiveToolProcess(child);
 
     const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
+    let stderrTail = '';
+    let sawNoSpace = false;
     let stderrPending = '';
     let stdoutPending = '';
+    let timedOut = false;
+    let sigkillTimer: NodeJS.Timeout | null = null;
+    let timeoutTimer: NodeJS.Timeout | null = null;
 
-    const onAbort = () => {
+    const terminateChild = () => {
       try {
         child.kill('SIGTERM');
       } catch {
         // ignore
       }
+      if (!sigkillTimer) {
+        sigkillTimer = setTimeout(() => {
+          try {
+            if (child.exitCode === null && !child.killed) {
+              child.kill('SIGKILL');
+            }
+          } catch {
+            // ignore
+          }
+        }, 2500);
+        sigkillTimer.unref?.();
+      }
     };
+
+    const cleanupTimersAndListeners = () => {
+      unregister();
+      options?.signal?.removeEventListener('abort', onAbort);
+      if (sigkillTimer) {
+        clearTimeout(sigkillTimer);
+        sigkillTimer = null;
+      }
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = null;
+      }
+    };
+
+    const onAbort = () => terminateChild();
     options?.signal?.addEventListener('abort', onAbort, { once: true });
 
+    if (options?.timeoutMs && options.timeoutMs > 0) {
+      timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        terminateChild();
+      }, options.timeoutMs);
+      timeoutTimer.unref?.();
+    }
+
+    child.stdin?.on('error', () => {
+      // ignore EPIPE if child exits before consuming stdinData
+    });
+
     child.stdout?.on('data', (chunk: Buffer) => {
-      stdoutChunks.push(chunk);
+      if (captureStdout) stdoutChunks.push(chunk);
       if (options?.onStdoutLine) {
         stdoutPending += chunk.toString('utf8');
         const lines = stdoutPending.split(/\r?\n/);
@@ -71,9 +149,14 @@ export async function runTool(
     });
 
     child.stderr?.on('data', (chunk: Buffer) => {
-      stderrChunks.push(chunk);
+      const text = chunk.toString('utf8');
+      if (text.includes('No space left')) sawNoSpace = true;
+      stderrTail += text;
+      if (stderrTail.length > MAX_STDERR_BYTES) {
+        stderrTail = stderrTail.slice(-MAX_STDERR_BYTES);
+      }
       if (options?.onStderrLine) {
-        stderrPending += chunk.toString('utf8');
+        stderrPending += text;
         const lines = stderrPending.split(/\r?\n/);
         stderrPending = lines.pop() ?? '';
         for (const l of lines) options.onStderrLine(l);
@@ -81,20 +164,36 @@ export async function runTool(
     });
 
     child.on('error', (err) => {
-      options?.signal?.removeEventListener('abort', onAbort);
+      cleanupTimersAndListeners();
       reject(err);
     });
 
     child.on('close', (code) => {
-      options?.signal?.removeEventListener('abort', onAbort);
+      cleanupTimersAndListeners();
+      if (options?.onStdoutLine && stdoutPending) {
+        options.onStdoutLine(stdoutPending);
+        stdoutPending = '';
+      }
+      if (options?.onStderrLine && stderrPending) {
+        options.onStderrLine(stderrPending);
+        stderrPending = '';
+      }
       if (options?.signal?.aborted) {
         reject(new DOMException('已取消', 'AbortError'));
         return;
       }
+      if (timedOut) {
+        reject(new Error(`${tool} 执行超时（${options?.timeoutMs}ms）`));
+        return;
+      }
+      const finalStderr =
+        sawNoSpace && !stderrTail.includes('No space left')
+          ? `No space left on device\n${stderrTail}`
+          : stderrTail;
       resolve({
         status: code ?? 1,
-        stdout: Buffer.concat(stdoutChunks),
-        stderr: Buffer.concat(stderrChunks).toString('utf8')
+        stdout: captureStdout ? Buffer.concat(stdoutChunks) : Buffer.alloc(0),
+        stderr: finalStderr
       });
     });
 
@@ -108,6 +207,7 @@ export async function runFFmpeg(
   args: string[],
   options?: {
     signal?: AbortSignal;
+    timeoutMs?: number;
     onProgressSeconds?: (sec: number) => void;
   }
 ): Promise<RunResult> {
@@ -121,6 +221,8 @@ export async function runFFmpeg(
   ];
   const res = await runTool('ffmpeg', fullArgs, {
     signal: options?.signal,
+    timeoutMs: options?.timeoutMs,
+    captureStdout: !options?.onProgressSeconds,
     onStdoutLine: options?.onProgressSeconds
       ? (line) => {
           if (line.startsWith('out_time_us=')) {
@@ -168,20 +270,39 @@ interface FFprobePayload {
   streams?: FFprobeStream[];
 }
 
-export async function probeFileJSON(filePath: string): Promise<FFprobePayload> {
-  const res = await runTool('ffprobe', [
-    '-v',
-    'error',
-    '-show_format',
-    '-show_streams',
-    '-of',
-    'json',
-    filePath
-  ]);
+export async function probeFileJSON(
+  filePath: string,
+  signal?: AbortSignal
+): Promise<FFprobePayload> {
+  const res = await runTool(
+    'ffprobe',
+    ['-v', 'error', '-show_format', '-show_streams', '-of', 'json', filePath],
+    { signal }
+  );
   if (res.status !== 0) {
     throw new Error(`无法读取媒体信息：${pathBasename(filePath)}\n${res.stderr.slice(-300)}`);
   }
   return JSON.parse(res.stdout.toString('utf8')) as FFprobePayload;
+}
+
+function parsePositiveDuration(...candidates: Array<string | number | undefined>): number {
+  for (const raw of candidates) {
+    if (raw === undefined || raw === null || raw === '') continue;
+    const n = Number(raw);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return 0;
+}
+
+function extractVideoRotation(video: FFprobeStream): number {
+  if (Array.isArray(video.side_data_list)) {
+    const rotEntry = video.side_data_list.find((d) => typeof d.rotation === 'number');
+    if (rotEntry?.rotation != null) return Math.round(rotEntry.rotation);
+  }
+  if (video.tags?.rotate) {
+    return Number.parseInt(video.tags.rotate, 10) || 0;
+  }
+  return 0;
 }
 
 export async function inspectVideo(filePath: string): Promise<{
@@ -203,18 +324,12 @@ export async function inspectVideo(filePath: string): Promise<{
   if (!video || !video.width || !video.height) {
     throw new Error(`文件缺少有效视频轨：${pathBasename(filePath)}`);
   }
-  const duration = Number(probe.format?.duration ?? video.duration ?? 0);
-  if (!Number.isFinite(duration) || duration <= 0) {
+  const duration = parsePositiveDuration(probe.format?.duration, video.duration);
+  if (duration <= 0) {
     throw new Error(`无法读取视频时长：${pathBasename(filePath)}`);
   }
 
-  let rotation = 0;
-  if (Array.isArray(video.side_data_list)) {
-    const rotEntry = video.side_data_list.find((d) => typeof d.rotation === 'number');
-    if (rotEntry?.rotation != null) rotation = Math.round(rotEntry.rotation);
-  } else if (video.tags?.rotate) {
-    rotation = Number.parseInt(video.tags.rotate, 10) || 0;
-  }
+  const rotation = extractVideoRotation(video);
   const rotated = Math.abs(rotation) % 180 === 90;
   const width = rotated ? video.height : video.width;
   const height = rotated ? video.width : video.height;
@@ -258,18 +373,12 @@ export async function inspectEffectOverlay(filePath: string): Promise<{
     throw new Error(`特效视频缺少有效画面轨：${pathBasename(filePath)}`);
   }
 
-  const duration = Number(video.duration ?? probe.format?.duration ?? 0);
-  if (!Number.isFinite(duration) || duration <= 0) {
+  const duration = parsePositiveDuration(video.duration, probe.format?.duration);
+  if (duration <= 0) {
     throw new Error(`无法读取特效视频时长：${pathBasename(filePath)}`);
   }
 
-  let rotation = 0;
-  if (Array.isArray(video.side_data_list)) {
-    const r = video.side_data_list.find((d) => typeof d.rotation === 'number')?.rotation;
-    if (r != null) rotation = Math.round(r);
-  } else if (video.tags?.rotate) {
-    rotation = Number.parseInt(video.tags.rotate, 10) || 0;
-  }
+  const rotation = extractVideoRotation(video);
   const rotated = Math.abs(rotation) % 180 === 90;
   const width = Math.max(2, rotated ? video.height : video.width);
   const height = Math.max(2, rotated ? video.width : video.height);
@@ -298,8 +407,12 @@ export async function inspectEffectOverlay(filePath: string): Promise<{
 
 export async function probeAudioDurationSeconds(filePath: string): Promise<number> {
   const probe = await probeFileJSON(filePath);
-  const dur = Number(probe.format?.duration ?? probe.streams?.[0]?.duration ?? 0);
-  return Number.isFinite(dur) && dur > 0 ? dur : 0;
+  const audioStream = (probe.streams ?? []).find((s) => s.codec_type === 'audio');
+  return parsePositiveDuration(
+    probe.format?.duration,
+    audioStream?.duration,
+    probe.streams?.[0]?.duration
+  );
 }
 
 interface AudioStreamProbe {
@@ -357,26 +470,110 @@ export async function resolveValidAudioStreamIndex(
 // Frames, Thumbnails, Audio Extraction & Silence Splitting
 // ============================================================================
 
-export async function extractFrameJPEG(source: Source, second: number): Promise<Buffer> {
-  const ts = Math.max(0, Math.min(second, Math.max(0, source.duration - 0.12)));
-  const res = await runFFmpeg([
-    '-ss',
-    String(ts),
-    '-i',
-    source.path,
+const THUMBNAIL_EXTRACT_TIMEOUT_MS = 15_000;
+const inFlightThumbnails = new Map<string, Promise<string>>();
+
+function isValidJPEG(buf: Buffer): boolean {
+  return buf.length >= 4 && buf[0] === 0xff && buf[1] === 0xd8;
+}
+
+function hasValidCachedJPEG(filePath: string): boolean {
+  try {
+    const st = fs.statSync(filePath);
+    if (st.size < 4) return false;
+    const fd = fs.openSync(filePath, 'r');
+    try {
+      const header = Buffer.alloc(2);
+      const n = fs.readSync(fd, header, 0, 2, 0);
+      return n === 2 && header[0] === 0xff && header[1] === 0xd8;
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+function clampFrameSecond(source: Source, second: number): number {
+  const safeSecond = Number.isFinite(second) ? Math.max(0, second) : 0;
+  if (Number.isFinite(source.duration) && source.duration > 0) {
+    return Math.max(0, Math.min(safeSecond, Math.max(0, source.duration - 0.12)));
+  }
+  return safeSecond;
+}
+
+async function runSingleFrameJPEG(
+  inputPath: string,
+  opts: {
+    fastSeek?: number;
+    accurateSeek?: number;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }
+): Promise<Buffer> {
+  const args: string[] = [];
+  if (opts.fastSeek != null && opts.fastSeek > 0) {
+    args.push('-ss', opts.fastSeek.toFixed(3));
+  }
+  args.push('-i', inputPath);
+  if (opts.accurateSeek != null && opts.accurateSeek > 0) {
+    args.push('-ss', opts.accurateSeek.toFixed(3));
+  }
+  args.push(
     '-map',
     '0:V:0',
     '-frames:v',
     '1',
     '-vf',
-    'scale=480:480:force_original_aspect_ratio=decrease',
+    'scale=480:480:force_original_aspect_ratio=decrease,format=yuvj420p',
     '-c:v',
     'mjpeg',
+    '-strict',
+    '-1',
+    '-q:v',
+    '4',
     '-f',
     'image2pipe',
     'pipe:1'
-  ]);
+  );
+  const res = await runFFmpeg(args, {
+    signal: opts.signal,
+    timeoutMs: opts.timeoutMs ?? THUMBNAIL_EXTRACT_TIMEOUT_MS
+  });
   return res.stdout;
+}
+
+export async function extractFrameJPEG(
+  source: Source,
+  second: number,
+  signal?: AbortSignal
+): Promise<Buffer> {
+  if (!fs.existsSync(source.path)) return Buffer.alloc(0);
+  const ts = clampFrameSecond(source, second);
+  try {
+    const primary = await runSingleFrameJPEG(source.path, { fastSeek: ts, signal });
+    if (isValidJPEG(primary)) return primary;
+  } catch (err) {
+    if (signal?.aborted) throw err;
+  }
+
+  // Fallback: hybrid seek (fast seek 2s earlier, then accurate decode to exact timestamp)
+  if (ts > 0.25) {
+    const fast = Math.max(0, ts - 2);
+    const accurate = Math.max(0, ts - fast);
+    try {
+      const hybrid = await runSingleFrameJPEG(source.path, {
+        fastSeek: fast,
+        accurateSeek: accurate,
+        signal
+      });
+      if (isValidJPEG(hybrid)) return hybrid;
+    } catch (err) {
+      if (signal?.aborted) throw err;
+    }
+  }
+
+  return Buffer.alloc(0);
 }
 
 export async function ensureThumbnailCached(
@@ -385,42 +582,90 @@ export async function ensureThumbnailCached(
   storageRoot = getStorageRoot()
 ): Promise<string> {
   const dst = thumbnailPath(source.hash, second, storageRoot);
-  if (fs.existsSync(dst)) return dst;
-  fs.mkdirSync(path.dirname(dst), { recursive: true });
-  const jpg = await extractFrameJPEG(source, second);
-  if (jpg.length > 0) {
+  if (hasValidCachedJPEG(dst)) return dst;
+  if (!fs.existsSync(source.path)) return '';
+
+  const existing = inFlightThumbnails.get(dst);
+  if (existing) return await existing;
+
+  const work = (async (): Promise<string> => {
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
+    const ts = clampFrameSecond(source, second);
+
+    // Attempt 1: exact requested timestamp (includes hybrid-seek fallback)
+    let jpg = await extractFrameJPEG(source, ts);
+
+    // Attempt 2: step back slightly in case audio outlasts video stream or seek landed past last video frame
+    if (!isValidJPEG(jpg) && ts > 0.5) {
+      for (const fallbackSec of [Math.max(0, ts - 0.6), Math.max(0, ts - 2.0)]) {
+        jpg = await extractFrameJPEG(source, fallbackSec);
+        if (isValidJPEG(jpg)) break;
+      }
+    }
+
+    // Attempt 3: first decodable frame with no seek so playable videos never end up blank
+    if (!isValidJPEG(jpg)) {
+      try {
+        jpg = await runSingleFrameJPEG(source.path, {});
+      } catch {
+        jpg = Buffer.alloc(0);
+      }
+    }
+
+    if (!isValidJPEG(jpg)) return '';
+
     const tmp = `${dst}.${crypto.randomUUID()}.tmp`;
-    fs.writeFileSync(tmp, jpg);
-    fs.renameSync(tmp, dst);
-  }
-  return dst;
+    try {
+      fs.writeFileSync(tmp, jpg);
+      fs.renameSync(tmp, dst);
+      return dst;
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      } catch {
+        // ignore cleanup error
+      }
+      throw err;
+    }
+  })().finally(() => {
+    if (inFlightThumbnails.get(dst) === work) {
+      inFlightThumbnails.delete(dst);
+    }
+  });
+
+  inFlightThumbnails.set(dst, work);
+  return await work;
 }
 
 export async function extractAudioFLAC(
   source: Source,
   start: number,
-  length: number
+  length: number,
+  signal?: AbortSignal
 ): Promise<Buffer> {
   if (source.audio == null) return Buffer.alloc(0);
-  const res = await runFFmpeg([
-    '-ss',
-    String(start),
-    '-i',
-    source.path,
-    '-t',
-    String(length),
-    '-map',
-    `0:${source.audio}`,
-    '-ac',
-    '1',
-    '-ar',
-    '16000',
-    '-c:a',
-    'flac',
-    '-f',
-    'flac',
-    'pipe:1'
-  ]);
+  const res = await runFFmpeg(
+    [
+      '-ss',
+      String(start),
+      '-i',
+      source.path,
+      '-t',
+      String(length),
+      '-map',
+      `0:${source.audio}`,
+      '-ac',
+      '1',
+      '-ar',
+      '16000',
+      '-c:a',
+      'flac',
+      '-f',
+      'flac',
+      'pipe:1'
+    ],
+    { signal }
+  );
   return res.stdout;
 }
 
@@ -428,53 +673,64 @@ export async function extractAudioWAV(
   source: Source,
   start: number,
   length: number,
-  destinationPath: string
+  destinationPath: string,
+  signal?: AbortSignal
 ): Promise<void> {
   if (source.audio == null) return;
-  await runFFmpeg([
-    '-y',
-    '-ss',
-    String(start),
-    '-i',
-    source.path,
-    '-t',
-    String(length),
-    '-map',
-    `0:${source.audio}`,
-    '-ac',
-    '1',
-    '-ar',
-    '16000',
-    '-c:a',
-    'pcm_s16le',
-    '-f',
-    'wav',
-    destinationPath
-  ]);
+  await runFFmpeg(
+    [
+      '-y',
+      '-ss',
+      String(start),
+      '-i',
+      source.path,
+      '-t',
+      String(length),
+      '-map',
+      `0:${source.audio}`,
+      '-ac',
+      '1',
+      '-ar',
+      '16000',
+      '-c:a',
+      'pcm_s16le',
+      '-f',
+      'wav',
+      destinationPath
+    ],
+    { signal }
+  );
 }
 
-export async function computeSilenceChunkLength(source: Source, start: number): Promise<number> {
+export async function computeSilenceChunkLength(
+  source: Source,
+  start: number,
+  signal?: AbortSignal
+): Promise<number> {
   const remaining = source.duration - start;
   if (remaining <= 125 || source.audio == null) {
     return remaining;
   }
-  const res = await runFFmpeg([
-    '-ss',
-    String(start + 115),
-    '-i',
-    source.path,
-    '-t',
-    '5',
-    '-map',
-    `0:${source.audio}`,
-    '-ac',
-    '1',
-    '-ar',
-    '8000',
-    '-f',
-    's16le',
-    'pipe:1'
-  ]);
+  const res = await runFFmpeg(
+    [
+      '-ss',
+      String(start + 115),
+      '-i',
+      source.path,
+      '-t',
+      '5',
+      '-map',
+      `0:${source.audio}`,
+      '-ac',
+      '1',
+      '-ar',
+      '8000',
+      '-f',
+      's16le',
+      'pipe:1'
+    ],
+    { signal }
+  );
   const buf = res.stdout;
   const totalSamples = Math.floor(buf.length / 2);
   const blockSamples = 800; // 100ms at 8000 Hz
@@ -503,6 +759,40 @@ export async function computeSilenceChunkLength(source: Source, start: number): 
 
 let cachedHardwareEncoder: string[] | null | undefined;
 
+export function invalidateHardwareEncoderCache(): void {
+  cachedHardwareEncoder = null;
+}
+
+async function smokeTestVideoEncoder(videoArgs: string[]): Promise<boolean> {
+  try {
+    const res = await runTool(
+      'ffmpeg',
+      [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-nostdin',
+        '-f',
+        'lavfi',
+        '-i',
+        'color=c=black:s=64x64:r=30',
+        '-frames:v',
+        '1',
+        '-pix_fmt',
+        'yuv420p',
+        ...videoArgs,
+        '-f',
+        'null',
+        '-'
+      ],
+      { timeoutMs: 5000, captureStdout: false }
+    );
+    return res.status === 0;
+  } catch {
+    return false;
+  }
+}
+
 export async function getPreferredHardwareVideoArgs(): Promise<string[] | null> {
   if (cachedHardwareEncoder !== undefined) return cachedHardwareEncoder;
   if (process.env.DRAMACUT_DISABLE_HW_ENCODE === '1') {
@@ -512,32 +802,78 @@ export async function getPreferredHardwareVideoArgs(): Promise<string[] | null> 
 
   let availableEncoders = '';
   try {
-    const res = await runTool('ffmpeg', ['-hide_banner', '-encoders']);
+    const res = await runTool('ffmpeg', ['-hide_banner', '-encoders'], { timeoutMs: 5000 });
     availableEncoders = res.stdout.toString('utf8');
   } catch {
     cachedHardwareEncoder = null;
     return null;
   }
 
-  if (process.platform === 'darwin' && availableEncoders.includes('h264_videotoolbox')) {
-    cachedHardwareEncoder = [
-      '-c:v',
-      'h264_videotoolbox',
-      '-allow_sw',
-      '1',
-      '-q:v',
-      '68',
-      '-profile:v',
-      'high',
-      '-video_track_timescale',
-      '30000'
-    ];
-    return cachedHardwareEncoder;
-  }
-
-  if (process.platform === 'win32') {
-    if (availableEncoders.includes('h264_nvenc')) {
-      cachedHardwareEncoder = [
+  const candidates: Array<{ name: string; args: string[] }> = [];
+  if (process.platform === 'darwin') {
+    candidates.push({
+      name: 'h264_videotoolbox',
+      args: [
+        '-c:v',
+        'h264_videotoolbox',
+        '-allow_sw',
+        '1',
+        '-q:v',
+        '68',
+        '-profile:v',
+        'high',
+        '-video_track_timescale',
+        '30000'
+      ]
+    });
+  } else if (process.platform === 'win32') {
+    candidates.push(
+      {
+        name: 'h264_nvenc',
+        args: [
+          '-c:v',
+          'h264_nvenc',
+          '-preset',
+          'p4',
+          '-cq',
+          '21',
+          '-profile:v',
+          'high',
+          '-video_track_timescale',
+          '30000'
+        ]
+      },
+      {
+        name: 'h264_qsv',
+        args: [
+          '-c:v',
+          'h264_qsv',
+          '-global_quality',
+          '22',
+          '-profile:v',
+          'high',
+          '-video_track_timescale',
+          '30000'
+        ]
+      },
+      {
+        name: 'h264_amf',
+        args: [
+          '-c:v',
+          'h264_amf',
+          '-quality',
+          'balanced',
+          '-profile:v',
+          'high',
+          '-video_track_timescale',
+          '30000'
+        ]
+      }
+    );
+  } else if (process.platform === 'linux') {
+    candidates.push({
+      name: 'h264_nvenc',
+      args: [
         '-c:v',
         'h264_nvenc',
         '-preset',
@@ -548,51 +884,16 @@ export async function getPreferredHardwareVideoArgs(): Promise<string[] | null> 
         'high',
         '-video_track_timescale',
         '30000'
-      ];
-      return cachedHardwareEncoder;
-    }
-    if (availableEncoders.includes('h264_qsv')) {
-      cachedHardwareEncoder = [
-        '-c:v',
-        'h264_qsv',
-        '-global_quality',
-        '22',
-        '-profile:v',
-        'high',
-        '-video_track_timescale',
-        '30000'
-      ];
-      return cachedHardwareEncoder;
-    }
-    if (availableEncoders.includes('h264_amf')) {
-      cachedHardwareEncoder = [
-        '-c:v',
-        'h264_amf',
-        '-quality',
-        'balanced',
-        '-profile:v',
-        'high',
-        '-video_track_timescale',
-        '30000'
-      ];
-      return cachedHardwareEncoder;
-    }
+      ]
+    });
   }
 
-  if (process.platform === 'linux' && availableEncoders.includes('h264_nvenc')) {
-    cachedHardwareEncoder = [
-      '-c:v',
-      'h264_nvenc',
-      '-preset',
-      'p4',
-      '-cq',
-      '21',
-      '-profile:v',
-      'high',
-      '-video_track_timescale',
-      '30000'
-    ];
-    return cachedHardwareEncoder;
+  for (const cand of candidates) {
+    if (!availableEncoders.includes(cand.name)) continue;
+    if (await smokeTestVideoEncoder(cand.args)) {
+      cachedHardwareEncoder = cand.args;
+      return cachedHardwareEncoder;
+    }
   }
 
   cachedHardwareEncoder = null;
@@ -636,7 +937,13 @@ export async function renderTimeline(params: {
     if (path.resolve(src.path) === destResolved) {
       throw new Error('不能覆盖原片文件。请更换保存位置或文件名。');
     }
-    if (clip.pick.start < 0 || clip.pick.end > src.duration + 0.001 || clipLength(clip) < 0.1) {
+    if (
+      !Number.isFinite(clip.pick.start) ||
+      !Number.isFinite(clip.pick.end) ||
+      clip.pick.start < 0 ||
+      clip.pick.end > src.duration + 0.001 ||
+      clipLength(clip) < 0.1
+    ) {
       throw new Error('剪辑片段起止时间无效（至少 0.1 秒且不得超出原片长度）。');
     }
   }
@@ -765,6 +1072,7 @@ export async function renderTimeline(params: {
           if (f.endsWith('.mp4')) fs.rmSync(path.join(tempDir, f), { force: true });
         }
         await encodeAll(false);
+        invalidateHardwareEncoderCache();
       } else {
         throw err;
       }
@@ -776,12 +1084,24 @@ export async function renderTimeline(params: {
 
     fs.mkdirSync(path.dirname(destination), { recursive: true });
     const staging = path.join(path.dirname(destination), `.${crypto.randomUUID()}.mp4`);
-    onProgress?.(0.95, '正在无损封装成片…');
-    await runFFmpeg(
-      ['-y', '-f', 'concat', '-safe', '1', '-i', cutsPath, '-c', 'copy', '-movflags', '+faststart', staging],
-      { signal }
-    );
-    fs.renameSync(staging, destination);
+    let moved = false;
+    try {
+      onProgress?.(0.95, '正在无损封装成片…');
+      await runFFmpeg(
+        ['-y', '-f', 'concat', '-safe', '1', '-i', cutsPath, '-c', 'copy', '-movflags', '+faststart', staging],
+        { signal }
+      );
+      fs.renameSync(staging, destination);
+      moved = true;
+    } finally {
+      if (!moved) {
+        try {
+          fs.rmSync(staging, { force: true });
+        } catch {
+          // ignore cleanup error
+        }
+      }
+    }
     onProgress?.(1.0, '导出完成');
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
@@ -794,29 +1114,33 @@ export async function renderTimeline(params: {
 
 async function measureNormalizationGainDB(
   slice: StitchResolvedSlice,
-  resolvedAudioStreamIndex?: number | null
+  resolvedAudioStreamIndex?: number | null,
+  signal?: AbortSignal
 ): Promise<number> {
   const audioIdx =
     resolvedAudioStreamIndex !== undefined ? resolvedAudioStreamIndex : slice.audioTrack;
   if (slice.muted || audioIdx == null) return 0;
   try {
-    const res = await runFFmpeg([
-      '-ss',
-      slice.start.toFixed(3),
-      '-t',
-      slice.duration.toFixed(3),
-      '-i',
-      slice.path,
-      '-map',
-      `0:${audioIdx}`,
-      '-ac',
-      '1',
-      '-ar',
-      '8000',
-      '-f',
-      's16le',
-      'pipe:1'
-    ]);
+    const res = await runFFmpeg(
+      [
+        '-ss',
+        slice.start.toFixed(3),
+        '-t',
+        slice.duration.toFixed(3),
+        '-i',
+        slice.path,
+        '-map',
+        `0:${audioIdx}`,
+        '-ac',
+        '1',
+        '-ar',
+        '8000',
+        '-f',
+        's16le',
+        'pipe:1'
+      ],
+      { signal }
+    );
     const buf = res.stdout;
     const count = Math.floor(buf.length / 2);
     if (count <= 0) return 0;
@@ -838,7 +1162,8 @@ async function measureNormalizationGainDB(
         ? Math.min(15.0, Math.min(rawGain, Math.max(0.0, -0.8 - peakDB)))
         : Math.max(-15.0, rawGain);
     return Math.abs(gain) < 0.25 ? 0 : gain;
-  } catch {
+  } catch (err) {
+    if ((err as Error)?.name === 'AbortError' || signal?.aborted) throw err;
     return 0;
   }
 }
@@ -850,8 +1175,9 @@ export async function renderStitchBatch(params: {
   normalizeAudio: boolean;
   signal?: AbortSignal;
   onProgress?: (phase: string) => void;
+  onTaskComplete?: (index: number, destination: string) => void | Promise<void>;
 }): Promise<void> {
-  const { tasks, resolution, aspectFit, normalizeAudio, signal, onProgress } = params;
+  const { tasks, resolution, aspectFit, normalizeAudio, signal, onProgress, onTaskComplete } = params;
   if (tasks.length === 0) return;
 
   const uniqueSlices: StitchResolvedSlice[] = [];
@@ -863,7 +1189,9 @@ export async function renderStitchBatch(params: {
     if (task.slices.length === 0) throw new Error('拼接组合缺少有效片段。');
     const indices: number[] = [];
     for (const slice of task.slices) {
-      if (slice.duration < 0.1) throw new Error('拼接片段长度不能小于 0.1 秒。');
+      if (!Number.isFinite(slice.start) || !Number.isFinite(slice.duration) || slice.start < 0 || slice.duration < 0.1) {
+        throw new Error('拼接片段起止时间无效（长度不能小于 0.1 秒）。');
+      }
       if (!fs.existsSync(slice.path)) throw new Error(`原片不存在：${pathBasename(slice.path)}`);
       if (path.resolve(slice.path) === path.resolve(task.destination)) {
         throw new Error('输出路径不能与源素材文件相同。');
@@ -916,7 +1244,11 @@ export async function renderStitchBatch(params: {
         if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
         gains.set(
           i,
-          await measureNormalizationGainDB(uniqueSlices[i], resolvedAudioIndices.get(i) ?? null)
+          await measureNormalizationGainDB(
+            uniqueSlices[i],
+            resolvedAudioIndices.get(i) ?? null,
+            signal
+          )
         );
       }
     }
@@ -1016,6 +1348,7 @@ export async function renderStitchBatch(params: {
           if (f.startsWith('u_') && f.endsWith('.mp4')) fs.rmSync(path.join(tempDir, f), { force: true });
         }
         await encodeUniqueSlices(false);
+        invalidateHardwareEncoderCache();
       } else {
         throw err;
       }
@@ -1032,11 +1365,24 @@ export async function renderStitchBatch(params: {
       const dest = tasks[tIdx].destination;
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       const staging = path.join(path.dirname(dest), `.${crypto.randomUUID()}.mp4`);
-      await runFFmpeg(
-        ['-y', '-f', 'concat', '-safe', '1', '-i', listPath, '-c', 'copy', '-movflags', '+faststart', staging],
-        { signal }
-      );
-      fs.renameSync(staging, dest);
+      let moved = false;
+      try {
+        await runFFmpeg(
+          ['-y', '-f', 'concat', '-safe', '1', '-i', listPath, '-c', 'copy', '-movflags', '+faststart', staging],
+          { signal }
+        );
+        fs.renameSync(staging, dest);
+        moved = true;
+      } finally {
+        if (!moved) {
+          try {
+            fs.rmSync(staging, { force: true });
+          } catch {
+            // ignore cleanup error
+          }
+        }
+      }
+      await onTaskComplete?.(tIdx, dest);
     }
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });

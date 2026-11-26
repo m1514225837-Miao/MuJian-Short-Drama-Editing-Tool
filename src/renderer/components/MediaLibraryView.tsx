@@ -43,7 +43,7 @@ import {
 } from '@shared/media-search';
 import { clock, fileManagerLabel, formatFileSize, formatShortDate, pathStem, toMediaURL } from '@shared/theme';
 import { LayoutMetrics } from '@shared/episode-parser';
-import { runStudioAction, useStudioStore } from '../store/useStudioStore';
+import { formatIPCError, runStudioAction, useStudioStore } from '../store/useStudioStore';
 import {
   VerticalSplitHandle,
   loadSplitNum,
@@ -190,13 +190,14 @@ export const MediaLibraryView: React.FC = () => {
   const [sortDir, setSortDir] = useState<MediaSortDir>('desc');
 
   const [selectedPaths, setSelectedPaths] = useState<Record<string, boolean>>({});
-  const [lastClickedIdx, setLastClickedIdx] = useState<number | null>(null);
+  const [lastClickedPath, setLastClickedPath] = useState<string | null>(null);
   const [inspectFilePath, setInspectFilePath] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [lightboxPath, setLightboxPath] = useState<string | null>(null);
 
   const [newCategoryName, setNewCategoryName] = useState('');
-  const [renamingFolder, setRenamingFolder] = useState<{ relPath: string; text: string } | null>(null);
+  const [renamingFolder, setRenamingFolder] = useState<{ relPath: string; originalTitle: string; text: string } | null>(null);
+  const renamingCommittedRef = useRef(false);
   const [newProjectFromLibName, setNewProjectFromLibName] = useState('');
   const [drawerNewTag, setDrawerNewTag] = useState('');
   const [galleryDropHover, setGalleryDropHover] = useState(false);
@@ -425,16 +426,27 @@ export const MediaLibraryView: React.FC = () => {
   // Global keyboard shortcuts: Cmd/Ctrl+K (search), Space (Lightbox), Esc (close), Arrows (Lightbox nav)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const mod = e.metaKey || e.ctrlKey;
-      if (mod && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        searchInputRef.current?.focus();
-        searchInputRef.current?.select();
-        setSearchFocused(true);
-        return;
-      }
+      const ui = useStudioStore.getState();
+      const hasGlobalModal = Boolean(
+        ui.showSettingsModal ||
+          ui.showNewProjectModal ||
+          ui.renameProjectTarget ||
+          ui.showAnalysisModal ||
+          ui.showBatchExportModal ||
+          ui.trimTarget ||
+          ui.editEpisodeSourceID ||
+          ui.exportPlayerRecord ||
+          ui.snapshot?.pendingImportConflict ||
+          ui.snapshot?.issue
+      );
+      if (hasGlobalModal) return;
 
       if (e.key === 'Escape') {
+        if (renameFileTarget) {
+          setRenameFileTarget(null);
+          return;
+        }
+        if (showTagManager || showBatchTagModal || singleTagTarget) return;
         if (contextMenu) {
           setContextMenu(null);
           return;
@@ -449,6 +461,17 @@ export const MediaLibraryView: React.FC = () => {
         }
       }
 
+      if (showTagManager || showBatchTagModal || singleTagTarget || renameFileTarget) return;
+
+      const mod = e.metaKey || e.ctrlKey;
+      if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+        setSearchFocused(true);
+        return;
+      }
+
       const target = e.target as HTMLElement | null;
       const isInputFocused =
         target &&
@@ -459,7 +482,6 @@ export const MediaLibraryView: React.FC = () => {
       if (isInputFocused) return;
 
       if (e.code === 'Space') {
-        if (showTagManager || showBatchTagModal || singleTagTarget || renameFileTarget) return;
         e.preventDefault();
         if (lightboxPath) {
           setLightboxPath(null);
@@ -500,9 +522,22 @@ export const MediaLibraryView: React.FC = () => {
     renameFileTarget
   ]);
 
+  const pickedEntries = useMemo(
+    () => enrichedEntries.filter((e) => selectedPaths[e.file.path]),
+    [enrichedEntries, selectedPaths]
+  );
+
+  // Unique tags present on picked items for BatchTagAssetsModal
+  const existingTagsAcrossPicked = useMemo(() => {
+    const set = new Set<string>();
+    for (const e of pickedEntries) {
+      for (const t of e.tags) set.add(t);
+    }
+    return Array.from(set);
+  }, [pickedEntries]);
+
   if (!snapshot || !ml || !activeSnap) return null;
 
-  const pickedEntries = enrichedEntries.filter((e) => selectedPaths[e.file.path]);
   const fmLabel = fileManagerLabel(snapshot.platform);
   const hasAnyFilter = Boolean(
     search.trim() ||
@@ -517,35 +552,76 @@ export const MediaLibraryView: React.FC = () => {
     );
   };
 
+  const reportDirectError = async (err: unknown) => {
+    const msg = formatIPCError(err);
+    const snap = await window.dramacut.setStatusMessage(msg).catch(() => null);
+    if (snap) useStudioStore.getState().setSnapshot(snap);
+  };
+
   const handleImportExternal = async () => {
-    const paths = await window.dramacut.pickFilesOrFolders({
-      title: `导入到「${section === 'effects' ? '特效素材' : '剧情素材'}」`,
-      multiple: true,
-      directories: true
-    });
-    if (paths.length > 0) {
-      const res = await window.dramacut.ingestPathsToMediaLibrary(paths, section, selectedFolder);
+    try {
+      const paths = await window.dramacut.pickFilesOrFolders({
+        title: `导入到「${section === 'effects' ? '特效素材' : '剧情素材'}」`,
+        multiple: true,
+        directories: true
+      });
+      if (paths.length > 0) {
+        const res = await window.dramacut.ingestPathsToMediaLibrary(paths, section, selectedFolder);
+        useStudioStore.getState().setSnapshot(res.snapshot);
+      }
+    } catch (err) {
+      await reportDirectError(err);
+    }
+  };
+
+  const handleCreateCategory = async () => {
+    const trimmed = newCategoryName.trim();
+    if (!trimmed) return;
+    try {
+      const res = await window.dramacut.createMediaCategory(section, trimmed, selectedFolder);
       useStudioStore.getState().setSnapshot(res.snapshot);
+      setNewCategoryName('');
+      if (res.createdRelPath) setSelectedFolder(res.createdRelPath);
+    } catch (err) {
+      await reportDirectError(err);
+    }
+  };
+
+  const commitRenameFolder = async (folderRelPath: string, originalTitle: string, nextText: string) => {
+    if (renamingCommittedRef.current) return;
+    renamingCommittedRef.current = true;
+    const trimmed = nextText.trim();
+    setRenamingFolder(null);
+    if (!trimmed || trimmed === originalTitle) return;
+    try {
+      const res = await window.dramacut.renameMediaCategory(section, folderRelPath, trimmed);
+      useStudioStore.getState().setSnapshot(res.snapshot);
+      setSelectedFolder(res.renamedRelPath);
+    } catch (err) {
+      await reportDirectError(err);
     }
   };
 
   const handleCardClick = (entry: (typeof filteredEntries)[number], idx: number, e: React.MouseEvent) => {
-    if (e.shiftKey && lastClickedIdx !== null) {
-      const start = Math.min(lastClickedIdx, idx);
-      const end = Math.max(lastClickedIdx, idx);
-      const next = { ...selectedPaths };
-      for (let i = start; i <= end; i++) {
-        next[filteredEntries[i].file.path] = true;
+    if (e.shiftKey && lastClickedPath !== null) {
+      const anchorIdx = filteredEntries.findIndex((item) => item.file.path === lastClickedPath);
+      if (anchorIdx >= 0) {
+        const start = Math.min(anchorIdx, idx);
+        const end = Math.max(anchorIdx, idx);
+        const next = { ...selectedPaths };
+        for (let i = start; i <= end; i++) {
+          next[filteredEntries[i].file.path] = true;
+        }
+        setSelectedPaths(next);
+        return;
       }
-      setSelectedPaths(next);
-      return;
     }
     if (e.metaKey || e.ctrlKey) {
       setSelectedPaths((prev) => ({ ...prev, [entry.file.path]: !prev[entry.file.path] }));
-      setLastClickedIdx(idx);
+      setLastClickedPath(entry.file.path);
       return;
     }
-    setLastClickedIdx(idx);
+    setLastClickedPath(entry.file.path);
     setInspectFilePath(entry.file.path);
     setDrawerOpen(true);
   };
@@ -615,7 +691,7 @@ export const MediaLibraryView: React.FC = () => {
             gap: 12
           }}
         >
-          {!isLightbox && <InspectorMediaPlayer file={entry.file} maxHeight={210} />}
+          {!isLightbox && !lightboxPath && <InspectorMediaPlayer file={entry.file} maxHeight={210} />}
 
           {/* File Name + Rename */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -744,7 +820,9 @@ export const MediaLibraryView: React.FC = () => {
                   value={drawerNewTag}
                   onChange={(e) => setDrawerNewTag(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter') void handleDrawerAddTag(entry, drawerNewTag);
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                      void handleDrawerAddTag(entry, drawerNewTag);
+                    }
                   }}
                 />
                 <button
@@ -834,10 +912,10 @@ export const MediaLibraryView: React.FC = () => {
               className="dc-btn dc-btn-primary"
               style={{ flex: 1 }}
               onClick={async () => {
-                await runStudioAction(() =>
+                const snap = await runStudioAction(() =>
                   window.dramacut.addEffectsLayerFromMediaFile(entry.file, 0)
                 );
-                setActiveModule('effects');
+                if (snap) setActiveModule('effects');
               }}
             >
               <Wand2 size={13} />
@@ -848,8 +926,8 @@ export const MediaLibraryView: React.FC = () => {
               className="dc-btn dc-btn-primary"
               style={{ flex: 1 }}
               onClick={async () => {
-                await runStudioAction(() => window.dramacut.addSources([entry.file.path]));
-                setActiveModule('montage');
+                const snap = await runStudioAction(() => window.dramacut.addSources([entry.file.path]));
+                if (snap) setActiveModule('montage');
               }}
             >
               <Sparkles size={13} />
@@ -859,7 +937,7 @@ export const MediaLibraryView: React.FC = () => {
           <button
             className="dc-btn"
             title={`在${fmLabel}中显示`}
-            onClick={() => void window.dramacut.openInFileManager(entry.file.path, true)}
+            onClick={() => void window.dramacut.openInFileManager(entry.file.path, true).catch(() => {})}
           >
             <FolderOpen size={13} />
             定位
@@ -872,15 +950,6 @@ export const MediaLibraryView: React.FC = () => {
   // Visible tag chips in top bar (show first 14 when collapsed)
   const visibleTopTags = tagsExpanded ? displayTags : displayTags.slice(0, 14);
   const hiddenTagCount = Math.max(0, displayTags.length - visibleTopTags.length);
-
-  // Unique tags present on picked items for BatchTagAssetsModal
-  const existingTagsAcrossPicked = useMemo(() => {
-    const set = new Set<string>();
-    for (const e of pickedEntries) {
-      for (const t of e.tags) set.add(t);
-    }
-    return Array.from(set);
-  }, [pickedEntries]);
 
   return (
     <div
@@ -1005,32 +1074,16 @@ export const MediaLibraryView: React.FC = () => {
               placeholder="新建子分类目录…"
               value={newCategoryName}
               onChange={(e) => setNewCategoryName(e.target.value)}
-              onKeyDown={async (e) => {
-                if (e.key === 'Enter' && newCategoryName.trim()) {
-                  const res = await window.dramacut.createMediaCategory(
-                    section,
-                    newCategoryName.trim(),
-                    selectedFolder
-                  );
-                  useStudioStore.getState().setSnapshot(res.snapshot);
-                  setNewCategoryName('');
-                  if (res.createdRelPath) setSelectedFolder(res.createdRelPath);
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing && newCategoryName.trim()) {
+                  void handleCreateCategory();
                 }
               }}
             />
             <button
               className="dc-btn dc-btn-xs dc-btn-primary"
               disabled={!newCategoryName.trim()}
-              onClick={async () => {
-                const res = await window.dramacut.createMediaCategory(
-                  section,
-                  newCategoryName.trim(),
-                  selectedFolder
-                );
-                useStudioStore.getState().setSnapshot(res.snapshot);
-                setNewCategoryName('');
-                if (res.createdRelPath) setSelectedFolder(res.createdRelPath);
-              }}
+              onClick={() => void handleCreateCategory()}
             >
               <Plus size={12} />
             </button>
@@ -1118,12 +1171,16 @@ export const MediaLibraryView: React.FC = () => {
                       .map((f) => window.dramacut.getPathForDroppedFile(f))
                       .filter(Boolean);
                     if (paths.length > 0) {
-                      const res = await window.dramacut.ingestPathsToMediaLibrary(
-                        paths,
-                        section,
-                        folder.relativePath
-                      );
-                      useStudioStore.getState().setSnapshot(res.snapshot);
+                      try {
+                        const res = await window.dramacut.ingestPathsToMediaLibrary(
+                          paths,
+                          section,
+                          folder.relativePath
+                        );
+                        useStudioStore.getState().setSnapshot(res.snapshot);
+                      } catch (err) {
+                        await reportDirectError(err);
+                      }
                     }
                   }}
                   style={{
@@ -1149,33 +1206,30 @@ export const MediaLibraryView: React.FC = () => {
                       value={renamingFolder.text}
                       onClick={(e) => e.stopPropagation()}
                       onChange={(e) =>
-                        setRenamingFolder({ relPath: folder.relativePath, text: e.target.value })
+                        setRenamingFolder({
+                          relPath: folder.relativePath,
+                          originalTitle: renamingFolder.originalTitle,
+                          text: e.target.value
+                        })
                       }
-                      onKeyDown={async (e) => {
+                      onKeyDown={(e) => {
                         if (e.key === 'Escape') {
+                          renamingCommittedRef.current = true;
                           setRenamingFolder(null);
-                        } else if (e.key === 'Enter' && renamingFolder.text.trim()) {
-                          const res = await window.dramacut.renameMediaCategory(
-                            section,
+                        } else if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                          void commitRenameFolder(
                             folder.relativePath,
-                            renamingFolder.text.trim()
+                            renamingFolder.originalTitle,
+                            renamingFolder.text
                           );
-                          useStudioStore.getState().setSnapshot(res.snapshot);
-                          setSelectedFolder(res.renamedRelPath);
-                          setRenamingFolder(null);
                         }
                       }}
-                      onBlur={async () => {
-                        if (renamingFolder.text.trim()) {
-                          const res = await window.dramacut.renameMediaCategory(
-                            section,
-                            folder.relativePath,
-                            renamingFolder.text.trim()
-                          );
-                          useStudioStore.getState().setSnapshot(res.snapshot);
-                          setSelectedFolder(res.renamedRelPath);
-                        }
-                        setRenamingFolder(null);
+                      onBlur={() => {
+                        void commitRenameFolder(
+                          folder.relativePath,
+                          renamingFolder.originalTitle,
+                          renamingFolder.text
+                        );
                       }}
                     />
                   ) : (
@@ -1193,7 +1247,12 @@ export const MediaLibraryView: React.FC = () => {
                       title="重命名目录"
                       onClick={(e) => {
                         e.stopPropagation();
-                        setRenamingFolder({ relPath: folder.relativePath, text: folder.title });
+                        renamingCommittedRef.current = false;
+                        setRenamingFolder({
+                          relPath: folder.relativePath,
+                          originalTitle: folder.title,
+                          text: folder.title
+                        });
                       }}
                       style={{ color: 'var(--text-tertiary)' }}
                     >
@@ -1231,7 +1290,7 @@ export const MediaLibraryView: React.FC = () => {
           <button
             className="dc-btn dc-btn-xs"
             style={{ flex: 1 }}
-            onClick={() => void window.dramacut.openInFileManager(activeSnap.rootPath, false)}
+            onClick={() => void window.dramacut.openInFileManager(activeSnap.rootPath, false).catch(() => {})}
           >
             <FolderOpen size={11} />
             在{fmLabel}打开
@@ -1318,7 +1377,7 @@ export const MediaLibraryView: React.FC = () => {
                   onFocus={() => setSearchFocused(true)}
                   onChange={(e) => setSearch(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
                       if (hashAutocomplete && hashAutocomplete.items.length > 0) {
                         e.preventDefault();
                         const chosen = hashAutocomplete.items[0].name;
@@ -1762,12 +1821,16 @@ export const MediaLibraryView: React.FC = () => {
               .map((f) => window.dramacut.getPathForDroppedFile(f))
               .filter(Boolean);
             if (paths.length > 0) {
-              const res = await window.dramacut.ingestPathsToMediaLibrary(
-                paths,
-                section,
-                selectedFolder
-              );
-              useStudioStore.getState().setSnapshot(res.snapshot);
+              try {
+                const res = await window.dramacut.ingestPathsToMediaLibrary(
+                  paths,
+                  section,
+                  selectedFolder
+                );
+                useStudioStore.getState().setSnapshot(res.snapshot);
+              } catch (err) {
+                await reportDirectError(err);
+              }
             }
           }}
           style={{
@@ -1844,7 +1907,7 @@ export const MediaLibraryView: React.FC = () => {
                     </span>
                     <button
                       className="dc-btn dc-btn-xs"
-                      onClick={() => void window.dramacut.openInFileManager(ml.rootPath, false)}
+                      onClick={() => void window.dramacut.openInFileManager(ml.rootPath, false).catch(() => {})}
                     >
                       <FolderOpen size={11} />
                       在{fmLabel}打开根目录
@@ -1961,10 +2024,10 @@ export const MediaLibraryView: React.FC = () => {
                             style={{ width: '100%' }}
                             onClick={async (e) => {
                               e.stopPropagation();
-                              await runStudioAction(() =>
+                              const snap = await runStudioAction(() =>
                                 window.dramacut.addEffectsLayerFromMediaFile(entry.file, 0)
                               );
-                              setActiveModule('effects');
+                              if (snap) setActiveModule('effects');
                             }}
                           >
                             <Wand2 size={11} />
@@ -1977,10 +2040,10 @@ export const MediaLibraryView: React.FC = () => {
                             style={{ width: '100%' }}
                             onClick={async (e) => {
                               e.stopPropagation();
-                              await runStudioAction(() =>
+                              const snap = await runStudioAction(() =>
                                 window.dramacut.addSources([entry.file.path])
                               );
-                              setActiveModule('montage');
+                              if (snap) setActiveModule('montage');
                             }}
                           >
                             <Sparkles size={11} />
@@ -2143,15 +2206,17 @@ export const MediaLibraryView: React.FC = () => {
                     const videoPaths = pickedEntries
                       .filter((e) => e.file.kind === 'video')
                       .map((e) => e.file.path);
-                    await runStudioAction(() =>
+                    const snap = await runStudioAction(() =>
                       window.dramacut.createProjectFromMediaLibrary(
                         newProjectFromLibName.trim(),
                         videoPaths
                       )
                     );
-                    setNewProjectFromLibName('');
-                    setSelectedPaths({});
-                    setActiveModule('montage');
+                    if (snap) {
+                      setNewProjectFromLibName('');
+                      setSelectedPaths({});
+                      setActiveModule('montage');
+                    }
                   }}
                 >
                   新建项目去剪辑
@@ -2162,15 +2227,15 @@ export const MediaLibraryView: React.FC = () => {
             <button
               className="dc-btn dc-btn-xs"
               style={{ borderRadius: 999 }}
-              onClick={() => {
-                void runStudioAction(() =>
+              onClick={async () => {
+                const snap = await runStudioAction(() =>
                   window.dramacut.moveMediaLibraryFiles(
                     pickedEntries.map((e) => e.file.path),
                     section,
                     selectedFolder
                   )
                 );
-                setSelectedPaths({});
+                if (snap) setSelectedPaths({});
               }}
             >
               移至当前目录
@@ -2179,11 +2244,11 @@ export const MediaLibraryView: React.FC = () => {
             <button
               className="dc-btn dc-btn-xs dc-btn-danger"
               style={{ borderRadius: 999 }}
-              onClick={() => {
-                void runStudioAction(() =>
+              onClick={async () => {
+                const snap = await runStudioAction(() =>
                   window.dramacut.trashMediaLibraryFiles(pickedEntries.map((e) => e.file.path))
                 );
-                setSelectedPaths({});
+                if (snap) setSelectedPaths({});
               }}
             >
               <Trash2 size={11} />
@@ -2240,10 +2305,10 @@ export const MediaLibraryView: React.FC = () => {
                 onClick={async () => {
                   const target = contextMenu.file;
                   setContextMenu(null);
-                  await runStudioAction(() =>
+                  const snap = await runStudioAction(() =>
                     window.dramacut.addEffectsLayerFromMediaFile(target, 0)
                   );
-                  setActiveModule('effects');
+                  if (snap) setActiveModule('effects');
                 }}
               >
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
@@ -2271,8 +2336,8 @@ export const MediaLibraryView: React.FC = () => {
               onClick={async () => {
                 const target = contextMenu.file;
                 setContextMenu(null);
-                await runStudioAction(() => window.dramacut.addSources([target.path]));
-                setActiveModule('montage');
+                const snap = await runStudioAction(() => window.dramacut.addSources([target.path]));
+                if (snap) setActiveModule('montage');
               }}
             >
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
@@ -2322,7 +2387,7 @@ export const MediaLibraryView: React.FC = () => {
             onClick={() => {
               const target = contextMenu.file;
               setContextMenu(null);
-              void window.dramacut.openInFileManager(target.path, true);
+              void window.dramacut.openInFileManager(target.path, true).catch(() => {});
             }}
           >
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
@@ -2445,7 +2510,7 @@ export const MediaLibraryView: React.FC = () => {
                 setRenameFileTarget({ ...renameFileTarget, text: e.target.value, error: '' })
               }
               onKeyDown={async (e) => {
-                if (e.key === 'Enter' && renameFileTarget.text.trim()) {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing && renameFileTarget.text.trim()) {
                   try {
                     const res = await window.dramacut.renameMediaLibraryFile(
                       renameFileTarget.file.path,

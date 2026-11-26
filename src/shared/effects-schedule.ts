@@ -272,14 +272,17 @@ export function getEffectiveIntervalSeconds(config: EffectsTemplateConfig): numb
     '舒缓每 12s': 12.0,
     自定义间隔: config.customIntervalSeconds
   };
-  const raw = map[config.rhythmPreset] ?? 8.0;
-  return Math.max(2.8, Math.min(45.0, raw));
+  const raw = map[config.rhythmPreset];
+  const finite = Number.isFinite(raw) ? raw : 8.0;
+  return Math.max(2.8, Math.min(45.0, finite));
 }
 
 export function roundNiceAmount(raw: number, decimals: number): number {
-  const positive = Math.max(0.01, raw);
+  const safeRaw = Number.isFinite(raw) ? raw : 0.01;
+  const positive = Math.max(0.01, safeRaw);
   if (decimals === 0) {
-    return Math.max(1000.0, Math.round(positive / 1000.0) * 1000.0);
+    const step = positive >= 10000 ? 1000.0 : positive >= 100 ? 10.0 : 1.0;
+    return Math.max(step, Math.round(positive / step) * step);
   }
   const step = positive >= 20 ? 0.5 : 0.1;
   return Math.max(0.1, Math.round(positive / step) * step);
@@ -291,10 +294,10 @@ export function applyRegionDefaults(
   updateAppName = true,
   updateAmounts = true
 ): EffectsTemplateConfig {
-  const spec = REGION_PRESET_SPECS[preset];
+  const spec = REGION_PRESET_SPECS[preset] ?? REGION_PRESET_SPECS['美区 · PayPal ($)'];
   const next: EffectsTemplateConfig = {
     ...config,
-    regionPreset: preset,
+    regionPreset: spec.id,
     currencySymbol: spec.currencySymbol,
     symbolPrefix: spec.symbolPrefix,
     decimalPlaces: spec.decimalPlaces,
@@ -322,23 +325,32 @@ export function adaptConfigToRegion(
   target: EffectsRegionPreset,
   convertAmounts: boolean
 ): EffectsTemplateConfig {
-  const oldSpec = REGION_PRESET_SPECS[config.regionPreset];
-  const targetSpec = REGION_PRESET_SPECS[target];
+  const oldSpec =
+    REGION_PRESET_SPECS[config.regionPreset] ?? REGION_PRESET_SPECS['美区 · PayPal ($)'];
+  const targetSpec = REGION_PRESET_SPECS[target] ?? REGION_PRESET_SPECS['美区 · PayPal ($)'];
   const oldReward = Math.max(0.01, oldSpec.defaultRewardStep);
-  const trimmedApp = config.senderAppName.trim();
+  const trimmedApp = (config.senderAppName ?? '').trim();
   const shouldUpdateApp = !trimmedApp || trimmedApp === oldSpec.defaultSenderAppName;
-  let next = applyRegionDefaults(config, target, shouldUpdateApp, false);
+  const next = applyRegionDefaults(config, targetSpec.id, shouldUpdateApp, false);
   if (convertAmounts) {
     const ratio = targetSpec.defaultRewardStep / oldReward;
-    next.startingBalance = roundNiceAmount(config.startingBalance * ratio, targetSpec.decimalPlaces);
-    next.rewardStepAmount = roundNiceAmount(config.rewardStepAmount * ratio, targetSpec.decimalPlaces);
+    const baseStart = Number.isFinite(config.startingBalance)
+      ? config.startingBalance
+      : oldSpec.defaultStartingBalance;
+    const baseStep = Number.isFinite(config.rewardStepAmount)
+      ? config.rewardStepAmount
+      : oldSpec.defaultRewardStep;
+    next.startingBalance = roundNiceAmount(baseStart * ratio, targetSpec.decimalPlaces);
+    next.rewardStepAmount = roundNiceAmount(baseStep * ratio, targetSpec.decimalPlaces);
   }
   return next;
 }
 
 export function formatEffectsCurrency(config: EffectsTemplateConfig, amount: number): string {
-  const clamped = Math.max(0, amount);
-  const places = Math.max(0, Math.min(2, config.decimalPlaces));
+  const safeAmount = Number.isFinite(amount) ? amount : 0;
+  const clamped = Math.max(0, safeAmount);
+  const rawPlaces = Number.isFinite(config.decimalPlaces) ? Math.floor(config.decimalPlaces) : 2;
+  const places = Math.max(0, Math.min(2, rawPlaces));
   const factor = Math.pow(10, places);
   const scaledInt = Math.round(clamped * factor);
   const intPart = Math.floor(scaledInt / factor);
@@ -362,23 +374,30 @@ export function formatEffectsCurrency(config: EffectsTemplateConfig, amount: num
 }
 
 export function formattedArrivalMessage(config: EffectsTemplateConfig, amount: number): string {
-  const spec = REGION_PRESET_SPECS[config.regionPreset];
-  const app = config.senderAppName.trim() || spec.defaultSenderAppName;
-  return config.arrivalTemplate
+  const spec =
+    REGION_PRESET_SPECS[config.regionPreset] ?? REGION_PRESET_SPECS['美区 · PayPal ($)'];
+  const app = (config.senderAppName ?? '').trim() || spec.defaultSenderAppName;
+  return (config.arrivalTemplate ?? spec.defaultArrivalTemplate)
     .replaceAll('{amount}', formatEffectsCurrency(config, amount))
     .replaceAll('{app}', app);
 }
 
 export const EffectsScheduleEngine = {
   generateEvents(duration: number, config: EffectsTemplateConfig): EffectsEvent[] {
-    const safeDuration = Math.max(0.5, duration);
+    const safeDuration = Number.isFinite(duration) ? Math.max(0.5, duration) : 0.5;
     if (safeDuration < 1.5) return [];
 
     const interval = getEffectiveIntervalSeconds(config);
-    const baseReward = Math.max(0.01, config.rewardStepAmount);
+    const rawStep = Number.isFinite(config.rewardStepAmount) ? config.rewardStepAmount : 0.01;
+    const baseReward = Math.max(0.01, rawStep);
     const multipliers = [1.0, 1.2, 0.9, 1.4, 1.1];
-    const withdrawCycle = Math.max(1, Math.min(3, config.withdrawEveryNRewards));
-    const decimals = config.decimalPlaces;
+    const rawCycle = Number.isFinite(config.withdrawEveryNRewards)
+      ? Math.round(config.withdrawEveryNRewards)
+      : 1;
+    const withdrawCycle = Math.max(1, Math.min(3, rawCycle));
+    const decimals = Number.isFinite(config.decimalPlaces)
+      ? Math.max(0, Math.min(2, Math.floor(config.decimalPlaces)))
+      : 2;
 
     const firstRewardTime = config.openingHookIn3Seconds
       ? safeDuration < 3.6
@@ -441,21 +460,26 @@ export const EffectsScheduleEngine = {
     startingBalance: number,
     maxDuration: number
   ): EffectsEvent[] {
-    const sorted = [...events].sort((a, b) => {
-      if (Math.abs(a.timestamp - b.timestamp) > 0.001) {
-        return a.timestamp - b.timestamp;
-      }
-      if (a.kind === b.kind) return a.id.localeCompare(b.id);
-      return a.kind === '领奖飞币' ? -1 : 1;
+    const safeMaxDur = Number.isFinite(maxDuration) ? Math.max(0, maxDuration) : 0;
+    const prepared = events.map((ev) => {
+      const rawT = Number.isFinite(ev.timestamp) ? ev.timestamp : 0;
+      const clampedT =
+        safeMaxDur > 0.3
+          ? Math.max(0.05, Math.min(safeMaxDur - 0.2, rawT))
+          : Math.max(0, Math.min(safeMaxDur, rawT));
+      const tick = Math.round(clampedT * 20);
+      return { ev, tick, quantizedT: tick / 20 };
     });
 
-    let running = Math.max(0, startingBalance);
-    return sorted.map((ev) => {
-      const clampedT =
-        maxDuration > 0.3
-          ? Math.max(0.05, Math.min(maxDuration - 0.2, ev.timestamp))
-          : ev.timestamp;
-      const quantizedT = Math.round(clampedT * 20) / 20;
+    prepared.sort((a, b) => {
+      if (a.tick !== b.tick) return a.tick - b.tick;
+      if (a.ev.kind === b.ev.kind) return a.ev.id.localeCompare(b.ev.id);
+      return a.ev.kind === '领奖飞币' ? -1 : 1;
+    });
+
+    let running = Number.isFinite(startingBalance) ? Math.max(0, startingBalance) : 0;
+    return prepared.map(({ ev, quantizedT }) => {
+      const rawAmount = Number.isFinite(ev.amount) ? ev.amount : 0;
       const updated: EffectsEvent = {
         ...ev,
         timestamp: quantizedT,
@@ -464,12 +488,12 @@ export const EffectsScheduleEngine = {
       if (!ev.enabled) {
         updated.balanceAfter = running;
       } else if (ev.kind === '领奖飞币') {
-        const gain = Math.max(0.01, ev.amount);
+        const gain = Math.max(0.01, rawAmount);
         updated.amount = gain;
         running += gain;
         updated.balanceAfter = running;
       } else {
-        const actual = Math.min(running, Math.max(0, ev.amount));
+        const actual = Math.min(running, Math.max(0, rawAmount));
         updated.amount = actual;
         running = Math.max(0, running - actual);
         updated.balanceAfter = running;
@@ -484,9 +508,10 @@ export function getOverlayEffectiveTrim(ov: EffectsOverlayVideoItem): {
   trimEnd: number;
   effectiveDuration: number;
 } {
-  const dur = Math.max(0.1, ov.duration);
-  const trimStart = Math.max(0, Math.min(Math.max(0, dur - 0.1), ov.trimStart));
-  const rawEnd = ov.trimEnd ?? dur;
+  const dur = Number.isFinite(ov.duration) ? Math.max(0.1, ov.duration) : 0.1;
+  const rawStart = Number.isFinite(ov.trimStart) ? ov.trimStart : 0;
+  const trimStart = Math.max(0, Math.min(Math.max(0, dur - 0.1), rawStart));
+  const rawEnd = ov.trimEnd != null && Number.isFinite(ov.trimEnd) ? ov.trimEnd : dur;
   const trimEnd = Math.max(Math.min(dur, trimStart + 0.1), Math.min(dur, rawEnd));
   return {
     trimStart,
@@ -500,9 +525,11 @@ export function activeOverlayPlacements(
   clipDuration: number,
   baseDuration: number
 ): Array<{ timelineStart: number; duration: number }> {
-  const safeBase = Math.max(0.1, baseDuration);
-  const safeClip = Math.max(0.1, clipDuration);
-  const start = Math.max(0, settings.startTimeSeconds);
+  const safeBase = Number.isFinite(baseDuration) ? Math.max(0.1, baseDuration) : 0.1;
+  const safeClip = Number.isFinite(clipDuration) ? Math.max(0.1, clipDuration) : 0.1;
+  const start = Number.isFinite(settings.startTimeSeconds)
+    ? Math.max(0, settings.startTimeSeconds)
+    : 0;
   if (start >= safeBase - 0.04) return [];
 
   if (settings.playbackMode === '单次播放（播完消失）') {
@@ -528,25 +555,33 @@ export function overlayLayoutRect(
   canvasWidth: number,
   canvasHeight: number
 ): { x: number; y: number; width: number; height: number } {
-  const safeW = Math.max(2, overlayWidth);
-  const safeH = Math.max(2, overlayHeight);
-  const clampedScale = Math.max(0.3, Math.min(2.0, settings.scale));
-  const clampedX = Math.max(-0.5, Math.min(0.5, settings.offsetXRatio));
-  const clampedY = Math.max(-0.5, Math.min(0.5, settings.offsetYRatio));
+  const safeW = Number.isFinite(overlayWidth) ? Math.max(2, overlayWidth) : 2;
+  const safeH = Number.isFinite(overlayHeight) ? Math.max(2, overlayHeight) : 2;
+  const safeCW = Number.isFinite(canvasWidth) ? Math.max(2, canvasWidth) : 1080;
+  const safeCH = Number.isFinite(canvasHeight) ? Math.max(2, canvasHeight) : 1920;
+  const clampedScale = Math.max(0.3, Math.min(2.0, Number.isFinite(settings.scale) ? settings.scale : 1));
+  const clampedX = Math.max(
+    -0.5,
+    Math.min(0.5, Number.isFinite(settings.offsetXRatio) ? settings.offsetXRatio : 0)
+  );
+  const clampedY = Math.max(
+    -0.5,
+    Math.min(0.5, Number.isFinite(settings.offsetYRatio) ? settings.offsetYRatio : 0)
+  );
 
-  const baseScale = Math.min(canvasWidth / safeW, canvasHeight / safeH);
+  const baseScale = Math.min(safeCW / safeW, safeCH / safeH);
   const finalScale = baseScale * clampedScale;
   const drawW = Math.max(2, safeW * finalScale);
   const drawH = Math.max(2, safeH * finalScale);
 
-  const baseX = (canvasWidth - drawW) * 0.5;
-  let baseY = (canvasHeight - drawH) * 0.5;
+  const baseX = (safeCW - drawW) * 0.5;
+  let baseY = (safeCH - drawH) * 0.5;
   if (settings.verticalAlign === '贴顶对齐') baseY = 0;
-  else if (settings.verticalAlign === '贴底对齐') baseY = canvasHeight - drawH;
+  else if (settings.verticalAlign === '贴底对齐') baseY = safeCH - drawH;
 
   return {
-    x: baseX + clampedX * canvasWidth,
-    y: baseY + clampedY * canvasHeight,
+    x: baseX + clampedX * safeCW,
+    y: baseY + clampedY * safeCH,
     width: drawW,
     height: drawH
   };

@@ -138,7 +138,66 @@ export function encodeSwiftDate(ms: number): number {
 // File Fingerprinting (f1-<size>-<sha256> 3x1MB sampling + legacy compat)
 // ============================================================================
 
+const LEGACY_HASH_CACHE_MAX = 2000;
 const legacyHashCache = new Map<string, { size: number; mtimeMs: number; hash: string }>();
+
+function sleepSyncMs(ms: number): void {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    // ignore in environments without SharedArrayBuffer
+  }
+}
+
+export function writeFileAtomicSync(
+  filePath: string,
+  content: string | Buffer,
+  options?: { mode?: number }
+): void {
+  const dir = path.dirname(filePath);
+  const base = path.basename(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(dir, `.${base}.${makeUUID()}.tmp`);
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(tmpPath, 'wx', options?.mode ?? 0o644);
+    fs.writeFileSync(fd, content);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        fs.renameSync(tmpPath, filePath);
+        return;
+      } catch (err) {
+        lastErr = err;
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if ((code === 'EPERM' || code === 'EBUSY') && attempt < 3) {
+          sleepSyncMs(25 * (attempt + 1));
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (lastErr) throw lastErr;
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error
+      }
+    }
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore unlink error
+    }
+    throw err;
+  }
+}
 
 export function computeFastHash(filePath: string): string {
   const stat = fs.statSync(filePath);
@@ -202,6 +261,10 @@ export function computeLegacyFullHash(filePath: string): string {
     fs.closeSync(fd);
   }
   const digest = hasher.digest('hex');
+  if (legacyHashCache.size >= LEGACY_HASH_CACHE_MAX) {
+    const oldest = legacyHashCache.keys().next().value;
+    if (oldest !== undefined) legacyHashCache.delete(oldest);
+  }
   legacyHashCache.set(realPath, { size: stat.size, mtimeMs: stat.mtimeMs, hash: digest });
   return digest;
 }
@@ -421,25 +484,41 @@ export function loadLibraryFromDisk(storageRoot = getStorageRoot()): {
     return { library: createDefaultLibrary(), locked: false, issue: '' };
   }
   try {
-    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<string, unknown>;
-    const projectsRaw = Array.isArray(raw.projects) ? raw.projects : [];
+    const parsed: unknown = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('library.json 顶层结构损坏。');
+    }
+    const raw = parsed as Record<string, unknown>;
+    if (raw.projects !== undefined && !Array.isArray(raw.projects)) {
+      throw new Error('projects 字段格式损坏。');
+    }
+    const projectsRaw = Array.isArray(raw.projects)
+      ? raw.projects.filter(
+          (item): item is Record<string, unknown> =>
+            Boolean(item && typeof item === 'object' && !Array.isArray(item))
+        )
+      : [];
     const projects =
       projectsRaw.length > 0
-        ? projectsRaw.map((p) => hydrateProject(p as Record<string, unknown>))
+        ? projectsRaw.map((p) => hydrateProject(p))
         : [createDefaultProject()];
-    const current = Number(raw.current ?? 0);
-    if (!Number.isInteger(current) || current < 0 || current >= projects.length) {
+    const rawCurrent = Number(raw.current ?? 0);
+    if (!Number.isFinite(rawCurrent) || !Number.isInteger(rawCurrent)) {
       throw new Error('项目索引损坏。请恢复本地项目备份。');
     }
+    const current = Math.max(0, Math.min(projects.length - 1, rawCurrent));
     const sharedPool = Array.isArray(raw.sharedStitchPool)
-      ? raw.sharedStitchPool.map((item: Record<string, unknown>) => ({
-          ...(item as unknown as Library['sharedStitchPool'][number]),
-          createdAt: decodeDateValue(item.createdAt)
-        }))
+      ? raw.sharedStitchPool
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+          .map((item) => ({
+            ...(item as unknown as Library['sharedStitchPool'][number]),
+            createdAt: decodeDateValue(item.createdAt)
+          }))
       : [];
     const sharedStitchTemplates = Array.isArray(raw.sharedStitchTemplates)
       ? raw.sharedStitchTemplates
-          .map((item: Record<string, unknown>) => {
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+          .map((item) => {
             const createdAt = decodeDateValue(item.createdAt);
             const slots = Array.isArray(item.slots)
               ? sanitizeTemplateSlotSpecs(item.slots as Library['sharedStitchTemplates'][number]['slots'])
@@ -456,16 +535,20 @@ export function loadLibraryFromDisk(storageRoot = getStorageRoot()): {
           .filter((tpl) => tpl.slots.length > 0)
       : [];
     const sharedPresets = Array.isArray(raw.sharedEffectsPresets)
-      ? raw.sharedEffectsPresets.map((item: Record<string, unknown>) => ({
-          ...(item as unknown as Library['sharedEffectsPresets'][number]),
-          createdAt: decodeDateValue(item.createdAt)
-        }))
+      ? raw.sharedEffectsPresets
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+          .map((item) => ({
+            ...(item as unknown as Library['sharedEffectsPresets'][number]),
+            createdAt: decodeDateValue(item.createdAt)
+          }))
       : [];
     const sharedTemplates = Array.isArray(raw.sharedEffectsTemplates)
-      ? raw.sharedEffectsTemplates.map((item: Record<string, unknown>) => ({
-          ...(item as unknown as Library['sharedEffectsTemplates'][number]),
-          createdAt: decodeDateValue(item.createdAt)
-        }))
+      ? raw.sharedEffectsTemplates
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+          .map((item) => ({
+            ...(item as unknown as Library['sharedEffectsTemplates'][number]),
+            createdAt: decodeDateValue(item.createdAt)
+          }))
       : [];
     const sharedTextStylePresets = Array.isArray(raw.sharedTextStylePresets)
       ? raw.sharedTextStylePresets
@@ -570,9 +653,14 @@ export function saveLibraryToDisk(library: Library, storageRoot = getStorageRoot
     effectsPoolMeta: library.effectsPoolMeta ?? defaultEffectsPoolMeta()
   };
 
-  const tmpPath = path.join(storageRoot, `.library.${makeUUID()}.tmp`);
-  fs.writeFileSync(tmpPath, JSON.stringify(serialized, null, 2), 'utf8');
-  fs.renameSync(tmpPath, filePath);
+  if (fs.existsSync(filePath)) {
+    try {
+      fs.copyFileSync(filePath, `${filePath}.bak`);
+    } catch {
+      // non-fatal backup failure
+    }
+  }
+  writeFileAtomicSync(filePath, JSON.stringify(serialized, null, 2));
 }
 
 export function createTempWorkDir(prefix = 'dramacut-'): string {
@@ -679,9 +767,7 @@ export function loadPreferences(storageRoot = getStorageRoot()): PersistedPrefer
 export function savePreferences(prefs: PersistedPreferences, storageRoot = getStorageRoot()): void {
   fs.mkdirSync(storageRoot, { recursive: true });
   const filePath = path.join(storageRoot, 'preferences.json');
-  const tmpPath = path.join(storageRoot, `.prefs.${makeUUID()}.tmp`);
-  fs.writeFileSync(tmpPath, JSON.stringify(prefs, null, 2), 'utf8');
-  fs.renameSync(tmpPath, filePath);
+  writeFileAtomicSync(filePath, JSON.stringify(prefs, null, 2));
 }
 
 // ============================================================================
@@ -695,7 +781,7 @@ export function bailianKeychainAccount(region: BailianRegion): string {
 }
 
 interface StoredSecretEntry {
-  enc: 'safeStorage' | 'plain';
+  enc: 'safeStorage' | 'plain' | 'deleted';
   val: string;
 }
 
@@ -707,42 +793,56 @@ export class SecretsStore {
     this.filePath = path.join(storageRoot, 'secrets.json');
   }
 
-  private readMap(): Record<string, StoredSecretEntry> {
+  private readMap(strict = false): Record<string, StoredSecretEntry> {
     if (!fs.existsSync(this.filePath)) return {};
     try {
-      return JSON.parse(fs.readFileSync(this.filePath, 'utf8')) as Record<string, StoredSecretEntry>;
-    } catch {
+      const parsed: unknown = JSON.parse(fs.readFileSync(this.filePath, 'utf8'));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('secrets.json 结构损坏');
+      }
+      return parsed as Record<string, StoredSecretEntry>;
+    } catch (err) {
+      if (strict) {
+        throw new Error(
+          `本地密钥文件损坏，已中止写入以防覆盖其他 API Key：${
+            err instanceof Error ? err.message : String(err)
+          }`
+        );
+      }
       return {};
     }
   }
 
   private writeMap(map: Record<string, StoredSecretEntry>): void {
-    fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
-    const tmp = `${this.filePath}.${makeUUID()}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(map, null, 2), { encoding: 'utf8', mode: 0o600 });
-    fs.renameSync(tmp, this.filePath);
+    writeFileAtomicSync(this.filePath, JSON.stringify(map, null, 2), { mode: 0o600 });
   }
 
   get(account: string): string {
     if (this.cache.has(account)) {
       return this.cache.get(account)!;
     }
-    const map = this.readMap();
+    const map = this.readMap(false);
     const entry = map[account];
     if (entry) {
-      let decoded = '';
+      if (entry.enc === 'deleted') {
+        this.cache.set(account, '');
+        return '';
+      }
       if (entry.enc === 'safeStorage') {
         const el = getElectronModule();
-        if (el?.safeStorage?.isEncryptionAvailable()) {
-          try {
-            decoded = el.safeStorage.decryptString(Buffer.from(entry.val, 'base64'));
-          } catch {
-            decoded = '';
-          }
+        if (!el?.safeStorage?.isEncryptionAvailable()) {
+          // Do not cache empty value while OS safeStorage is unavailable
+          return '';
         }
-      } else {
-        decoded = Buffer.from(entry.val, 'base64').toString('utf8');
+        try {
+          const decoded = el.safeStorage.decryptString(Buffer.from(entry.val, 'base64'));
+          this.cache.set(account, decoded);
+          return decoded;
+        } catch {
+          return '';
+        }
       }
+      const decoded = Buffer.from(entry.val, 'base64').toString('utf8');
       this.cache.set(account, decoded);
       return decoded;
     }
@@ -753,12 +853,12 @@ export class SecretsStore {
         const out = execFileSync(
           'security',
           ['find-generic-password', '-s', SECRETS_SERVICE, '-a', account, '-w'],
-          { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }
+          { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 }
         ).trim();
         this.cache.set(account, out);
         return out;
       } catch {
-        // Not found in Keychain
+        // Not found in Keychain or timed out
       }
     }
 
@@ -769,7 +869,7 @@ export class SecretsStore {
   set(account: string, value: string): void {
     const trimmed = value.trim();
     if (!trimmed) return; // Keep existing secret when input left blank
-    const map = this.readMap();
+    const map = this.readMap(true);
     const el = getElectronModule();
     if (el?.safeStorage?.isEncryptionAvailable()) {
       const encrypted = el.safeStorage.encryptString(trimmed).toString('base64');
@@ -782,8 +882,8 @@ export class SecretsStore {
   }
 
   delete(account: string): void {
-    const map = this.readMap();
-    delete map[account];
+    const map = this.readMap(true);
+    map[account] = { enc: 'deleted', val: '' };
     this.writeMap(map);
     this.cache.set(account, '');
   }

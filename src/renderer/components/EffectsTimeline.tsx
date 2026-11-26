@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -7,6 +7,7 @@ import {
   CopyPlus,
   Eye,
   EyeOff,
+  Layers,
   Lock,
   Magnet,
   Music,
@@ -15,6 +16,7 @@ import {
   Scissors,
   ShieldAlert,
   Sparkles,
+  Subtitles,
   Trash2,
   Type,
   Undo2,
@@ -22,16 +24,29 @@ import {
   Volume2,
   VolumeX
 } from 'lucide-react';
-import type { EffectsLayer, EffectsLayerOverride, EffectsVideoItem } from '@shared/types';
+import type {
+  EffectsLayer,
+  EffectsLayerOverride,
+  EffectsSubtitleConfig,
+  EffectsVideoItem,
+  SubtitleCue
+} from '@shared/types';
 import { clock } from '@shared/theme';
 import {
   EFFECTS_DRAG_MIME,
   MAIN_SEGMENT_SPEED_PRESETS,
   type EffectsDragPayload,
+  type TrackTimeInterval,
+  clampDragStartOnTrack,
+  computeEdgeAutoScrollDelta,
+  computePlayheadScrubTime,
+  computeTimelineRulerTicks,
   formatPlaybackRate,
   getEffectiveLayerForVideo,
   getEffectiveVideoDuration,
   getEffectiveVideoSegments,
+  getLayerTrackID,
+  groupVisualLayersIntoTracks,
   hasCustomVideoCuts,
   isLayerSpeedAdjustable,
   isLayerVisibleOnVideo,
@@ -41,6 +56,10 @@ import {
   sortLayerKeyframes,
   trimEffectsLayerLeftEdge
 } from '@shared/effects-v2';
+
+const TRACK_HEADER_WIDTH = 210;
+const TIMELINE_MIN_ZOOM = 1;
+const TIMELINE_MAX_ZOOM = 6;
 
 const WaveformStrip: React.FC<{
   peaks: number[];
@@ -84,11 +103,14 @@ const WaveformStrip: React.FC<{
 export interface EffectsTimelineProps {
   baseItem: EffectsVideoItem | null;
   layers: EffectsLayer[];
+  subtitleConfig?: EffectsSubtitleConfig | null;
+  selectedSubtitleCueID?: string | null;
   selectedLayerID: string | null;
   copiedLayerName: string | null;
   shortcutPrefix?: string;
   selectedSegmentIdx: number;
   playhead: number;
+  isPlaying?: boolean;
   smartDucking: boolean;
   canUndo: boolean;
   canRedo: boolean;
@@ -97,14 +119,26 @@ export interface EffectsTimelineProps {
   onRedo: () => void;
   onSelectSegment: (idx: number) => void;
   onSeek: (t: number) => void;
+  onScrubStart?: () => void;
+  onScrubEnd?: () => void;
   onSelectLayer: (layerID: string | null) => void;
+  onSelectSubtitleCue?: (cueID: string | null, seekToCue?: boolean) => void;
+  onCommitSubtitleCueTiming?: (cueID: string, patch: { start: number; end: number }) => void;
+  onToggleSubtitleEnabled?: (enabled: boolean) => void;
+  onQuickAddSubtitle?: () => void;
+  onQuickAddPatchSubtitle?: () => void;
   onCopyLayer: (layerID: string) => void;
   onPasteLayer: () => void;
   onDuplicateLayer: (layerID: string) => void;
+  onDuplicateLayerNewTrack?: (layerID: string) => void;
+  onDetachLayerToNewTrack?: (layerID: string) => void;
   onSplitLayer: (layerID: string) => void;
   onCommitLayerTiming: (layerID: string, patch: EffectsLayerOverride) => void;
   onToggleLayerVisible: (layerID: string, nextVisible: boolean) => void;
   onToggleLayerLocked: (layerID: string, nextLocked: boolean) => void;
+  onToggleTrackVisible?: (trackID: string, nextVisible: boolean) => void;
+  onToggleTrackLocked?: (trackID: string, nextLocked: boolean) => void;
+  onDeleteTrack?: (trackID: string) => void;
   onReorderLayerZ: (layerID: string, dir: 'up' | 'down') => void;
   onDeleteLayer: (layerID: string) => void;
   onSplitMain: () => void;
@@ -139,11 +173,14 @@ function layerAccentColor(layer: EffectsLayer): string {
 export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
   baseItem,
   layers,
+  subtitleConfig = null,
+  selectedSubtitleCueID = null,
   selectedLayerID,
   copiedLayerName,
   shortcutPrefix = '⌘',
   selectedSegmentIdx,
   playhead,
+  isPlaying = false,
   smartDucking,
   canUndo,
   canRedo,
@@ -152,14 +189,26 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
   onRedo,
   onSelectSegment,
   onSeek,
+  onScrubStart,
+  onScrubEnd,
   onSelectLayer,
+  onSelectSubtitleCue,
+  onCommitSubtitleCueTiming,
+  onToggleSubtitleEnabled,
+  onQuickAddSubtitle,
+  onQuickAddPatchSubtitle,
   onCopyLayer,
   onPasteLayer,
   onDuplicateLayer,
+  onDuplicateLayerNewTrack,
+  onDetachLayerToNewTrack,
   onSplitLayer,
   onCommitLayerTiming,
   onToggleLayerVisible,
   onToggleLayerLocked,
+  onToggleTrackVisible,
+  onToggleTrackLocked,
+  onDeleteTrack,
   onReorderLayerZ,
   onDeleteLayer,
   onSplitMain,
@@ -174,12 +223,34 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
   onQuickAddAudio,
   onDropEffectOnTimeline
 }) => {
+  const scrollViewportRef = useRef<HTMLDivElement>(null);
   const lanesRef = useRef<HTMLDivElement>(null);
+  const activeDragCleanupRef = useRef<(() => void) | null>(null);
+  const inFlightAudioWaveformsRef = useRef<Set<string>>(new Set());
+  const isScrubbingRef = useRef(false);
+  const lastScrubClientXRef = useRef(0);
+  const lastScrubAltKeyRef = useRef(false);
+  const pendingZoomScrollRef = useRef<{ anchorRatio: number; pointerOffsetPx: number } | null>(null);
+  const [viewportWidth, setViewportWidth] = useState(860);
   const [snapEnabled, setSnapEnabled] = useState(true);
   const [zoom, setZoom] = useState(1);
+  const [isScrubbing, setIsScrubbing] = useState(false);
+  const [playheadHover, setPlayheadHover] = useState(false);
+  const [scrubSnapAnchor, setScrubSnapAnchor] = useState<number | null>(null);
+  const [rulerHoverTime, setRulerHoverTime] = useState<number | null>(null);
   const [dragPreview, setDragPreview] = useState<{
     layerID: string;
     patch: EffectsLayerOverride;
+  } | null>(null);
+  const [cueDragPreview, setCueDragPreview] = useState<{
+    cueID: string;
+    start: number;
+    end: number;
+  } | null>(null);
+  const [segDragPreview, setSegDragPreview] = useState<{
+    idx: number;
+    start: number;
+    end: number;
   } | null>(null);
   const [timelineDropTime, setTimelineDropTime] = useState<number | null>(null);
   const [layerContextMenu, setLayerContextMenu] = useState<{
@@ -190,12 +261,36 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
   const [baseWaveform, setBaseWaveform] = useState<number[]>([]);
   const [audioWaveforms, setAudioWaveforms] = useState<Record<string, number[]>>({});
 
+  useEffect(() => {
+    const vp = scrollViewportRef.current;
+    if (!vp) return;
+    const syncWidth = () => {
+      const next = Math.max(360, vp.clientWidth);
+      setViewportWidth((prev) => (Math.abs(prev - next) >= 1 ? next : prev));
+    };
+    syncWidth();
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(syncWidth);
+      ro.observe(vp);
+      return () => ro.disconnect();
+    }
+    window.addEventListener('resize', syncWidth);
+    return () => window.removeEventListener('resize', syncWidth);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      activeDragCleanupRef.current?.();
+      activeDragCleanupRef.current = null;
+    };
+  }, []);
+
   // Load main video audio waveform peaks asynchronously (disk cached)
   useEffect(() => {
     let cancelled = false;
     const fp = baseItem?.path;
+    setBaseWaveform([]);
     if (!fp) {
-      setBaseWaveform([]);
       return;
     }
     void window.dramacut
@@ -224,7 +319,8 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
       const cacheKey =
         aLayer.audioPath?.trim() ||
         `builtin:${aLayer.builtinSoundPack ?? '清脆金币收银风'}:${aLayer.builtinSFXSlot ?? '到账提示音'}`;
-      if (audioWaveforms[cacheKey]) continue;
+      if (audioWaveforms[cacheKey] || inFlightAudioWaveformsRef.current.has(cacheKey)) continue;
+      inFlightAudioWaveformsRef.current.add(cacheKey);
 
       const load = async () => {
         try {
@@ -246,6 +342,8 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
           }
         } catch {
           // ignore waveform preview error
+        } finally {
+          inFlightAudioWaveformsRef.current.delete(cacheKey);
         }
       };
       void load();
@@ -303,12 +401,125 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
     [visibleOnThisVideo]
   );
 
+  const visualTracksDesc = useMemo(
+    () => groupVisualLayersIntoTracks(visualLayersDesc, baseItem),
+    [visualLayersDesc, baseItem]
+  );
+
   const audioLayers = useMemo(
     () => visibleOnThisVideo.filter((l) => l.kind === 'audio'),
     [visibleOnThisVideo]
   );
 
-  const snapTime = (rawT: number): number => {
+  const subtitleCues = useMemo(() => baseItem?.subtitleCues ?? [], [baseItem?.subtitleCues]);
+  const enabledSubtitleCount = useMemo(
+    () => subtitleCues.filter((c) => c.enabled).length,
+    [subtitleCues]
+  );
+
+  const isZoomed = zoom > 1.001;
+  const baseLanesWidth = Math.max(300, viewportWidth - TRACK_HEADER_WIDTH);
+  const lanesWidthPx = isZoomed ? Math.round(baseLanesWidth * zoom) : baseLanesWidth;
+  const zoomMetricsRef = useRef({ zoom, baseLanesWidth });
+  zoomMetricsRef.current = { zoom, baseLanesWidth };
+
+  useLayoutEffect(() => {
+    const pending = pendingZoomScrollRef.current;
+    const vp = scrollViewportRef.current;
+    if (!pending || !vp) return;
+    pendingZoomScrollRef.current = null;
+    const actualLanesW = lanesRef.current?.getBoundingClientRect().width || lanesWidthPx;
+    const targetScroll = pending.anchorRatio * actualLanesW - pending.pointerOffsetPx;
+    vp.scrollLeft = Math.max(0, Math.min(Math.max(0, vp.scrollWidth - vp.clientWidth), targetScroll));
+  }, [zoom, lanesWidthPx]);
+
+  // Ctrl/Cmd + wheel (or trackpad pinch) zooms timeline around pointer; Shift + wheel scrolls horizontally
+  useEffect(() => {
+    const vp = scrollViewportRef.current;
+    if (!vp) return;
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        const { zoom: curZoom, baseLanesWidth: curBaseW } = zoomMetricsRef.current;
+        const factor = e.deltaY < 0 ? 1.16 : 1 / 1.16;
+        const nextZoom = Number(
+          Math.max(TIMELINE_MIN_ZOOM, Math.min(TIMELINE_MAX_ZOOM, curZoom * factor)).toFixed(2)
+        );
+        if (Math.abs(nextZoom - curZoom) < 0.01) return;
+        const vpRect = vp.getBoundingClientRect();
+        const pointerOffsetPx = Math.max(0, e.clientX - (vpRect.left + TRACK_HEADER_WIDTH));
+        const curLanesW = lanesRef.current?.getBoundingClientRect().width || curBaseW * curZoom;
+        const anchorRatio = Math.max(
+          0,
+          Math.min(1, (vp.scrollLeft + pointerOffsetPx) / Math.max(1, curLanesW))
+        );
+        pendingZoomScrollRef.current = { anchorRatio, pointerOffsetPx };
+        setZoom(nextZoom);
+      } else if (e.shiftKey && Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+        if (vp.scrollWidth > vp.clientWidth + 1) {
+          e.preventDefault();
+          vp.scrollLeft = Math.max(
+            0,
+            Math.min(vp.scrollWidth - vp.clientWidth, vp.scrollLeft + e.deltaY)
+          );
+        }
+      }
+    };
+    vp.addEventListener('wheel', onWheel, { passive: false });
+    return () => vp.removeEventListener('wheel', onWheel);
+  }, []);
+
+  // Auto-follow playhead during playback when zoomed in (CapCut-style page follow)
+  useEffect(() => {
+    if (!isPlaying || isScrubbingRef.current || !isZoomed) return;
+    const vp = scrollViewportRef.current;
+    if (!vp || vp.scrollWidth <= vp.clientWidth + 1) return;
+    const actualLanesW = lanesRef.current?.getBoundingClientRect().width || lanesWidthPx;
+    const visibleW = Math.max(120, vp.clientWidth - TRACK_HEADER_WIDTH);
+    const needleX = (playhead / Math.max(0.1, totalDuration)) * actualLanesW;
+    if (needleX > vp.scrollLeft + visibleW - 24 || needleX < vp.scrollLeft) {
+      vp.scrollLeft = Math.max(
+        0,
+        Math.min(vp.scrollWidth - vp.clientWidth, needleX - visibleW * 0.2)
+      );
+    }
+  }, [playhead, isPlaying, isZoomed, totalDuration, lanesWidthPx]);
+
+  // Collect snap anchors for playhead scrubbing (excludes playhead itself)
+  const playheadSnapAnchors = useMemo(() => {
+    const raw: number[] = [0, totalDuration];
+    if (baseItem?.slotSpans) {
+      for (const sp of baseItem.slotSpans) {
+        raw.push(sp.start, sp.end);
+      }
+    }
+    let segCursor = 0;
+    for (const seg of segments) {
+      raw.push(segCursor);
+      segCursor += segmentEffectiveDuration(seg);
+      raw.push(segCursor);
+    }
+    if (baseItem) {
+      for (const layer of visibleOnThisVideo) {
+        const rng = resolveLayerTimeRange(layer, baseItem);
+        if (!rng.outOfBounds) {
+          raw.push(rng.start, rng.end);
+        }
+      }
+    }
+    for (const cue of subtitleCues) {
+      raw.push(cue.start, cue.end);
+    }
+    const dedup = new Set<number>();
+    for (const v of raw) {
+      if (Number.isFinite(v) && v >= 0 && v <= totalDuration + 0.001) {
+        dedup.add(Number(Math.min(totalDuration, Math.max(0, v)).toFixed(2)));
+      }
+    }
+    return Array.from(dedup).sort((a, b) => a - b);
+  }, [baseItem, segments, visibleOnThisVideo, subtitleCues, totalDuration]);
+
+  const snapTime = (rawT: number, extraAnchors?: number[]): number => {
     if (!snapEnabled) return rawT;
     const threshold = Math.max(0.12, totalDuration * 0.012);
     const anchors: number[] = [0, playhead, totalDuration];
@@ -322,29 +533,172 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
       anchors.push(segCursor);
       segCursor += segmentEffectiveDuration(seg);
     }
-    for (const a of anchors) {
-      if (Math.abs(rawT - a) <= threshold) return Number(a.toFixed(2));
+    if (extraAnchors && extraAnchors.length > 0) {
+      anchors.push(...extraAnchors);
     }
-    return rawT;
+    let bestAnchor: number | null = null;
+    let bestDist = threshold;
+    for (const a of anchors) {
+      const d = Math.abs(rawT - a);
+      if (d <= bestDist) {
+        bestDist = d;
+        bestAnchor = a;
+      }
+    }
+    return bestAnchor !== null ? Number(bestAnchor.toFixed(2)) : rawT;
   };
 
-  const handleRulerMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+  const startPlayheadScrub = (
+    e: React.MouseEvent,
+    options?: { preserveGrabOffset?: boolean }
+  ) => {
+    if (e.button !== 0) return;
     const el = lanesRef.current;
     if (!el || !baseItem) return;
     e.preventDefault();
-    const updateFromClientX = (clientX: number) => {
-      const rect = el.getBoundingClientRect();
-      const pct = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
-      onSeek(Number((pct * totalDuration).toFixed(2)));
+    activeDragCleanupRef.current?.();
+    onScrubStart?.();
+
+    const initialRect = el.getBoundingClientRect();
+    let grabOffsetPx = 0;
+    if (options?.preserveGrabOffset) {
+      const currentNeedleX =
+        initialRect.left +
+        Math.max(0, Math.min(1, playhead / Math.max(0.1, totalDuration))) * initialRect.width;
+      const delta = e.clientX - currentNeedleX;
+      if (Math.abs(delta) <= 12) {
+        grabOffsetPx = delta;
+      }
+    }
+
+    isScrubbingRef.current = true;
+    setIsScrubbing(true);
+    setRulerHoverTime(null);
+    lastScrubClientXRef.current = e.clientX;
+    lastScrubAltKeyRef.current = e.altKey;
+
+    const prevBodyCursor = document.body.style.cursor;
+    const prevBodyUserSelect = document.body.style.userSelect;
+    document.body.style.cursor = 'grabbing';
+    document.body.style.userSelect = 'none';
+
+    let lastEmittedTime = -1;
+    const seekFromPointer = (clientX: number, altKey: boolean) => {
+      const currentEl = lanesRef.current;
+      if (!currentEl) return;
+      const rect = currentEl.getBoundingClientRect();
+      const res = computePlayheadScrubTime({
+        clientX,
+        trackLeft: rect.left,
+        trackWidth: rect.width,
+        totalDuration,
+        snapEnabled: snapEnabled && !altKey,
+        snapAnchors: playheadSnapAnchors,
+        snapThresholdPx: 6,
+        grabOffsetPx
+      });
+      setScrubSnapAnchor(res.snappedTo);
+      if (Math.abs(res.time - lastEmittedTime) >= 0.005) {
+        lastEmittedTime = res.time;
+        onSeek(res.time);
+      }
     };
-    updateFromClientX(e.clientX);
-    const onMove = (ev: MouseEvent) => updateFromClientX(ev.clientX);
-    const onUp = () => {
+
+    if (!options?.preserveGrabOffset) {
+      seekFromPointer(e.clientX, e.altKey);
+    }
+
+    let autoScrollRaf = 0;
+    const tickAutoScroll = () => {
+      const vp = scrollViewportRef.current;
+      if (vp && vp.scrollWidth > vp.clientWidth + 1) {
+        const vpRect = vp.getBoundingClientRect();
+        const delta = computeEdgeAutoScrollDelta({
+          clientX: lastScrubClientXRef.current,
+          viewportLeft: vpRect.left + TRACK_HEADER_WIDTH,
+          viewportRight: vpRect.right,
+          edgeZonePx: 28,
+          maxSpeedPx: 14
+        });
+        if (delta !== 0) {
+          const prevScroll = vp.scrollLeft;
+          vp.scrollLeft = Math.max(
+            0,
+            Math.min(vp.scrollWidth - vp.clientWidth, prevScroll + delta)
+          );
+          if (vp.scrollLeft !== prevScroll) {
+            seekFromPointer(lastScrubClientXRef.current, lastScrubAltKeyRef.current);
+          }
+        }
+      }
+      autoScrollRaf = requestAnimationFrame(tickAutoScroll);
+    };
+    autoScrollRaf = requestAnimationFrame(tickAutoScroll);
+
+    const onMove = (ev: MouseEvent) => {
+      lastScrubClientXRef.current = ev.clientX;
+      lastScrubAltKeyRef.current = ev.altKey;
+      seekFromPointer(ev.clientX, ev.altKey);
+    };
+
+    const onKeyChange = (ev: KeyboardEvent) => {
+      if (ev.key === 'Alt') {
+        lastScrubAltKeyRef.current = ev.altKey;
+        seekFromPointer(lastScrubClientXRef.current, ev.altKey);
+      }
+    };
+
+    const cleanup = () => {
+      cancelAnimationFrame(autoScrollRaf);
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('blur', onUp);
+      window.removeEventListener('keydown', onKeyChange);
+      window.removeEventListener('keyup', onKeyChange);
+      document.body.style.cursor = prevBodyCursor;
+      document.body.style.userSelect = prevBodyUserSelect;
+      isScrubbingRef.current = false;
+      setIsScrubbing(false);
+      setScrubSnapAnchor(null);
+      if (activeDragCleanupRef.current === cleanup) activeDragCleanupRef.current = null;
+      onScrubEnd?.();
     };
+    const onUp = () => cleanup();
+    activeDragCleanupRef.current = cleanup;
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
+    window.addEventListener('blur', onUp);
+    window.addEventListener('keydown', onKeyChange);
+    window.addEventListener('keyup', onKeyChange);
+  };
+
+  const handleZoomSliderChange = (nextZoom: number) => {
+    const vp = scrollViewportRef.current;
+    if (vp) {
+      const curLanesW = lanesRef.current?.getBoundingClientRect().width || lanesWidthPx;
+      const anchorRatio = Math.max(0, Math.min(1, playhead / Math.max(0.1, totalDuration)));
+      const needleX = anchorRatio * curLanesW;
+      const visibleW = Math.max(120, vp.clientWidth - TRACK_HEADER_WIDTH);
+      const pointerOffsetPx = Math.max(0, Math.min(visibleW, needleX - vp.scrollLeft));
+      pendingZoomScrollRef.current = { anchorRatio, pointerOffsetPx };
+    }
+    setZoom(nextZoom);
+  };
+
+  const resolveLayerScopeBounds = (layer: EffectsLayer): { scopeStart: number; scopeEnd: number } => {
+    let scopeStart = 0;
+    let scopeEnd = totalDuration;
+    const binding = (layer.slotBinding || '').trim();
+    if (binding && binding !== '整条视频' && baseItem?.slotSpans && baseItem.slotSpans.length > 0) {
+      const matched = baseItem.slotSpans.find(
+        (s) => s.name === binding || s.name.includes(binding) || binding.includes(s.name)
+      );
+      if (matched) {
+        scopeStart = Math.max(0, Math.min(totalDuration, matched.start));
+        scopeEnd = Math.max(scopeStart, Math.min(totalDuration, matched.end));
+      }
+    }
+    return { scopeStart, scopeEnd };
   };
 
   const startClipDrag = (
@@ -361,57 +715,216 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
     const el = lanesRef.current;
     if (!el) return;
     e.preventDefault();
+    activeDragCleanupRef.current?.();
     const rect = el.getBoundingClientRect();
     const startX = e.clientX;
     const origStart = layer.startOffset;
     const origDur = layer.duration;
     const origRng = resolveLayerTimeRange(layer, baseItem);
+    const { scopeStart, scopeEnd } = resolveLayerScopeBounds(layer);
+    const scopeLen = Math.max(0.1, scopeEnd - scopeStart);
+    const sameTrackSiblings: TrackTimeInterval[] =
+      layer.kind === 'audio'
+        ? []
+        : visualLayersDesc
+            .filter(
+              (other) =>
+                other.id !== layer.id && getLayerTrackID(other) === getLayerTrackID(layer)
+            )
+            .map((other) => resolveLayerTimeRange(other, baseItem))
+            .filter((r) => !r.outOfBounds)
+            .map((r) => ({ start: r.start, end: r.end }));
+    const siblingEdges = sameTrackSiblings.flatMap((s) => [s.start, s.end]);
+    const minLeftBound = sameTrackSiblings.reduce(
+      (m, s) => (s.end <= origRng.start + 0.02 ? Math.max(m, s.end) : m),
+      scopeStart
+    );
+    const maxRightBound = sameTrackSiblings.reduce(
+      (m, s) => (s.start >= origRng.end - 0.02 ? Math.min(m, s.start) : m),
+      scopeEnd
+    );
     let latestPatch: EffectsLayerOverride | null = null;
 
     const onMove = (ev: MouseEvent) => {
       const dt = ((ev.clientX - startX) / Math.max(1, rect.width)) * totalDuration;
       if (mode === 'move') {
         let latestStart = origStart;
-        if (layer.timingMode === 'percent') {
-          const dpct = ((ev.clientX - startX) / Math.max(1, rect.width)) * 100;
+        if (sameTrackSiblings.length > 0) {
+          const rawStart =
+            layer.timingMode === 'fromEnd'
+              ? snapTime(origRng.end + dt, siblingEdges) - origRng.duration
+              : snapTime(origRng.start + dt, siblingEdges);
+          const clampedStart = clampDragStartOnTrack({
+            siblings: sameTrackSiblings,
+            candidateStart: rawStart,
+            duration: Math.max(0.2, layer.duration || origRng.duration),
+            scopeStart,
+            scopeEnd,
+            fallbackStart: origRng.start
+          });
+          if (layer.timingMode === 'percent') {
+            latestStart = Number(
+              Math.max(0, Math.min(98, ((clampedStart - scopeStart) / scopeLen) * 100)).toFixed(1)
+            );
+          } else if (layer.timingMode === 'fromEnd') {
+            const clampedEnd = Math.min(scopeEnd, clampedStart + origRng.duration);
+            latestStart = Number(
+              Math.max(0, Math.min(Math.max(0, scopeLen - 0.2), scopeEnd - clampedEnd)).toFixed(2)
+            );
+          } else {
+            latestStart = Number(Math.max(0, clampedStart - scopeStart).toFixed(2));
+          }
+        } else if (layer.timingMode === 'percent') {
+          const dpct = (dt / scopeLen) * 100;
           latestStart = Number(Math.max(0, Math.min(98, origStart + dpct)).toFixed(1));
         } else if (layer.timingMode === 'fromEnd') {
-          latestStart = Number(Math.max(0, Math.min(totalDuration - 0.2, origStart - dt)).toFixed(2));
+          const snappedEnd = snapTime(origRng.end + dt);
+          const clampedEnd = Math.max(
+            Math.min(scopeEnd, scopeStart + 0.2),
+            Math.min(scopeEnd, snappedEnd)
+          );
+          latestStart = Number(Math.max(0, Math.min(Math.max(0, scopeLen - 0.2), scopeEnd - clampedEnd)).toFixed(2));
         } else {
-          const raw = Math.max(0, Math.min(Math.max(0, totalDuration - 0.2), origStart + dt));
-          latestStart = Number(snapTime(raw).toFixed(2));
+          const snappedStart = snapTime(origRng.start + dt);
+          const clampedStart = Math.max(
+            scopeStart,
+            Math.min(Math.max(scopeStart, scopeEnd - 0.2), snappedStart)
+          );
+          latestStart = Number(Math.max(0, clampedStart - scopeStart).toFixed(2));
         }
         latestPatch = Math.abs(latestStart - origStart) > 0.02 ? { startOffset: latestStart } : null;
         setDragPreview({ layerID: layer.id, patch: { startOffset: latestStart } });
       } else if (mode === 'resizeLeft') {
-        const candidateStart = snapTime(Math.max(0, origRng.start + dt));
+        const candidateStart = Math.max(
+          minLeftBound,
+          Math.min(origRng.end - 0.2, snapTime(Math.max(minLeftBound, origRng.start + dt), siblingEdges))
+        );
         const trimPatch = trimEffectsLayerLeftEdge(layer, baseItem, candidateStart);
         if (trimPatch) {
           latestPatch = trimPatch;
           setDragPreview({ layerID: layer.id, patch: trimPatch });
         }
       } else {
-        const nextDur = Number(Math.max(0.2, Math.min(totalDuration, origDur + dt)).toFixed(2));
-        const p: EffectsLayerOverride = {
-          timingMode: layer.timingMode === 'fullDuration' ? 'fromStart' : layer.timingMode,
-          duration: nextDur
-        };
-        latestPatch = Math.abs(nextDur - origDur) > 0.02 ? p : null;
+        const minEnd = Math.min(maxRightBound, origRng.start + 0.2);
+        const desiredEnd = Math.max(
+          minEnd,
+          Math.min(maxRightBound, snapTime(origRng.end + dt, siblingEdges))
+        );
+        const nextDur = Number(Math.max(0.2, desiredEnd - origRng.start).toFixed(2));
+        let p: EffectsLayerOverride;
+        if (layer.timingMode === 'fullDuration') {
+          p = {
+            timingMode: 'fromStart',
+            startOffset: Number(Math.max(0, origRng.start - scopeStart).toFixed(2)),
+            duration: nextDur
+          };
+          latestPatch = Math.abs(nextDur - origRng.duration) > 0.02 ? p : null;
+        } else if (layer.timingMode === 'fromEnd') {
+          const nextTailOffset = Number(Math.max(0, scopeEnd - desiredEnd).toFixed(2));
+          p = {
+            timingMode: 'fromEnd',
+            startOffset: nextTailOffset,
+            duration: nextDur
+          };
+          latestPatch =
+            Math.abs(nextDur - origDur) > 0.02 || Math.abs(nextTailOffset - origStart) > 0.02
+              ? p
+              : null;
+        } else {
+          p = {
+            timingMode: layer.timingMode,
+            duration: nextDur
+          };
+          latestPatch = Math.abs(nextDur - origDur) > 0.02 ? p : null;
+        }
         setDragPreview({ layerID: layer.id, patch: p });
       }
     };
 
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('blur', onUp);
+      if (activeDragCleanupRef.current === cleanup) activeDragCleanupRef.current = null;
       setDragPreview(null);
+    };
+
+    const onUp = () => {
+      cleanup();
       if (latestPatch) {
         onCommitLayerTiming(layer.id, latestPatch);
       }
     };
 
+    activeDragCleanupRef.current = cleanup;
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
+    window.addEventListener('blur', onUp);
+  };
+
+  const startSubtitleCueDrag = (
+    e: React.MouseEvent,
+    cue: SubtitleCue,
+    mode: 'move' | 'resizeLeft' | 'resizeRight'
+  ) => {
+    e.stopPropagation();
+    if (e.button !== 0 || !baseItem) return;
+    onSelectSubtitleCue?.(cue.id, false);
+    const el = lanesRef.current;
+    if (!el) return;
+    e.preventDefault();
+    activeDragCleanupRef.current?.();
+    const rect = el.getBoundingClientRect();
+    const startX = e.clientX;
+    const origS = cue.start;
+    const origE = cue.end;
+    const dur = Math.max(0.15, origE - origS);
+    let latestS = origS;
+    let latestE = origE;
+    let moved = false;
+
+    const onMove = (ev: MouseEvent) => {
+      if (Math.abs(ev.clientX - startX) > 2) moved = true;
+      const dt = ((ev.clientX - startX) / Math.max(1, rect.width)) * totalDuration;
+      if (mode === 'move') {
+        const snappedS = snapTime(origS + dt);
+        latestS = Number(Math.max(0, Math.min(Math.max(0, totalDuration - dur), snappedS)).toFixed(2));
+        latestE = Number(Math.min(totalDuration, latestS + dur).toFixed(2));
+      } else if (mode === 'resizeLeft') {
+        const snappedS = snapTime(origS + dt);
+        latestS = Number(Math.max(0, Math.min(Math.max(0, origE - 0.15), snappedS)).toFixed(2));
+        latestE = origE;
+      } else {
+        const snappedE = snapTime(origE + dt);
+        latestS = origS;
+        latestE = Number(
+          Math.max(Math.min(totalDuration, origS + 0.15), Math.min(totalDuration, snappedE)).toFixed(2)
+        );
+      }
+      setCueDragPreview({ cueID: cue.id, start: latestS, end: latestE });
+    };
+
+    const cleanup = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('blur', onUp);
+      if (activeDragCleanupRef.current === cleanup) activeDragCleanupRef.current = null;
+      setCueDragPreview(null);
+    };
+
+    const onUp = () => {
+      cleanup();
+      if (moved && (Math.abs(latestS - origS) > 0.02 || Math.abs(latestE - origE) > 0.02)) {
+        onCommitSubtitleCueTiming?.(cue.id, { start: latestS, end: latestE });
+      } else {
+        onSelectSubtitleCue?.(cue.id, true);
+      }
+    };
+
+    activeDragCleanupRef.current = cleanup;
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    window.addEventListener('blur', onUp);
   };
 
   const playheadPct = Math.max(0, Math.min(100, (playhead / Math.max(0.1, totalDuration)) * 100));
@@ -419,13 +932,24 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
   const curSegRate = normalizePlaybackRate(curSeg?.playbackRate);
   const selectedLayerObj = visibleOnThisVideo.find((l) => l.id === selectedLayerID) ?? null;
 
-  const rulerTicks = useMemo(() => {
-    const count = Math.max(4, Math.min(12, Math.round(6 * zoom)));
-    return Array.from({ length: count + 1 }, (_, i) => ({
-      pct: (i / count) * 100,
-      time: (i / count) * totalDuration
-    }));
-  }, [totalDuration, zoom]);
+  const rulerTicks = useMemo(
+    () => computeTimelineRulerTicks(totalDuration, lanesWidthPx),
+    [totalDuration, lanesWidthPx]
+  );
+
+  const lanesWidthStyle: React.CSSProperties = isZoomed
+    ? { width: lanesWidthPx, flexShrink: 0 }
+    : { flex: 1, minWidth: 0 };
+
+  const rulerHoverPct =
+    rulerHoverTime != null && !isScrubbing
+      ? Math.max(0, Math.min(100, (rulerHoverTime / Math.max(0.1, totalDuration)) * 100))
+      : null;
+
+  const snapGuidePct =
+    isScrubbing && scrubSnapAnchor != null
+      ? Math.max(0, Math.min(100, (scrubSnapAnchor / Math.max(0.1, totalDuration)) * 100))
+      : null;
 
   return (
     <div
@@ -476,7 +1000,7 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
           <button
             className="dc-btn dc-btn-xs"
             disabled={!selectedLayerID}
-            title={`复制选中的特效轨道（快捷键 ${shortcutPrefix}C）`}
+            title={`复制选中的特效（快捷键 ${shortcutPrefix}C）`}
             onClick={() => {
               if (selectedLayerID) onCopyLayer(selectedLayerID);
             }}
@@ -494,8 +1018,8 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
             }
             title={
               copiedLayerName
-                ? `粘贴「${copiedLayerName}」到当前播放头（快捷键 ${shortcutPrefix}V）`
-                : `粘贴已复制的特效轨道（快捷键 ${shortcutPrefix}V）`
+                ? `同轨道粘贴「${copiedLayerName}」到当前播放头（快捷键 ${shortcutPrefix}V）`
+                : `同轨道粘贴已复制的特效（快捷键 ${shortcutPrefix}V）`
             }
             onClick={onPasteLayer}
           >
@@ -505,7 +1029,7 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
           <button
             className="dc-btn dc-btn-xs"
             disabled={!selectedLayerID}
-            title={`快速创建选中特效轨道的原位副本（快捷键 ${shortcutPrefix}D）`}
+            title={`在同轨道紧接创建副本（快捷键 ${shortcutPrefix}D）`}
             onClick={() => {
               if (selectedLayerID) onDuplicateLayer(selectedLayerID);
             }}
@@ -614,30 +1138,70 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
             <Music size={11} />
             +音效
           </button>
+          {onQuickAddSubtitle && (
+            <button
+              className="dc-btn dc-btn-xs"
+              disabled={!baseItem}
+              onClick={onQuickAddSubtitle}
+              style={{ color: '#22D3EE' }}
+              title="在当前播放头添加一条新字幕"
+            >
+              <Subtitles size={11} />
+              +加字幕
+            </button>
+          )}
+          {onQuickAddPatchSubtitle && (
+            <button
+              className="dc-btn dc-btn-xs"
+              disabled={!baseItem}
+              onClick={onQuickAddPatchSubtitle}
+              style={{ color: '#D8B4FE', borderColor: 'rgba(168, 85, 247, 0.5)' }}
+              title="在当前播放头插入局部遮盖改字（遮住原视频硬字幕并写上新字）"
+            >
+              <ShieldAlert size={11} />
+              +遮盖改字
+            </button>
+          )}
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
           <button
             className={`dc-btn dc-btn-xs ${snapEnabled ? 'dc-btn-primary' : ''}`}
             onClick={() => setSnapEnabled((v) => !v)}
-            title="拖动特效块时磁吸对齐播放头/分割点/槽位边界"
+            title="拖动播放头或特效块时磁吸对齐片段边界/分割点/槽位（拖动红线时按住 Alt 可临时忽略磁吸）"
           >
             <Magnet size={11} />
             磁吸
           </button>
 
-          <label style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 11, color: 'var(--text-secondary)' }}>
+          <label
+            style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 11, color: 'var(--text-secondary)' }}
+            title={`缩放时间轴（也可用 ${shortcutPrefix}+滚轮缩放，双击倍率还原 1x）`}
+          >
             缩放
             <input
               type="range"
               className="dc-slider"
               style={{ width: 64 }}
-              min={1}
-              max={3}
+              min={TIMELINE_MIN_ZOOM}
+              max={TIMELINE_MAX_ZOOM}
               step={0.25}
               value={zoom}
-              onChange={(e) => setZoom(Number(e.target.value))}
+              onChange={(e) => handleZoomSliderChange(Number(e.target.value))}
             />
+            <span
+              className="mono"
+              onDoubleClick={() => handleZoomSliderChange(1)}
+              style={{
+                fontSize: 10,
+                color: isZoomed ? 'var(--accent)' : 'var(--text-tertiary)',
+                minWidth: 26,
+                cursor: 'pointer'
+              }}
+              title="双击重置为 1.0x"
+            >
+              {zoom.toFixed(1)}x
+            </span>
           </label>
 
           <span className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)', minWidth: 94, textAlign: 'right' }}>
@@ -646,51 +1210,306 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
         </div>
       </div>
 
-      {/* Scrollable Multi-Track Body */}
-      <div style={{ flex: 1, minHeight: 0, display: 'flex', overflowY: 'auto', overflowX: 'hidden' }}>
-        {/* Left Sticky Track Headers */}
+      {/* Unified Bidirectional Scroll Viewport (Sticky Ruler on top + Sticky Headers on left) */}
+      <div
+        ref={scrollViewportRef}
+        style={{
+          flex: 1,
+          minHeight: 0,
+          overflow: 'auto',
+          position: 'relative',
+          background: 'var(--window-bg)'
+        }}
+      >
         <div
           style={{
-            width: 210,
-            flexShrink: 0,
-            borderRight: '1px solid var(--border)',
-            background: 'var(--surface)',
+            width: isZoomed ? `${TRACK_HEADER_WIDTH + lanesWidthPx}px` : '100%',
+            minWidth: '100%',
+            minHeight: '100%',
             display: 'flex',
-            flexDirection: 'column'
+            flexDirection: 'column',
+            position: 'relative'
           }}
         >
-          {/* Ruler Header */}
+          {/* Sticky Top Time Ruler Row */}
           <div
             style={{
-              height: 24,
-              padding: '0 8px',
-              borderBottom: '1px solid var(--border)',
               display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              fontSize: 10.5,
-              color: 'var(--text-tertiary)'
+              position: 'sticky',
+              top: 0,
+              zIndex: 25,
+              flexShrink: 0,
+              background: 'var(--surface)'
             }}
           >
-            <span>轨道 / 层级（上盖下）</span>
-            <span>{visualLayersDesc.length} 层</span>
+            {/* Top-Left Sticky Corner Header */}
+            <div
+              style={{
+                width: TRACK_HEADER_WIDTH,
+                flexShrink: 0,
+                height: 26,
+                padding: '0 8px',
+                borderRight: '1px solid var(--border)',
+                borderBottom: '1px solid var(--border)',
+                background: 'var(--surface)',
+                position: 'sticky',
+                left: 0,
+                zIndex: 30,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                fontSize: 10.5,
+                color: 'var(--text-tertiary)'
+              }}
+            >
+              <span>轨道 / 层级（上盖下）</span>
+              <span>
+                {visualLayersDesc.length > visualTracksDesc.length
+                  ? `${visualTracksDesc.length} 轨 · ${visualLayersDesc.length} 段`
+                  : `${visualTracksDesc.length} 层`}
+              </span>
+            </div>
+
+            {/* Interactive Time Ruler */}
+            <div
+              onMouseDown={(e) => startPlayheadScrub(e, { preserveGrabOffset: false })}
+              onMouseMove={(e) => {
+                if (isScrubbingRef.current || !baseItem) return;
+                const el = lanesRef.current;
+                if (!el) return;
+                const rect = el.getBoundingClientRect();
+                const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+                setRulerHoverTime(Number((pct * totalDuration).toFixed(2)));
+              }}
+              onMouseLeave={() => setRulerHoverTime(null)}
+              title="点击或左右拖动调节播放头与画面进度（支持按住 Alt 忽略磁吸、←/→ 微调）"
+              style={{
+                ...lanesWidthStyle,
+                height: 26,
+                borderBottom: '1px solid var(--border)',
+                background: 'var(--surface)',
+                position: 'relative',
+                cursor: isScrubbing ? 'grabbing' : 'ew-resize',
+                userSelect: 'none'
+              }}
+            >
+              {/* Minor Sub-Ticks */}
+              {rulerTicks.minor.map((tk, i) => (
+                <div
+                  key={`m-${i}`}
+                  style={{
+                    position: 'absolute',
+                    left: `${tk.pct}%`,
+                    bottom: 0,
+                    height: 6,
+                    borderLeft: '1px solid color-mix(in srgb, var(--border) 80%, transparent)',
+                    pointerEvents: 'none'
+                  }}
+                />
+              ))}
+
+              {/* Major Ticks & Labels */}
+              {rulerTicks.major.map((tk, i) => {
+                const nearRightEdge = tk.pct > 93;
+                return (
+                  <div
+                    key={`M-${i}`}
+                    style={{
+                      position: 'absolute',
+                      left: `${tk.pct}%`,
+                      top: 0,
+                      bottom: 0,
+                      borderLeft: '1px solid var(--border)',
+                      pointerEvents: 'none'
+                    }}
+                  >
+                    <span
+                      className="mono"
+                      style={{
+                        position: 'absolute',
+                        top: 3,
+                        ...(nearRightEdge ? { right: 4 } : { left: 4 }),
+                        fontSize: 10,
+                        lineHeight: '12px',
+                        color: 'var(--text-tertiary)',
+                        whiteSpace: 'nowrap'
+                      }}
+                    >
+                      {clock(tk.time)}
+                    </span>
+                  </div>
+                );
+              })}
+
+              {/* Ruler Hover Preview Indicator */}
+              {rulerHoverPct != null && rulerHoverTime != null && !playheadHover && (
+                <div
+                  style={{
+                    position: 'absolute',
+                    left: `${rulerHoverPct}%`,
+                    top: 0,
+                    bottom: 0,
+                    width: 1,
+                    background: 'color-mix(in srgb, var(--text-secondary) 55%, transparent)',
+                    pointerEvents: 'none',
+                    zIndex: 8
+                  }}
+                >
+                  <div
+                    className="mono"
+                    style={{
+                      position: 'absolute',
+                      top: 2,
+                      ...(rulerHoverPct > 84 ? { right: 4 } : { left: 4 }),
+                      padding: '0 4px',
+                      borderRadius: 3,
+                      fontSize: 9.5,
+                      lineHeight: '14px',
+                      whiteSpace: 'nowrap',
+                      background: 'color-mix(in srgb, var(--card) 92%, transparent)',
+                      color: 'var(--text-secondary)',
+                      border: '1px solid var(--border)'
+                    }}
+                  >
+                    {clock(rulerHoverTime)}
+                  </div>
+                </div>
+              )}
+
+              {/* Playhead Draggable Shield Handle (CapCut-style) */}
+              <div
+                onMouseDown={(e) => {
+                  e.stopPropagation();
+                  startPlayheadScrub(e, { preserveGrabOffset: true });
+                }}
+                onMouseEnter={() => setPlayheadHover(true)}
+                onMouseLeave={() => setPlayheadHover(false)}
+                title="左右拖动红线调节进度（按住 Alt 临时关闭磁吸）"
+                style={{
+                  position: 'absolute',
+                  left: `${playheadPct}%`,
+                  top: 0,
+                  bottom: 0,
+                  width: 20,
+                  transform: 'translateX(-50%)',
+                  cursor: isScrubbing ? 'grabbing' : 'grab',
+                  zIndex: 14,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  alignItems: 'center'
+                }}
+              >
+                <svg
+                  width="13"
+                  height="14"
+                  viewBox="0 0 13 14"
+                  style={{
+                    display: 'block',
+                    marginTop: 1,
+                    flexShrink: 0,
+                    transform: isScrubbing || playheadHover ? 'scale(1.08)' : 'scale(1)',
+                    transformOrigin: 'top center',
+                    transition: 'transform 80ms ease',
+                    filter:
+                      isScrubbing || playheadHover
+                        ? 'drop-shadow(0 0 5px color-mix(in srgb, var(--danger) 75%, transparent))'
+                        : 'drop-shadow(0 1px 2px rgba(0,0,0,0.45))',
+                    pointerEvents: 'none'
+                  }}
+                >
+                  <path
+                    d="M1.5 0.8 H11.5 A1.2 1.2 0 0 1 12.7 2 V7.8 L6.5 13.4 L0.3 7.8 V2 A1.2 1.2 0 0 1 1.5 0.8 Z"
+                    fill="var(--danger)"
+                    stroke="rgba(255,255,255,0.45)"
+                    strokeWidth="0.7"
+                  />
+                  <line
+                    x1="6.5"
+                    y1="3.4"
+                    x2="6.5"
+                    y2="8.2"
+                    stroke="rgba(255,255,255,0.65)"
+                    strokeWidth="1"
+                    strokeLinecap="round"
+                  />
+                </svg>
+                <div
+                  style={{
+                    width: isScrubbing || playheadHover ? 2 : 1.5,
+                    flex: 1,
+                    background: 'var(--danger)',
+                    pointerEvents: 'none'
+                  }}
+                />
+                {isScrubbing && (
+                  <div
+                    className="mono"
+                    style={{
+                      position: 'absolute',
+                      top: 3,
+                      ...(playheadPct > 80 ? { right: 16 } : { left: 16 }),
+                      padding: '1px 6px',
+                      borderRadius: 4,
+                      fontSize: 10,
+                      fontWeight: 700,
+                      lineHeight: '16px',
+                      whiteSpace: 'nowrap',
+                      background: scrubSnapAnchor != null ? 'var(--accent)' : 'var(--danger)',
+                      color: scrubSnapAnchor != null ? 'var(--accent-contrast)' : '#FFFFFF',
+                      boxShadow: '0 2px 8px rgba(0,0,0,0.42)',
+                      pointerEvents: 'none',
+                      zIndex: 20
+                    }}
+                  >
+                    {clock(playhead)}
+                    {scrubSnapAnchor != null ? ' · 对齐' : ''}
+                  </div>
+                )}
+              </div>
+            </div>
           </div>
 
-          {/* Visual Layer Headers */}
-          {visualLayersDesc.map((layer, idx) => {
-            const isSel = selectedLayerID === layer.id;
-            const color = layerAccentColor(layer);
+          {/* Tracks Body Row */}
+          <div style={{ display: 'flex', flex: 1, position: 'relative' }}>
+            {/* Left Sticky Track Headers */}
+            <div
+              style={{
+                width: TRACK_HEADER_WIDTH,
+                flexShrink: 0,
+                position: 'sticky',
+                left: 0,
+                zIndex: 18,
+                borderRight: '1px solid var(--border)',
+                background: 'var(--surface)',
+                display: 'flex',
+                flexDirection: 'column'
+              }}
+            >
+              {/* Visual Track Headers (grouped by shared trackID) */}
+          {visualTracksDesc.map((track, idx) => {
+            const selectedInTrack = track.clips.find((c) => c.id === selectedLayerID) ?? null;
+            const playheadClip =
+              track.clips.find((c) => {
+                if (!baseItem) return false;
+                const r = resolveLayerTimeRange(c, baseItem);
+                return !r.outOfBounds && playhead >= r.start && playhead <= r.end;
+              }) ?? null;
+            const activeClip = selectedInTrack ?? playheadClip ?? track.clips[0];
+            const isSel = Boolean(selectedInTrack);
+            const isMulti = track.clips.length > 1;
+            const color = layerAccentColor(track.accentLayer);
+            const rowHeight = track.subRowCount * 30;
             return (
               <div
-                key={layer.id}
-                onClick={() => onSelectLayer(layer.id)}
+                key={track.trackID}
+                onClick={() => onSelectLayer(activeClip.id)}
                 onContextMenu={(e) => {
                   e.preventDefault();
-                  onSelectLayer(layer.id);
-                  setLayerContextMenu({ x: e.clientX, y: e.clientY, layerID: layer.id });
+                  onSelectLayer(activeClip.id);
+                  setLayerContextMenu({ x: e.clientX, y: e.clientY, layerID: activeClip.id });
                 }}
                 style={{
-                  height: 30,
+                  height: rowHeight,
                   padding: '0 6px',
                   borderBottom: '1px solid var(--border)',
                   display: 'flex',
@@ -716,16 +1535,37 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                     style={{
                       fontSize: 11,
                       fontWeight: isSel ? 600 : 400,
-                      opacity: layer.visible ? 1 : 0.45
+                      opacity: track.anyVisible ? 1 : 0.45
                     }}
-                    title={layer.name}
+                    title={
+                      isMulti
+                        ? `${track.displayName}（同轨共 ${track.clips.length} 段特效）`
+                        : activeClip.name
+                    }
                   >
-                    {layer.name}
+                    {track.displayName}
                   </span>
+                  {isMulti && (
+                    <span
+                      className="mono"
+                      style={{
+                        fontSize: 9,
+                        padding: '0 4px',
+                        borderRadius: 999,
+                        background: 'color-mix(in srgb, var(--accent) 18%, transparent)',
+                        color: 'var(--accent)',
+                        flexShrink: 0,
+                        fontWeight: 600
+                      }}
+                      title={`该轨道包含 ${track.clips.length} 段特效`}
+                    >
+                      ×{track.clips.length}
+                    </span>
+                  )}
                 </div>
 
                 <div style={{ display: 'flex', alignItems: 'center', gap: 2, flexShrink: 0 }}>
-                  {layer.scope === 'videoOnly' && (
+                  {track.allVideoOnly && (
                     <span
                       style={{
                         fontSize: 9,
@@ -739,10 +1579,10 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                     </span>
                   )}
                   <button
-                    title={`复制此特效轨道（${shortcutPrefix}C）`}
+                    title={`复制此特效（${shortcutPrefix}C）`}
                     onClick={(e) => {
                       e.stopPropagation();
-                      onCopyLayer(layer.id);
+                      onCopyLayer(activeClip.id);
                     }}
                     style={{ color: 'var(--text-tertiary)', padding: 1 }}
                   >
@@ -750,51 +1590,85 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                   </button>
                   <button
                     disabled={idx === 0}
-                    title="上移一层（盖住上层）"
+                    title="上移一轨（盖住上层）"
                     onClick={(e) => {
                       e.stopPropagation();
-                      onReorderLayerZ(layer.id, 'up');
+                      onReorderLayerZ(activeClip.id, 'up');
                     }}
                     style={{ color: 'var(--text-tertiary)', padding: 1 }}
                   >
                     <ArrowUp size={11} />
                   </button>
                   <button
-                    disabled={idx === visualLayersDesc.length - 1}
-                    title="下移一层"
+                    disabled={idx === visualTracksDesc.length - 1}
+                    title="下移一轨"
                     onClick={(e) => {
                       e.stopPropagation();
-                      onReorderLayerZ(layer.id, 'down');
+                      onReorderLayerZ(activeClip.id, 'down');
                     }}
                     style={{ color: 'var(--text-tertiary)', padding: 1 }}
                   >
                     <ArrowDown size={11} />
                   </button>
                   <button
-                    title={layer.visible ? '隐藏此层' : '显示此层'}
+                    title={
+                      isMulti
+                        ? track.anyVisible
+                          ? '隐藏整条轨道'
+                          : '显示整条轨道'
+                        : activeClip.visible
+                          ? '隐藏此层'
+                          : '显示此层'
+                    }
                     onClick={(e) => {
                       e.stopPropagation();
-                      onToggleLayerVisible(layer.id, !layer.visible);
+                      if (isMulti && onToggleTrackVisible) {
+                        onToggleTrackVisible(track.trackID, !track.anyVisible);
+                      } else {
+                        onToggleLayerVisible(activeClip.id, !activeClip.visible);
+                      }
                     }}
-                    style={{ color: layer.visible ? 'var(--text-secondary)' : 'var(--text-tertiary)', padding: 1 }}
+                    style={{
+                      color: track.anyVisible ? 'var(--text-secondary)' : 'var(--text-tertiary)',
+                      padding: 1
+                    }}
                   >
-                    {layer.visible ? <Eye size={11} /> : <EyeOff size={11} />}
+                    {track.anyVisible ? <Eye size={11} /> : <EyeOff size={11} />}
                   </button>
                   <button
-                    title={layer.locked ? '解锁' : '锁定位置与时间'}
+                    title={
+                      isMulti
+                        ? track.allLocked
+                          ? '解锁整条轨道'
+                          : '锁定整条轨道'
+                        : activeClip.locked
+                          ? '解锁'
+                          : '锁定位置与时间'
+                    }
                     onClick={(e) => {
                       e.stopPropagation();
-                      onToggleLayerLocked(layer.id, !layer.locked);
+                      if (isMulti && onToggleTrackLocked) {
+                        onToggleTrackLocked(track.trackID, !track.allLocked);
+                      } else {
+                        onToggleLayerLocked(activeClip.id, !activeClip.locked);
+                      }
                     }}
-                    style={{ color: layer.locked ? 'var(--warning)' : 'var(--text-tertiary)', padding: 1 }}
+                    style={{
+                      color: track.allLocked ? 'var(--warning)' : 'var(--text-tertiary)',
+                      padding: 1
+                    }}
                   >
-                    {layer.locked ? <Lock size={10} /> : <Unlock size={10} />}
+                    {track.allLocked ? <Lock size={10} /> : <Unlock size={10} />}
                   </button>
                   <button
-                    title="删除此层"
+                    title={isMulti ? `删除整条轨道（共 ${track.clips.length} 段）` : '删除此层'}
                     onClick={(e) => {
                       e.stopPropagation();
-                      onDeleteLayer(layer.id);
+                      if (isMulti && onDeleteTrack) {
+                        onDeleteTrack(track.trackID);
+                      } else {
+                        onDeleteLayer(activeClip.id);
+                      }
                     }}
                     style={{ color: 'var(--text-tertiary)', padding: 1 }}
                   >
@@ -804,6 +1678,71 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
               </div>
             );
           })}
+
+          {/* Subtitle Track Header */}
+          <div
+            onClick={() => onSelectSubtitleCue?.(selectedSubtitleCueID, false)}
+            style={{
+              height: 30,
+              padding: '0 8px',
+              borderBottom: '1px solid var(--border)',
+              background:
+                subtitleConfig?.workMode === 'patchSelected'
+                  ? 'rgba(147, 51, 234, 0.08)'
+                  : 'transparent',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 4,
+              fontSize: 11,
+              cursor: 'pointer'
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
+              <span
+                style={{
+                  width: 7,
+                  height: 7,
+                  borderRadius: '50%',
+                  background: subtitleConfig?.workMode === 'patchSelected' ? '#A855F7' : '#06B6D4',
+                  flexShrink: 0
+                }}
+              />
+              <span className="truncate" style={{ fontWeight: 600 }}>
+                字幕轨 ({enabledSubtitleCount}/{subtitleCues.length})
+              </span>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 3, flexShrink: 0 }}>
+              {subtitleConfig?.workMode === 'patchSelected' && (
+                <span
+                  style={{
+                    fontSize: 9,
+                    padding: '0 4px',
+                    borderRadius: 3,
+                    background: 'rgba(168, 85, 247, 0.22)',
+                    color: '#D8B4FE'
+                  }}
+                >
+                  局部改字
+                </span>
+              )}
+              {onToggleSubtitleEnabled && subtitleConfig && (
+                <button
+                  title={subtitleConfig.enabled ? '隐藏字幕轨' : '显示字幕轨'}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onToggleSubtitleEnabled(!subtitleConfig.enabled);
+                  }}
+                  style={{
+                    color: subtitleConfig.enabled ? 'var(--accent)' : 'var(--text-tertiary)',
+                    padding: 1
+                  }}
+                >
+                  {subtitleConfig.enabled ? <Eye size={11} /> : <EyeOff size={11} />}
+                </button>
+              )}
+            </div>
+          </div>
 
           {/* Main Video Track Header */}
           <div
@@ -843,303 +1782,443 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
               <span style={{ fontSize: 9.5, color: 'var(--accent)' }}>闪避开</span>
             )}
           </div>
-        </div>
+          </div>
 
-        {/* Right Horizontally Scrollable Lanes */}
-        <div
-          onDragOver={(e) => {
-            const isEffectDrag =
-              Boolean(draggingEffect) || e.dataTransfer.types.includes(EFFECTS_DRAG_MIME);
-            if (!isEffectDrag) return;
-            e.preventDefault();
-            e.stopPropagation();
-            e.dataTransfer.dropEffect = 'copy';
-            const el = lanesRef.current;
-            if (!el) return;
-            const rect = el.getBoundingClientRect();
-            const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-            const snapped = snapTime(Number((pct * totalDuration).toFixed(2)));
-            setTimelineDropTime(Math.max(0, Math.min(totalDuration, snapped)));
-          }}
-          onDragLeave={(e) => {
-            if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
-            setTimelineDropTime(null);
-          }}
-          onDrop={(e) => {
-            let payload: EffectsDragPayload | null = draggingEffect;
-            if (!payload) {
-              const raw = e.dataTransfer.getData(EFFECTS_DRAG_MIME);
-              if (raw) {
-                try {
-                  payload = JSON.parse(raw) as EffectsDragPayload;
-                } catch {
-                  payload = null;
-                }
-              }
-            }
-            if (!payload) return;
-            e.preventDefault();
-            e.stopPropagation();
-            let dropT = timelineDropTime ?? playhead;
-            const el = lanesRef.current;
-            if (el) {
-              const rect = el.getBoundingClientRect();
-              const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-              dropT = Math.max(0, Math.min(totalDuration, snapTime(Number((pct * totalDuration).toFixed(2)))));
-            }
-            setTimelineDropTime(null);
-            onDropEffectOnTimeline(payload, dropT);
-          }}
-          style={{
-            flex: 1,
-            minWidth: 0,
-            overflowX: 'auto',
-            position: 'relative',
-            outline:
-              timelineDropTime != null
-                ? '2px dashed var(--accent)'
-                : draggingEffect
-                  ? '1px dashed color-mix(in srgb, var(--accent) 45%, transparent)'
-                  : 'none',
-            outlineOffset: -2
-          }}
-        >
-          <div
-            ref={lanesRef}
-            style={{
-              width: `${Math.round(zoom * 100)}%`,
-              minWidth: '100%',
-              position: 'relative',
-              background: 'var(--window-bg)'
-            }}
-          >
-            {/* Time Ruler */}
+            {/* Right Interactive Multi-Track Lanes */}
             <div
-              onMouseDown={handleRulerMouseDown}
+              ref={lanesRef}
+              onMouseDown={(e) => startPlayheadScrub(e, { preserveGrabOffset: false })}
+              onDragOver={(e) => {
+                const isEffectDrag =
+                  Boolean(draggingEffect) || e.dataTransfer.types.includes(EFFECTS_DRAG_MIME);
+                if (!isEffectDrag) return;
+                e.preventDefault();
+                e.stopPropagation();
+                e.dataTransfer.dropEffect = 'copy';
+                const el = lanesRef.current;
+                if (!el) return;
+                const rect = el.getBoundingClientRect();
+                const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+                const snapped = snapTime(Number((pct * totalDuration).toFixed(2)));
+                setTimelineDropTime(Math.max(0, Math.min(totalDuration, snapped)));
+              }}
+              onDragLeave={(e) => {
+                if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+                setTimelineDropTime(null);
+              }}
+              onDrop={(e) => {
+                let payload: EffectsDragPayload | null = draggingEffect;
+                if (!payload) {
+                  const raw = e.dataTransfer.getData(EFFECTS_DRAG_MIME);
+                  if (raw) {
+                    try {
+                      payload = JSON.parse(raw) as EffectsDragPayload;
+                    } catch {
+                      payload = null;
+                    }
+                  }
+                }
+                if (!payload) return;
+                e.preventDefault();
+                e.stopPropagation();
+                let dropT = timelineDropTime ?? playhead;
+                const el = lanesRef.current;
+                if (el) {
+                  const rect = el.getBoundingClientRect();
+                  const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+                  dropT = Math.max(0, Math.min(totalDuration, snapTime(Number((pct * totalDuration).toFixed(2)))));
+                }
+                setTimelineDropTime(null);
+                onDropEffectOnTimeline(payload, dropT);
+              }}
               style={{
-                height: 24,
-                borderBottom: '1px solid var(--border)',
-                background: 'var(--surface)',
+                ...lanesWidthStyle,
                 position: 'relative',
-                cursor: 'ew-resize'
+                background: 'var(--window-bg)',
+                display: 'flex',
+                flexDirection: 'column',
+                userSelect: 'none',
+                outline:
+                  timelineDropTime != null
+                    ? '2px dashed var(--accent)'
+                    : draggingEffect
+                      ? '1px dashed color-mix(in srgb, var(--accent) 45%, transparent)'
+                      : 'none',
+                outlineOffset: -2
               }}
             >
-              {rulerTicks.map((tk, i) => (
-                <div
-                  key={i}
-                  style={{
-                    position: 'absolute',
-                    left: `${Math.min(97, tk.pct)}%`,
-                    top: 0,
-                    bottom: 0,
-                    borderLeft: '1px solid var(--border)',
-                    paddingLeft: 4,
-                    display: 'flex',
-                    alignItems: 'center',
-                    fontSize: 10,
-                    color: 'var(--text-tertiary)',
-                    pointerEvents: 'none'
-                  }}
-                  className="mono"
-                >
-                  {clock(tk.time)}
-                </div>
-              ))}
-            </div>
-
-            {/* Visual Effect Layer Lanes */}
-            {visualLayersDesc.map((layer) => {
-              const color = layerAccentColor(layer);
-              const rng = baseItem
-                ? resolveLayerTimeRange(layer, baseItem)
-                : { start: layer.startOffset, end: layer.startOffset + layer.duration, duration: layer.duration, clipped: false, outOfBounds: false, boundSlotName: null };
-              const leftPct = (rng.start / Math.max(0.1, totalDuration)) * 100;
-              const widthPct = rng.outOfBounds
-                ? 0
-                : Math.max(2.5, (rng.duration / Math.max(0.1, totalDuration)) * 100);
-              const isSel = selectedLayerID === layer.id;
-
-              const timingTag =
-                layer.timingMode === 'fullDuration'
-                  ? '全片常驻'
-                  : layer.timingMode === 'fromEnd'
-                    ? `距尾 ${layer.startOffset.toFixed(1)}s`
-                    : layer.timingMode === 'percent'
-                      ? `${Math.round(layer.startOffset)}% 处`
-                      : `${rng.start.toFixed(1)}-${rng.end.toFixed(1)}s`;
+              {/* Visual Effect Track Lanes (grouped by shared trackID) */}
+            {visualTracksDesc.map((track) => {
+              const rowHeight = track.subRowCount * 30;
+              const outOfBoundsClips: EffectsLayer[] = [];
 
               return (
                 <div
-                  key={layer.id}
+                  key={track.trackID}
                   style={{
-                    height: 30,
+                    height: rowHeight,
                     borderBottom: '1px solid var(--border)',
                     position: 'relative'
                   }}
                 >
-                  {rng.outOfBounds ? (
+                  {track.clips.map((layer) => {
+                    const color = layerAccentColor(layer);
+                    const rng = baseItem
+                      ? resolveLayerTimeRange(layer, baseItem)
+                      : {
+                          start: layer.startOffset,
+                          end: layer.startOffset + layer.duration,
+                          duration: layer.duration,
+                          clipped: false,
+                          outOfBounds: false,
+                          boundSlotName: null
+                        };
+                    if (rng.outOfBounds) {
+                      outOfBoundsClips.push(layer);
+                      return null;
+                    }
+                    const leftPct = (rng.start / Math.max(0.1, totalDuration)) * 100;
+                    const widthPct = Math.max(2.0, (rng.duration / Math.max(0.1, totalDuration)) * 100);
+                    const isSel = selectedLayerID === layer.id;
+                    const subRow = track.clipSubRows.get(layer.id) ?? 0;
+
+                    const timingTag =
+                      layer.timingMode === 'fullDuration'
+                        ? '全片常驻'
+                        : layer.timingMode === 'fromEnd'
+                          ? `距尾 ${layer.startOffset.toFixed(1)}s`
+                          : layer.timingMode === 'percent'
+                            ? `${Math.round(layer.startOffset)}% 处`
+                            : `${rng.start.toFixed(1)}-${rng.end.toFixed(1)}s`;
+
+                    return (
+                      <div
+                        key={layer.id}
+                        onMouseDown={(e) => startClipDrag(e, layer, 'move')}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          onSelectLayer(layer.id);
+                          setLayerContextMenu({ x: e.clientX, y: e.clientY, layerID: layer.id });
+                        }}
+                        style={{
+                          position: 'absolute',
+                          left: `${leftPct}%`,
+                          width: `calc(${widthPct}% - 1px)`,
+                          minWidth: 10,
+                          top: subRow * 30 + 3,
+                          height: 24,
+                          borderRadius: 5,
+                          background: `color-mix(in srgb, ${color} 24%, var(--card))`,
+                          border: isSel ? '1.5px solid var(--accent)' : `1px solid ${color}`,
+                          opacity: layer.visible ? 1 : 0.4,
+                          padding: '0 10px 0 10px',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 6,
+                          overflow: 'hidden',
+                          zIndex: isSel ? 4 : 1,
+                          cursor: layer.locked || layer.timingMode === 'fullDuration' ? 'pointer' : 'grab'
+                        }}
+                      >
+                        {/* Left edge trim handle */}
+                        {!layer.locked && (
+                          <div
+                            onMouseDown={(e) => startClipDrag(e, layer, 'resizeLeft')}
+                            title="拖动左边缘调整入画时刻与持续时长"
+                            style={{
+                              position: 'absolute',
+                              left: 0,
+                              top: 0,
+                              bottom: 0,
+                              width: 7,
+                              cursor: 'ew-resize',
+                              background: isSel ? 'var(--accent)' : 'transparent',
+                              opacity: 0.7,
+                              zIndex: 2
+                            }}
+                          />
+                        )}
+
+                        <span className="truncate" style={{ fontSize: 10.5, fontWeight: 500, position: 'relative', zIndex: 1 }}>
+                          {layer.name}
+                          {rng.boundSlotName ? ` · [${rng.boundSlotName}]` : ''}
+                        </span>
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0, position: 'relative', zIndex: 1 }}>
+                          {((layer.enterAnim && layer.enterAnim !== 'none') ||
+                            (layer.exitAnim && layer.exitAnim !== 'none')) && (
+                            <span
+                              style={{
+                                fontSize: 8.5,
+                                fontWeight: 600,
+                                padding: '0 3px',
+                                borderRadius: 3,
+                                background: 'rgba(168, 85, 247, 0.25)',
+                                color: '#D8B4FE'
+                              }}
+                            >
+                              动效
+                            </span>
+                          )}
+                          {isLayerSpeedAdjustable(layer) &&
+                            Math.abs(normalizePlaybackRate(layer.playbackRate) - 1) > 0.005 && (
+                              <span
+                                className="mono"
+                                style={{
+                                  fontSize: 9,
+                                  fontWeight: 700,
+                                  padding: '0 4px',
+                                  borderRadius: 3,
+                                  background: 'color-mix(in srgb, var(--accent) 22%, transparent)',
+                                  color: 'var(--accent)'
+                                }}
+                              >
+                                {formatPlaybackRate(layer.playbackRate)}
+                              </span>
+                            )}
+                          <span className="mono" style={{ fontSize: 9.5, color: 'var(--text-secondary)' }}>
+                            {timingTag}
+                          </span>
+                        </span>
+
+                        {/* Keyframe diamond markers */}
+                        {layer.keyframes &&
+                          layer.keyframes.length > 0 &&
+                          sortLayerKeyframes(layer.keyframes).map((kf) => {
+                            const kfPct = Math.max(
+                              2,
+                              Math.min(98, (kf.time / Math.max(0.1, rng.duration)) * 100)
+                            );
+                            return (
+                              <button
+                                key={kf.id}
+                                type="button"
+                                title={`关键帧 @ ${clock(rng.start + kf.time)}（点击跳转）`}
+                                onMouseDown={(ev) => {
+                                  ev.stopPropagation();
+                                }}
+                                onClick={(ev) => {
+                                  ev.stopPropagation();
+                                  onSelectLayer(layer.id);
+                                  onSeek(Number((rng.start + kf.time).toFixed(2)));
+                                }}
+                                style={{
+                                  position: 'absolute',
+                                  left: `${kfPct}%`,
+                                  bottom: 2,
+                                  width: 7,
+                                  height: 7,
+                                  transform: 'translateX(-50%) rotate(45deg)',
+                                  background: '#FBBF24',
+                                  border: '1px solid #0B1220',
+                                  borderRadius: 1,
+                                  zIndex: 3,
+                                  padding: 0
+                                }}
+                              />
+                            );
+                          })}
+
+                        {/* Right edge resize handle */}
+                        {!layer.locked && (
+                          <div
+                            onMouseDown={(e) => startClipDrag(e, layer, 'resizeRight')}
+                            title="拖动右边缘调整持续时长"
+                            style={{
+                              position: 'absolute',
+                              right: 0,
+                              top: 0,
+                              bottom: 0,
+                              width: 7,
+                              cursor: 'ew-resize',
+                              background: isSel ? 'var(--accent)' : 'transparent',
+                              opacity: 0.7,
+                              zIndex: 2
+                            }}
+                          />
+                        )}
+                      </div>
+                    );
+                  })}
+
+                  {outOfBoundsClips.length > 0 && (
                     <div
-                      onClick={() => onSelectLayer(layer.id)}
                       style={{
                         position: 'absolute',
                         right: 6,
-                        top: 5,
-                        fontSize: 10,
-                        color: 'var(--danger)',
-                        cursor: 'pointer'
-                      }}
-                    >
-                      超出本视频时长（未触发）
-                    </div>
-                  ) : (
-                    <div
-                      onMouseDown={(e) => startClipDrag(e, layer, 'move')}
-                      onContextMenu={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        onSelectLayer(layer.id);
-                        setLayerContextMenu({ x: e.clientX, y: e.clientY, layerID: layer.id });
-                      }}
-                      style={{
-                        position: 'absolute',
-                        left: `${leftPct}%`,
-                        width: `${widthPct}%`,
-                        top: 3,
-                        bottom: 3,
-                        borderRadius: 5,
-                        background: `color-mix(in srgb, ${color} 24%, var(--card))`,
-                        border: isSel ? '1.5px solid var(--accent)' : `1px solid ${color}`,
-                        opacity: layer.visible ? 1 : 0.4,
-                        padding: '0 10px 0 10px',
+                        top: 4,
                         display: 'flex',
                         alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 6,
-                        overflow: 'hidden',
-                        cursor: layer.locked || layer.timingMode === 'fullDuration' ? 'pointer' : 'grab'
+                        gap: 4,
+                        zIndex: 5
                       }}
                     >
-                      {/* Left edge trim handle */}
-                      {!layer.locked && (
-                        <div
-                          onMouseDown={(e) => startClipDrag(e, layer, 'resizeLeft')}
-                          title="拖动左边缘调整入画时刻与持续时长"
+                      {outOfBoundsClips.map((oobLayer) => (
+                        <button
+                          key={oobLayer.id}
+                          type="button"
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onClick={() => onSelectLayer(oobLayer.id)}
+                          title={`「${oobLayer.name}」超出本视频时长（未触发，点击选中调整或删除）`}
                           style={{
-                            position: 'absolute',
-                            left: 0,
-                            top: 0,
-                            bottom: 0,
-                            width: 7,
-                            cursor: 'ew-resize',
-                            background: isSel ? 'var(--accent)' : 'transparent',
-                            opacity: 0.7,
-                            zIndex: 2
+                            fontSize: 9.5,
+                            padding: '1px 6px',
+                            borderRadius: 999,
+                            border:
+                              selectedLayerID === oobLayer.id
+                                ? '1px solid var(--accent)'
+                                : '1px solid var(--danger)',
+                            background: 'color-mix(in srgb, var(--danger) 15%, var(--card))',
+                            color: 'var(--danger)',
+                            cursor: 'pointer'
                           }}
-                        />
-                      )}
-
-                      <span className="truncate" style={{ fontSize: 10.5, fontWeight: 500, position: 'relative', zIndex: 1 }}>
-                        {layer.name}
-                        {rng.boundSlotName ? ` · [${rng.boundSlotName}]` : ''}
-                      </span>
-                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0, position: 'relative', zIndex: 1 }}>
-                        {((layer.enterAnim && layer.enterAnim !== 'none') ||
-                          (layer.exitAnim && layer.exitAnim !== 'none')) && (
-                          <span
-                            style={{
-                              fontSize: 8.5,
-                              fontWeight: 600,
-                              padding: '0 3px',
-                              borderRadius: 3,
-                              background: 'rgba(168, 85, 247, 0.25)',
-                              color: '#D8B4FE'
-                            }}
-                          >
-                            动效
-                          </span>
-                        )}
-                        {isLayerSpeedAdjustable(layer) &&
-                          Math.abs(normalizePlaybackRate(layer.playbackRate) - 1) > 0.005 && (
-                            <span
-                              className="mono"
-                              style={{
-                                fontSize: 9,
-                                fontWeight: 700,
-                                padding: '0 4px',
-                                borderRadius: 3,
-                                background: 'color-mix(in srgb, var(--accent) 22%, transparent)',
-                                color: 'var(--accent)'
-                              }}
-                            >
-                              {formatPlaybackRate(layer.playbackRate)}
-                            </span>
-                          )}
-                        <span className="mono" style={{ fontSize: 9.5, color: 'var(--text-secondary)' }}>
-                          {timingTag}
-                        </span>
-                      </span>
-
-                      {/* Keyframe diamond markers */}
-                      {layer.keyframes &&
-                        layer.keyframes.length > 0 &&
-                        sortLayerKeyframes(layer.keyframes).map((kf) => {
-                          const kfPct = Math.max(
-                            2,
-                            Math.min(98, (kf.time / Math.max(0.1, rng.duration)) * 100)
-                          );
-                          return (
-                            <button
-                              key={kf.id}
-                              type="button"
-                              title={`关键帧 @ ${clock(rng.start + kf.time)}（点击跳转）`}
-                              onMouseDown={(ev) => {
-                                ev.stopPropagation();
-                              }}
-                              onClick={(ev) => {
-                                ev.stopPropagation();
-                                onSelectLayer(layer.id);
-                                onSeek(Number((rng.start + kf.time).toFixed(2)));
-                              }}
-                              style={{
-                                position: 'absolute',
-                                left: `${kfPct}%`,
-                                bottom: 2,
-                                width: 7,
-                                height: 7,
-                                transform: 'translateX(-50%) rotate(45deg)',
-                                background: '#FBBF24',
-                                border: '1px solid #0B1220',
-                                borderRadius: 1,
-                                zIndex: 3,
-                                padding: 0
-                              }}
-                            />
-                          );
-                        })}
-
-                      {/* Right edge resize handle */}
-                      {!layer.locked && (
-                        <div
-                          onMouseDown={(e) => startClipDrag(e, layer, 'resizeRight')}
-                          title="拖动右边缘调整持续时长"
-                          style={{
-                            position: 'absolute',
-                            right: 0,
-                            top: 0,
-                            bottom: 0,
-                            width: 7,
-                            cursor: 'ew-resize',
-                            background: isSel ? 'var(--accent)' : 'transparent',
-                            opacity: 0.7,
-                            zIndex: 2
-                          }}
-                        />
-                      )}
+                        >
+                          {track.clips.length === 1 ? '超出本视频时长（未触发）' : `${oobLayer.name} (超范围)`}
+                        </button>
+                      ))}
                     </div>
                   )}
                 </div>
               );
             })}
+
+            {/* Subtitle Track Lane */}
+            <div
+              style={{
+                height: 30,
+                borderBottom: '1px solid var(--border)',
+                background:
+                  subtitleConfig?.workMode === 'patchSelected'
+                    ? 'rgba(147, 51, 234, 0.04)'
+                    : 'transparent',
+                position: 'relative',
+                opacity: subtitleConfig?.enabled === false ? 0.45 : 1
+              }}
+            >
+              {subtitleCues.length === 0 ? (
+                <div
+                  style={{
+                    position: 'absolute',
+                    inset: 0,
+                    display: 'flex',
+                    alignItems: 'center',
+                    paddingLeft: 10,
+                    fontSize: 10,
+                    color: 'var(--text-tertiary)',
+                    pointerEvents: 'none'
+                  }}
+                >
+                  字幕轨为空 · 可在左侧「字幕」页点击 AI 识别 / 导入 SRT，或点上方「+加字幕 / +遮盖改字」
+                </div>
+              ) : (
+                subtitleCues.map((cue) => {
+                  const effStart =
+                    cueDragPreview && cueDragPreview.cueID === cue.id
+                      ? cueDragPreview.start
+                      : cue.start;
+                  const effEnd =
+                    cueDragPreview && cueDragPreview.cueID === cue.id
+                      ? cueDragPreview.end
+                      : cue.end;
+                  const dur = Math.max(0.12, effEnd - effStart);
+                  const lp = (effStart / Math.max(0.1, totalDuration)) * 100;
+                  const wp = Math.max(1.8, (dur / Math.max(0.1, totalDuration)) * 100);
+                  const isSel = selectedSubtitleCueID === cue.id;
+                  const isPatched = cue.enabled && cue.coverOriginal;
+                  const accent = isPatched ? '#A855F7' : '#06B6D4';
+
+                  return (
+                    <div
+                      key={cue.id}
+                      onMouseDown={(e) => startSubtitleCueDrag(e, cue, 'move')}
+                      title={`${clock(effStart)}–${clock(effEnd)} ${cue.text || '（空白遮盖擦除）'}${
+                        !cue.enabled ? ' [保持原视频不变，点击可改这句]' : ''
+                      }`}
+                      style={{
+                        position: 'absolute',
+                        left: `${lp}%`,
+                        width: `${wp}%`,
+                        top: 3,
+                        bottom: 3,
+                        borderRadius: 5,
+                        padding: '0 8px',
+                        background: cue.enabled
+                          ? `color-mix(in srgb, ${accent} 24%, var(--card))`
+                          : 'color-mix(in srgb, var(--surface) 75%, transparent)',
+                        border: isSel
+                          ? `1.5px solid ${isPatched ? '#C084FC' : 'var(--accent)'}`
+                          : cue.enabled
+                            ? `1px solid ${accent}`
+                            : '1px dashed var(--border)',
+                        opacity: cue.enabled ? 1 : 0.62,
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 4,
+                        cursor: 'grab',
+                        overflow: 'hidden'
+                      }}
+                    >
+                      <div
+                        onMouseDown={(e) => startSubtitleCueDrag(e, cue, 'resizeLeft')}
+                        title="拖动左边缘调整字幕出现时刻"
+                        style={{
+                          position: 'absolute',
+                          left: 0,
+                          top: 0,
+                          bottom: 0,
+                          width: 6,
+                          cursor: 'ew-resize',
+                          background: isSel ? accent : 'transparent',
+                          opacity: 0.75,
+                          zIndex: 2
+                        }}
+                      />
+                      {isPatched && (
+                        <span
+                          style={{
+                            fontSize: 8.5,
+                            fontWeight: 700,
+                            padding: '0 3px',
+                            borderRadius: 3,
+                            background: 'rgba(168, 85, 247, 0.3)',
+                            color: '#E9D5FF',
+                            flexShrink: 0
+                          }}
+                        >
+                          改
+                        </span>
+                      )}
+                      <span
+                        className="truncate"
+                        style={{
+                          fontSize: 10,
+                          fontWeight: cue.enabled ? 600 : 400,
+                          color: cue.enabled ? 'var(--text-primary)' : 'var(--text-tertiary)'
+                        }}
+                      >
+                        {cue.text.trim() || (cue.coverOriginal ? '[擦除原字幕]' : '空字幕')}
+                      </span>
+                      <div
+                        onMouseDown={(e) => startSubtitleCueDrag(e, cue, 'resizeRight')}
+                        title="拖动右边缘调整字幕结束时刻"
+                        style={{
+                          position: 'absolute',
+                          right: 0,
+                          top: 0,
+                          bottom: 0,
+                          width: 6,
+                          cursor: 'ew-resize',
+                          background: isSel ? accent : 'transparent',
+                          opacity: 0.75,
+                          zIndex: 2
+                        }}
+                      />
+                    </div>
+                  );
+                })
+              )}
+            </div>
 
             {/* Main Video Track Lane */}
             <div
@@ -1177,13 +2256,22 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
 
               {baseItem &&
                 (() => {
+                  const displaySegments = segments.map((seg, i) =>
+                    segDragPreview && segDragPreview.idx === i
+                      ? { ...seg, start: segDragPreview.start, end: segDragPreview.end }
+                      : seg
+                  );
+                  const displayTotal = Math.max(
+                    0.1,
+                    displaySegments.reduce((sum, s) => sum + segmentEffectiveDuration(s), 0)
+                  );
                   let acc = 0;
                   const rawDur = Math.max(0.1, baseItem.duration);
-                  return segments.map((seg, idx) => {
+                  return displaySegments.map((seg, idx) => {
                     const segRate = normalizePlaybackRate(seg.playbackRate);
                     const effLen = segmentEffectiveDuration(seg);
-                    const lp = (acc / Math.max(0.1, totalDuration)) * 100;
-                    const wp = (effLen / Math.max(0.1, totalDuration)) * 100;
+                    const lp = (acc / displayTotal) * 100;
+                    const wp = (effLen / displayTotal) * 100;
                     acc += effLen;
                     const isSel = idx === selectedSegmentIdx;
 
@@ -1210,10 +2298,12 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                       ev.preventDefault();
                       const el = lanesRef.current;
                       if (!el || !baseItem) return;
+                      activeDragCleanupRef.current?.();
                       const rect = el.getBoundingClientRect();
                       const startX = ev.clientX;
-                      const origS = seg.start;
-                      const origE = seg.end;
+                      const origSeg = segments[idx] ?? seg;
+                      const origS = origSeg.start;
+                      const origE = origSeg.end;
                       let nextS = origS;
                       let nextE = origE;
                       const onMove = (mv: MouseEvent) => {
@@ -1228,22 +2318,37 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                             Math.max(origS + 0.25, Math.min(baseItem.duration, origE + dt)).toFixed(2)
                           );
                         }
+                        setSegDragPreview({ idx, start: nextS, end: nextE });
                       };
-                      const onUp = () => {
+                      const cleanup = () => {
                         window.removeEventListener('mousemove', onMove);
                         window.removeEventListener('mouseup', onUp);
+                        window.removeEventListener('blur', onUp);
+                        if (activeDragCleanupRef.current === cleanup) activeDragCleanupRef.current = null;
+                        setSegDragPreview(null);
+                      };
+                      const onUp = () => {
+                        cleanup();
                         if (Math.abs(nextS - origS) > 0.04 || Math.abs(nextE - origE) > 0.04) {
                           onTrimMainSegment(idx, nextS, nextE);
                         }
                       };
+                      activeDragCleanupRef.current = cleanup;
                       window.addEventListener('mousemove', onMove);
                       window.addEventListener('mouseup', onUp);
+                      window.addEventListener('blur', onUp);
                     };
 
                     return (
                       <div
                         key={seg.id}
-                        onClick={() => onSelectSegment(idx)}
+                        onMouseDown={(e) => {
+                          if (e.button !== 0) return;
+                          e.stopPropagation();
+                          onSelectSegment(idx);
+                          startPlayheadScrub(e, { preserveGrabOffset: false });
+                        }}
+                        title={`段 ${idx + 1}（${clock(seg.start)}~${clock(seg.end)}）· 点击或左右拖动定位红线，拖动左右边缘裁剪`}
                         style={{
                           position: 'absolute',
                           left: `${lp}%`,
@@ -1260,7 +2365,7 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                           alignItems: 'center',
                           justifyContent: 'space-between',
                           gap: 6,
-                          cursor: 'pointer',
+                          cursor: isScrubbing ? 'grabbing' : 'pointer',
                           overflow: 'hidden'
                         }}
                       >
@@ -1337,122 +2442,207 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                 position: 'relative'
               }}
             >
-              {audioLayers.map((aLayer) => {
-                const rng = baseItem
-                  ? resolveLayerTimeRange(aLayer, baseItem)
-                  : { start: aLayer.startOffset, end: aLayer.startOffset + aLayer.duration, duration: aLayer.duration, outOfBounds: false };
-                if (rng.outOfBounds) return null;
-                const lp = (rng.start / Math.max(0.1, totalDuration)) * 100;
-                const wp = Math.max(3, (rng.duration / Math.max(0.1, totalDuration)) * 100);
-                const isSel = selectedLayerID === aLayer.id;
-                const audioRate = normalizePlaybackRate(aLayer.playbackRate);
-                const wfKey =
-                  aLayer.audioPath?.trim() ||
-                  `builtin:${aLayer.builtinSoundPack ?? '清脆金币收银风'}:${aLayer.builtinSFXSlot ?? '到账提示音'}`;
-                const sfxPeaks = audioWaveforms[wfKey] ?? [];
-                return (
-                  <div
-                    key={aLayer.id}
-                    onMouseDown={(e) => startClipDrag(e, aLayer, 'move')}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      onSelectLayer(aLayer.id);
-                      setLayerContextMenu({ x: e.clientX, y: e.clientY, layerID: aLayer.id });
-                    }}
-                    style={{
-                      position: 'absolute',
-                      left: `${lp}%`,
-                      width: `${wp}%`,
-                      top: 3,
-                      bottom: 3,
-                      borderRadius: 5,
-                      padding: '0 8px 0 9px',
-                      background: 'color-mix(in srgb, #EC4899 22%, var(--card))',
-                      border: isSel ? '1.5px solid var(--accent)' : '1px solid #EC4899',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 4,
-                      cursor: 'grab',
-                      overflow: 'hidden'
-                    }}
-                  >
-                    <WaveformStrip peaks={sfxPeaks} color="#F472B6" opacity={0.34} />
-                    {!aLayer.locked && (
-                      <div
-                        onMouseDown={(e) => startClipDrag(e, aLayer, 'resizeLeft')}
-                        title="拖动左边缘调整入画时刻与持续时长"
-                        style={{
-                          position: 'absolute',
-                          left: 0,
-                          top: 0,
-                          bottom: 0,
-                          width: 6,
-                          cursor: 'ew-resize',
-                          background: isSel ? 'var(--accent)' : 'transparent',
-                          opacity: 0.7,
-                          zIndex: 2
-                        }}
-                      />
-                    )}
-                    <span className="truncate" style={{ fontSize: 10.5, fontWeight: 500, position: 'relative', zIndex: 1 }}>
-                      {aLayer.name}
-                    </span>
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3, flexShrink: 0, position: 'relative', zIndex: 1 }}>
-                      {Math.abs(audioRate - 1) > 0.005 && (
-                        <span
-                          className="mono"
-                          style={{
-                            fontSize: 9,
-                            fontWeight: 700,
-                            padding: '0 3px',
-                            borderRadius: 3,
-                            background: 'color-mix(in srgb, var(--accent) 22%, transparent)',
-                            color: 'var(--accent)'
-                          }}
-                        >
-                          {formatPlaybackRate(audioRate)}
-                        </span>
-                      )}
-                      <button
-                        title={`复制此音效（${shortcutPrefix}C）`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onCopyLayer(aLayer.id);
-                        }}
-                        style={{ color: 'var(--text-secondary)', flexShrink: 0 }}
-                      >
-                        <Copy size={9.5} />
-                      </button>
-                      <button
-                        title="删除此音效"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onDeleteLayer(aLayer.id);
-                        }}
-                        style={{ color: 'var(--text-secondary)', flexShrink: 0 }}
-                      >
-                        <Trash2 size={10} />
-                      </button>
-                    </span>
+              {(() => {
+                const outOfBoundsAudio: EffectsLayer[] = [];
+                const renderedAudio = audioLayers.map((aLayer) => {
+                  const rng = baseItem
+                    ? resolveLayerTimeRange(aLayer, baseItem)
+                    : { start: aLayer.startOffset, end: aLayer.startOffset + aLayer.duration, duration: aLayer.duration, outOfBounds: false };
+                  if (rng.outOfBounds) {
+                    outOfBoundsAudio.push(aLayer);
+                    return null;
+                  }
+                  const lp = (rng.start / Math.max(0.1, totalDuration)) * 100;
+                  const wp = Math.max(3, (rng.duration / Math.max(0.1, totalDuration)) * 100);
+                  const isSel = selectedLayerID === aLayer.id;
+                  const audioRate = normalizePlaybackRate(aLayer.playbackRate);
+                  const wfKey =
+                    aLayer.audioPath?.trim() ||
+                    `builtin:${aLayer.builtinSoundPack ?? '清脆金币收银风'}:${aLayer.builtinSFXSlot ?? '到账提示音'}`;
+                  const sfxPeaks = audioWaveforms[wfKey] ?? [];
+                  return (
                     <div
-                      onMouseDown={(e) => startClipDrag(e, aLayer, 'resizeRight')}
-                      title="拖动右边缘调整持续时长"
+                      key={aLayer.id}
+                      onMouseDown={(e) => startClipDrag(e, aLayer, 'move')}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        onSelectLayer(aLayer.id);
+                        setLayerContextMenu({ x: e.clientX, y: e.clientY, layerID: aLayer.id });
+                      }}
                       style={{
                         position: 'absolute',
-                        right: 0,
-                        top: 0,
-                        bottom: 0,
-                        width: 6,
-                        cursor: 'ew-resize',
-                        zIndex: 2
+                        left: `${lp}%`,
+                        width: `${wp}%`,
+                        top: 3,
+                        bottom: 3,
+                        borderRadius: 5,
+                        padding: '0 8px 0 9px',
+                        background: 'color-mix(in srgb, #EC4899 22%, var(--card))',
+                        border: isSel ? '1.5px solid var(--accent)' : '1px solid #EC4899',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 4,
+                        cursor: aLayer.locked || aLayer.timingMode === 'fullDuration' ? 'pointer' : 'grab',
+                        overflow: 'hidden'
                       }}
-                    />
-                  </div>
+                    >
+                      <WaveformStrip peaks={sfxPeaks} color="#F472B6" opacity={0.34} />
+                      {!aLayer.locked && (
+                        <div
+                          onMouseDown={(e) => startClipDrag(e, aLayer, 'resizeLeft')}
+                          title="拖动左边缘调整入画时刻与持续时长"
+                          style={{
+                            position: 'absolute',
+                            left: 0,
+                            top: 0,
+                            bottom: 0,
+                            width: 6,
+                            cursor: 'ew-resize',
+                            background: isSel ? 'var(--accent)' : 'transparent',
+                            opacity: 0.7,
+                            zIndex: 2
+                          }}
+                        />
+                      )}
+                      <span className="truncate" style={{ fontSize: 10.5, fontWeight: 500, position: 'relative', zIndex: 1 }}>
+                        {aLayer.name}
+                      </span>
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3, flexShrink: 0, position: 'relative', zIndex: 1 }}>
+                        {Math.abs(audioRate - 1) > 0.005 && (
+                          <span
+                            className="mono"
+                            style={{
+                              fontSize: 9,
+                              fontWeight: 700,
+                              padding: '0 3px',
+                              borderRadius: 3,
+                              background: 'color-mix(in srgb, var(--accent) 22%, transparent)',
+                              color: 'var(--accent)'
+                            }}
+                          >
+                            {formatPlaybackRate(audioRate)}
+                          </span>
+                        )}
+                        <button
+                          title={`复制此音效（${shortcutPrefix}C）`}
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onCopyLayer(aLayer.id);
+                          }}
+                          style={{ color: 'var(--text-secondary)', flexShrink: 0 }}
+                        >
+                          <Copy size={9.5} />
+                        </button>
+                        <button
+                          title="删除此音效"
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onDeleteLayer(aLayer.id);
+                          }}
+                          style={{ color: 'var(--text-secondary)', flexShrink: 0 }}
+                        >
+                          <Trash2 size={10} />
+                        </button>
+                      </span>
+                      {!aLayer.locked && (
+                        <div
+                          onMouseDown={(e) => startClipDrag(e, aLayer, 'resizeRight')}
+                          title="拖动右边缘调整持续时长"
+                          style={{
+                            position: 'absolute',
+                            right: 0,
+                            top: 0,
+                            bottom: 0,
+                            width: 6,
+                            cursor: 'ew-resize',
+                            zIndex: 2
+                          }}
+                        />
+                      )}
+                    </div>
+                  );
+                });
+                return (
+                  <>
+                    {renderedAudio}
+                    {outOfBoundsAudio.length > 0 && (
+                      <div
+                        style={{
+                          position: 'absolute',
+                          right: 6,
+                          top: 4,
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 4,
+                          zIndex: 4
+                        }}
+                      >
+                        {outOfBoundsAudio.map((aLayer) => (
+                          <button
+                            key={aLayer.id}
+                            type="button"
+                            onMouseDown={(e) => e.stopPropagation()}
+                            onClick={() => onSelectLayer(aLayer.id)}
+                            title={`音效「${aLayer.name}」超出当前视频时长（点击选中调整入画时间或删除）`}
+                            style={{
+                              fontSize: 9.5,
+                              padding: '1px 6px',
+                              borderRadius: 999,
+                              border:
+                                selectedLayerID === aLayer.id
+                                  ? '1px solid var(--accent)'
+                                  : '1px solid var(--danger)',
+                              background: 'color-mix(in srgb, var(--danger) 15%, var(--card))',
+                              color: 'var(--danger)',
+                              cursor: 'pointer'
+                            }}
+                          >
+                            {aLayer.name} (超范围)
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </>
                 );
-              })}
+              })()}
             </div>
+
+            {/* Ruler Hover Reference Guide Line */}
+            {rulerHoverPct != null && !playheadHover && (
+              <div
+                style={{
+                  position: 'absolute',
+                  left: `${rulerHoverPct}%`,
+                  top: 0,
+                  bottom: 0,
+                  width: 1,
+                  borderLeft: '1px dashed color-mix(in srgb, var(--text-secondary) 40%, transparent)',
+                  pointerEvents: 'none',
+                  zIndex: 9
+                }}
+              />
+            )}
+
+            {/* Magnetic Snap Alignment Guide Line while Scrubbing */}
+            {snapGuidePct != null && (
+              <div
+                style={{
+                  position: 'absolute',
+                  left: `${snapGuidePct}%`,
+                  top: 0,
+                  bottom: 0,
+                  width: 1,
+                  borderLeft: '1px dashed var(--accent)',
+                  boxShadow: '0 0 6px color-mix(in srgb, var(--accent) 65%, transparent)',
+                  pointerEvents: 'none',
+                  zIndex: 11
+                }}
+              />
+            )}
 
             {/* Drag-and-Drop Vertical Time Insertion Indicator */}
             {timelineDropTime != null && (
@@ -1465,7 +2655,7 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                   width: 2,
                   background: 'var(--accent)',
                   pointerEvents: 'none',
-                  zIndex: 12
+                  zIndex: 14
                 }}
               >
                 <div
@@ -1488,28 +2678,42 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
               </div>
             )}
 
-            {/* Playhead Needle */}
+            {/* Full-Height Draggable Playhead Needle */}
             <div
+              onMouseDown={(e) => {
+                e.stopPropagation();
+                startPlayheadScrub(e, { preserveGrabOffset: true });
+              }}
+              onMouseEnter={() => setPlayheadHover(true)}
+              onMouseLeave={() => setPlayheadHover(false)}
+              title="按住红线左右拖动调节画面进度（按住 Alt 临时关闭磁吸）"
               style={{
                 position: 'absolute',
                 left: `${playheadPct}%`,
                 top: 0,
                 bottom: 0,
-                width: 1.5,
-                background: 'var(--danger)',
-                pointerEvents: 'none',
-                zIndex: 10
+                width: 11,
+                transform: 'translateX(-50%)',
+                cursor: isScrubbing ? 'grabbing' : 'ew-resize',
+                zIndex: 12,
+                display: 'flex',
+                justifyContent: 'center'
               }}
             >
               <div
                 style={{
-                  width: 9,
-                  height: 8,
-                  marginLeft: -4,
+                  width: isScrubbing || playheadHover ? 2 : 1.5,
+                  height: '100%',
                   background: 'var(--danger)',
-                  borderRadius: '0 0 3px 3px'
+                  boxShadow:
+                    isScrubbing || playheadHover
+                      ? '0 0 8px color-mix(in srgb, var(--danger) 75%, transparent)'
+                      : 'none',
+                  pointerEvents: 'none',
+                  transition: 'width 80ms ease'
                 }}
               />
+            </div>
             </div>
           </div>
         </div>
@@ -1520,13 +2724,18 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
         (() => {
           const ctxLayer = visibleOnThisVideo.find((l) => l.id === layerContextMenu.layerID);
           if (!ctxLayer) return null;
+          const ctxTrack =
+            ctxLayer.kind !== 'audio'
+              ? visualTracksDesc.find((t) => t.trackID === getLayerTrackID(ctxLayer)) ?? null
+              : null;
+          const ctxIsMultiTrack = Boolean(ctxTrack && ctxTrack.clips.length > 1);
           const menuX = Math.min(
             layerContextMenu.x,
-            (typeof window !== 'undefined' ? window.innerWidth : 1280) - 196
+            (typeof window !== 'undefined' ? window.innerWidth : 1280) - 208
           );
           const menuY = Math.min(
             layerContextMenu.y,
-            (typeof window !== 'undefined' ? window.innerHeight : 800) - 210
+            (typeof window !== 'undefined' ? window.innerHeight : 800) - 270
           );
           const menuBtnStyle: React.CSSProperties = {
             width: '100%',
@@ -1548,7 +2757,7 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                 left: Math.max(8, menuX),
                 top: Math.max(8, menuY),
                 zIndex: 1800,
-                width: 188,
+                width: 200,
                 padding: 5,
                 borderRadius: 8,
                 background: 'var(--surface)',
@@ -1581,7 +2790,7 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
               >
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                   <Copy size={11} />
-                  复制此轨道
+                  复制此特效
                 </span>
                 <span style={{ fontSize: 10, color: 'var(--text-tertiary)' }}>{shortcutPrefix}C</span>
               </button>
@@ -1599,7 +2808,7 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
               >
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                   <ClipboardPaste size={11} />
-                  粘贴到播放头
+                  同轨粘贴到播放头
                 </span>
                 <span style={{ fontSize: 10, color: 'var(--text-tertiary)' }}>{shortcutPrefix}V</span>
               </button>
@@ -1613,10 +2822,25 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
               >
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                   <CopyPlus size={11} />
-                  创建原位副本
+                  同轨创建副本
                 </span>
                 <span style={{ fontSize: 10, color: 'var(--text-tertiary)' }}>{shortcutPrefix}D</span>
               </button>
+              {ctxLayer.kind !== 'audio' && onDuplicateLayerNewTrack && (
+                <button
+                  className="dc-btn dc-btn-xs"
+                  style={menuBtnStyle}
+                  onClick={() => {
+                    onDuplicateLayerNewTrack(ctxLayer.id);
+                    setLayerContextMenu(null);
+                  }}
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <Layers size={11} />
+                    新轨原位叠加副本
+                  </span>
+                </button>
+              )}
               <button
                 className="dc-btn dc-btn-xs"
                 disabled={!baseItem || ctxLayer.locked}
@@ -1635,6 +2859,21 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                 </span>
                 <span style={{ fontSize: 10, color: 'var(--text-tertiary)' }}>S</span>
               </button>
+              {ctxIsMultiTrack && onDetachLayerToNewTrack && (
+                <button
+                  className="dc-btn dc-btn-xs"
+                  style={menuBtnStyle}
+                  onClick={() => {
+                    onDetachLayerToNewTrack(ctxLayer.id);
+                    setLayerContextMenu(null);
+                  }}
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <Layers size={11} />
+                    独立为新轨道
+                  </span>
+                </button>
+              )}
               <button
                 className="dc-btn dc-btn-xs"
                 style={menuBtnStyle}
@@ -1645,7 +2884,7 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
               >
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                   {ctxLayer.locked ? <Unlock size={11} /> : <Lock size={11} />}
-                  {ctxLayer.locked ? '解锁轨道' : '锁定轨道'}
+                  {ctxLayer.locked ? '解锁此片段' : '锁定此片段'}
                 </span>
               </button>
               <button
@@ -1658,7 +2897,7 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
               >
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                   <Trash2 size={11} />
-                  删除轨道
+                  {ctxIsMultiTrack ? '删除此片段' : '删除轨道'}
                 </span>
               </button>
             </div>

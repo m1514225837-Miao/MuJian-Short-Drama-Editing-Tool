@@ -5,7 +5,11 @@ import { Readable } from 'node:stream';
 import { app, BrowserWindow, dialog, Menu, ipcMain, nativeTheme, protocol } from 'electron';
 import { toMediaURL } from '../shared/theme';
 import type { EffectsFrameStreamProvider } from './effects-export';
-import type { EffectsLayerPNGRenderer } from './effects-v2-export';
+import type {
+  EffectsLayerPNGRenderer,
+  EffectsSubtitlePNGRenderer
+} from './effects-v2-export';
+import { getCrashLogsFolder, resolveAppIconPath } from './paths';
 import { StudioController } from './studio-controller';
 
 // Must be called before app.whenReady()
@@ -17,13 +21,37 @@ protocol.registerSchemesAsPrivileged([
       secure: true,
       supportFetchAPI: true,
       stream: true,
-      corsEnabled: true,
-      bypassCSP: true
+      corsEnabled: true
     }
   }
 ]);
 
 app.commandLine.appendSwitch('enable-blink-features', 'AudioVideoTracks');
+
+const ALLOWED_PROTOCOL_EXTS = new Set([
+  'mp4',
+  'm4v',
+  'mov',
+  'webm',
+  'mkv',
+  'avi',
+  'png',
+  'jpg',
+  'jpeg',
+  'webp',
+  'gif',
+  'heic',
+  'svg',
+  'wav',
+  'mp3',
+  'm4a',
+  'aac',
+  'flac',
+  'ttf',
+  'otf',
+  'woff',
+  'woff2'
+]);
 
 function mimeTypeForPath(filePath: string): string {
   const ext = path.extname(filePath).slice(1).toLowerCase();
@@ -35,6 +63,10 @@ function mimeTypeForPath(filePath: string): string {
       return 'video/quicktime';
     case 'webm':
       return 'video/webm';
+    case 'mkv':
+      return 'video/x-matroska';
+    case 'avi':
+      return 'video/x-msvideo';
     case 'png':
       return 'image/png';
     case 'jpg':
@@ -46,6 +78,8 @@ function mimeTypeForPath(filePath: string): string {
       return 'image/gif';
     case 'heic':
       return 'image/heic';
+    case 'svg':
+      return 'image/svg+xml';
     case 'wav':
       return 'audio/wav';
     case 'mp3':
@@ -68,16 +102,36 @@ function mimeTypeForPath(filePath: string): string {
   }
 }
 
-const MEDIA_CORS_HEADERS: Record<string, string> = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
-  'Access-Control-Allow-Headers': 'Range',
-  'Access-Control-Expose-Headers': 'Content-Range, Content-Length, Accept-Ranges',
-  'Cross-Origin-Resource-Policy': 'cross-origin'
-};
+const DEV_RENDERER_ORIGIN = (() => {
+  if (!process.env.ELECTRON_RENDERER_URL) return '';
+  try {
+    return new URL(process.env.ELECTRON_RENDERER_URL).origin;
+  } catch {
+    return '';
+  }
+})();
+
+function buildMediaHeaders(request: Request): Record<string, string> {
+  const origin = request.headers.get('origin');
+  const allowOrigin =
+    origin === 'null' || (DEV_RENDERER_ORIGIN && origin === DEV_RENDERER_ORIGIN) ? origin : null;
+  return {
+    ...(allowOrigin
+      ? {
+          'Access-Control-Allow-Origin': allowOrigin,
+          Vary: 'Origin'
+        }
+      : {}),
+    'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+    'Access-Control-Allow-Headers': 'Range',
+    'Access-Control-Expose-Headers': 'Content-Range, Content-Length, Accept-Ranges',
+    'Cross-Origin-Resource-Policy': 'cross-origin',
+    'X-Content-Type-Options': 'nosniff'
+  };
+}
 
 function getCrashLogPath(): string {
-  return path.join(app.getPath('userData'), 'logs', 'crash.log');
+  return path.join(getCrashLogsFolder(), 'crash.log');
 }
 
 function appendCrashLog(tag: string, details: string): void {
@@ -98,31 +152,42 @@ function appendCrashLog(tag: string, details: string): void {
 }
 
 function registerMediaProtocol(): void {
-  protocol.handle('dramacut-media', (request) => {
+  protocol.handle('dramacut-media', async (request) => {
+    const baseHeaders = buildMediaHeaders(request);
     try {
-      if (request.method === 'OPTIONS') {
-        return new Response(null, { status: 204, headers: MEDIA_CORS_HEADERS });
+      const method = request.method.toUpperCase();
+      if (method === 'OPTIONS') {
+        return new Response(null, { status: 204, headers: baseHeaders });
+      }
+      if (method !== 'GET' && method !== 'HEAD') {
+        return new Response('Method Not Allowed', { status: 405, headers: baseHeaders });
       }
       const url = new URL(request.url);
       const rawPath = url.searchParams.get('path');
-      if (!rawPath) {
-        return new Response('Missing path', { status: 400, headers: MEDIA_CORS_HEADERS });
+      if (!rawPath || rawPath.includes('\0')) {
+        return new Response('Missing path', { status: 400, headers: baseHeaders });
       }
       const filePath = path.resolve(rawPath);
-      if (!fs.existsSync(filePath)) {
-        return new Response('Not Found', { status: 404, headers: MEDIA_CORS_HEADERS });
+      const ext = path.extname(filePath).slice(1).toLowerCase();
+      if (!ALLOWED_PROTOCOL_EXTS.has(ext)) {
+        return new Response('Forbidden', { status: 403, headers: baseHeaders });
       }
-      const stat = fs.statSync(filePath);
+      let stat: fs.Stats;
+      try {
+        stat = await fs.promises.stat(filePath);
+      } catch {
+        return new Response('Not Found', { status: 404, headers: baseHeaders });
+      }
       if (!stat.isFile()) {
-        return new Response('Not Found', { status: 404, headers: MEDIA_CORS_HEADERS });
+        return new Response('Not Found', { status: 404, headers: baseHeaders });
       }
       const total = stat.size;
       const mime = mimeTypeForPath(filePath);
       if (total === 0) {
-        return new Response(new Uint8Array(0), {
+        return new Response(method === 'HEAD' ? null : new Uint8Array(0), {
           status: 200,
           headers: {
-            ...MEDIA_CORS_HEADERS,
+            ...baseHeaders,
             'Content-Type': mime,
             'Content-Length': '0',
             'Accept-Ranges': 'bytes'
@@ -141,33 +206,55 @@ function registerMediaProtocol(): void {
             if (!Number.isFinite(suffixLen) || suffixLen <= 0) {
               return new Response('Range Not Satisfiable', {
                 status: 416,
-                headers: { ...MEDIA_CORS_HEADERS, 'Content-Range': `bytes */${total}` }
+                headers: { ...baseHeaders, 'Content-Range': `bytes */${total}` }
               });
             }
             start = Math.max(0, total - suffixLen);
             end = total - 1;
+          } else if (match[1] && match[2] && start > end) {
+            return new Response('Range Not Satisfiable', {
+              status: 416,
+              headers: { ...baseHeaders, 'Content-Range': `bytes */${total}` }
+            });
           } else if (match[1] && start >= total) {
             return new Response('Range Not Satisfiable', {
               status: 416,
-              headers: { ...MEDIA_CORS_HEADERS, 'Content-Range': `bytes */${total}` }
+              headers: { ...baseHeaders, 'Content-Range': `bytes */${total}` }
             });
           } else if (!match[1] && !match[2]) {
             return new Response('Range Not Satisfiable', {
               status: 416,
-              headers: { ...MEDIA_CORS_HEADERS, 'Content-Range': `bytes */${total}` }
+              headers: { ...baseHeaders, 'Content-Range': `bytes */${total}` }
             });
           }
           start = Math.max(0, Math.min(start, total - 1));
           end = Math.max(start, Math.min(end, total - 1));
           const chunkSize = end - start + 1;
+          if (method === 'HEAD') {
+            return new Response(null, {
+              status: 206,
+              headers: {
+                ...baseHeaders,
+                'Content-Type': mime,
+                'Content-Range': `bytes ${start}-${end}/${total}`,
+                'Content-Length': String(chunkSize),
+                'Accept-Ranges': 'bytes'
+              }
+            });
+          }
+          if (request.signal?.aborted) {
+            return new Response(null, { status: 499, headers: baseHeaders });
+          }
           const stream = fs.createReadStream(filePath, { start, end });
+          const onAbort = () => stream.destroy();
           stream.on('error', () => stream.destroy());
-          request.signal?.addEventListener('abort', () => stream.destroy(), { once: true });
+          stream.once('close', () => request.signal?.removeEventListener('abort', onAbort));
+          request.signal?.addEventListener('abort', onAbort, { once: true });
           const webStream = Readable.toWeb(stream) as unknown as ReadableStream;
           return new Response(webStream, {
             status: 206,
             headers: {
-              ...MEDIA_CORS_HEADERS,
+              ...baseHeaders,
               'Content-Type': mime,
               'Content-Range': `bytes ${start}-${end}/${total}`,
               'Content-Length': String(chunkSize),
@@ -177,14 +264,30 @@ function registerMediaProtocol(): void {
         }
       }
 
+      if (method === 'HEAD') {
+        return new Response(null, {
+          status: 200,
+          headers: {
+            ...baseHeaders,
+            'Content-Type': mime,
+            'Content-Length': String(total),
+            'Accept-Ranges': 'bytes'
+          }
+        });
+      }
+      if (request.signal?.aborted) {
+        return new Response(null, { status: 499, headers: baseHeaders });
+      }
       const stream = fs.createReadStream(filePath);
+      const onAbort = () => stream.destroy();
       stream.on('error', () => stream.destroy());
-      request.signal?.addEventListener('abort', () => stream.destroy(), { once: true });
+      stream.once('close', () => request.signal?.removeEventListener('abort', onAbort));
+      request.signal?.addEventListener('abort', onAbort, { once: true });
       const webStream = Readable.toWeb(stream) as unknown as ReadableStream;
       return new Response(webStream, {
         status: 200,
         headers: {
-          ...MEDIA_CORS_HEADERS,
+          ...baseHeaders,
           'Content-Type': mime,
           'Content-Length': String(total),
           'Accept-Ranges': 'bytes'
@@ -193,7 +296,7 @@ function registerMediaProtocol(): void {
     } catch (err) {
       return new Response(err instanceof Error ? err.message : 'Server Error', {
         status: 500,
-        headers: MEDIA_CORS_HEADERS
+        headers: baseHeaders
       });
     }
   });
@@ -206,79 +309,176 @@ let studio: StudioController | null = null;
 interface PendingFrameSession {
   onChunk: (rgba: Uint8Array) => Promise<void>;
   resolve: (ok: boolean) => void;
+  touch: () => void;
+  settled: boolean;
   chain: Promise<void>;
 }
 const activeFrameSessions = new Map<string, PendingFrameSession>();
 const activeLayerPNGSessions = new Map<string, (png: Uint8Array | null) => void>();
+const activeSubtitlePNGSessions = new Map<string, (png: Uint8Array | null) => void>();
+
+function settleAllRenderSessions(): void {
+  for (const [id, sess] of Array.from(activeFrameSessions.entries())) {
+    activeFrameSessions.delete(id);
+    sess.resolve(false);
+  }
+  for (const [id, resolver] of Array.from(activeLayerPNGSessions.entries())) {
+    activeLayerPNGSessions.delete(id);
+    resolver(null);
+  }
+  for (const [id, resolver] of Array.from(activeSubtitlePNGSessions.entries())) {
+    activeSubtitlePNGSessions.delete(id);
+    resolver(null);
+  }
+}
 
 const rendererLayerPNGRenderer: EffectsLayerPNGRenderer = async (params) => {
-  if (!mainWindow || mainWindow.isDestroyed()) return null;
+  if (!mainWindow || mainWindow.isDestroyed() || params.signal?.aborted) return null;
   const requestId = crypto.randomUUID();
   return await new Promise<Uint8Array | null>((resolve) => {
-    const timer = setTimeout(() => {
-      activeLayerPNGSessions.delete(requestId);
-      resolve(null);
-    }, 15000);
-    activeLayerPNGSessions.set(requestId, (png) => {
+    let done = false;
+    const finish = (png: Uint8Array | null) => {
+      if (done) return;
+      done = true;
       clearTimeout(timer);
+      params.signal?.removeEventListener('abort', onAbort);
       activeLayerPNGSessions.delete(requestId);
       resolve(png);
-    });
-    mainWindow!.webContents.send('effects:renderLayerPNG', {
-      requestId,
-      width: params.width,
-      height: params.height,
-      layer: params.layer
-    });
+    };
+    const onAbort = () => finish(null);
+    const timer = setTimeout(() => finish(null), 15000);
+    params.signal?.addEventListener('abort', onAbort, { once: true });
+    activeLayerPNGSessions.set(requestId, finish);
+    try {
+      mainWindow!.webContents.send('effects:renderLayerPNG', {
+        requestId,
+        width: params.width,
+        height: params.height,
+        layer: params.layer
+      });
+    } catch {
+      finish(null);
+    }
+  });
+};
+
+const rendererSubtitlePNGRenderer: EffectsSubtitlePNGRenderer = async (params) => {
+  if (!mainWindow || mainWindow.isDestroyed() || params.signal?.aborted) return null;
+  const requestId = crypto.randomUUID();
+  return await new Promise<Uint8Array | null>((resolve) => {
+    let done = false;
+    const finish = (png: Uint8Array | null) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      params.signal?.removeEventListener('abort', onAbort);
+      activeSubtitlePNGSessions.delete(requestId);
+      resolve(png);
+    };
+    const onAbort = () => finish(null);
+    const timer = setTimeout(() => finish(null), 15000);
+    params.signal?.addEventListener('abort', onAbort, { once: true });
+    activeSubtitlePNGSessions.set(requestId, finish);
+    try {
+      mainWindow!.webContents.send('effects:renderSubtitlePNG', {
+        requestId,
+        width: params.width,
+        height: params.height,
+        cue: params.cue,
+        config: params.config
+      });
+    } catch {
+      finish(null);
+    }
   });
 };
 
 const rendererFrameStreamProvider: EffectsFrameStreamProvider = async (params) => {
-  if (!mainWindow || mainWindow.isDestroyed()) return false;
+  if (!mainWindow || mainWindow.isDestroyed() || params.signal?.aborted) return false;
   const requestId = crypto.randomUUID();
   let customIconDataURL: string | null = null;
   const iconPath = params.config.customIconPath.trim();
   if (iconPath && fs.existsSync(iconPath)) {
     try {
-      const ext = path.extname(iconPath).slice(1).toLowerCase() || 'png';
-      const mime = ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' : `image/${ext}`;
-      customIconDataURL = `data:${mime};base64,${fs.readFileSync(iconPath).toString('base64')}`;
+      const st = fs.statSync(iconPath);
+      if (st.isFile() && st.size <= 10 * 1024 * 1024) {
+        const ext = path.extname(iconPath).slice(1).toLowerCase() || 'png';
+        const mime =
+          ext === 'jpg' || ext === 'jpeg'
+            ? 'image/jpeg'
+            : ext === 'svg'
+              ? 'image/svg+xml'
+              : `image/${ext}`;
+        customIconDataURL = `data:${mime};base64,${fs.readFileSync(iconPath).toString('base64')}`;
+      }
     } catch {
       customIconDataURL = null;
     }
   }
 
   return await new Promise<boolean>((resolve) => {
-    const timeout = setTimeout(() => {
-      activeFrameSessions.delete(requestId);
-      resolve(false);
-    }, 120000);
+    const INACTIVITY_TIMEOUT_MS = 60_000;
+    let timeout: NodeJS.Timeout | null = null;
+    let settled = false;
+
+    const notifyCancel = () => {
+      try {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('effects:cancelFrameBatch', requestId);
+        }
+      } catch {
+        // ignore if window gone
+      }
+    };
 
     const finish = (ok: boolean) => {
-      clearTimeout(timeout);
+      if (settled) return;
+      settled = true;
+      if (timeout) {
+        clearTimeout(timeout);
+        timeout = null;
+      }
+      params.signal?.removeEventListener('abort', onAbort);
+      const sess = activeFrameSessions.get(requestId);
+      if (sess) sess.settled = true;
       activeFrameSessions.delete(requestId);
+      if (!ok) notifyCancel();
       resolve(ok);
+    };
+
+    const resetTimer = () => {
+      if (settled) return;
+      if (timeout) clearTimeout(timeout);
+      timeout = setTimeout(() => finish(false), INACTIVITY_TIMEOUT_MS);
     };
 
     const onAbort = () => finish(false);
     params.signal?.addEventListener('abort', onAbort, { once: true });
 
-    activeFrameSessions.set(requestId, {
+    const session: PendingFrameSession = {
       onChunk: params.onChunk,
       resolve: finish,
+      touch: resetTimer,
+      settled: false,
       chain: Promise.resolve()
-    });
+    };
+    activeFrameSessions.set(requestId, session);
+    resetTimer();
 
-    mainWindow!.webContents.send('effects:renderFrameBatch', {
-      requestId,
-      width: params.width,
-      height: params.height,
-      fps: params.fps,
-      totalFrames: params.totalFrames,
-      config: params.config,
-      events: params.events,
-      customIconDataURL
-    });
+    try {
+      mainWindow!.webContents.send('effects:renderFrameBatch', {
+        requestId,
+        width: params.width,
+        height: params.height,
+        fps: params.fps,
+        totalFrames: params.totalFrames,
+        config: params.config,
+        events: params.events,
+        customIconDataURL
+      });
+    } catch {
+      finish(false);
+    }
   });
 };
 
@@ -352,9 +552,13 @@ function setupApplicationMenu(): void {
     {
       label: '视图',
       submenu: [
-        { role: 'reload', label: '重新加载' },
-        { role: 'toggleDevTools', label: '开发者工具' },
-        { type: 'separator' },
+        ...(!app.isPackaged
+          ? [
+              { role: 'reload' as const, label: '重新加载' },
+              { role: 'toggleDevTools' as const, label: '开发者工具' },
+              { type: 'separator' as const }
+            ]
+          : []),
         { role: 'togglefullscreen', label: '全屏' }
       ]
     }
@@ -646,9 +850,18 @@ function registerIPC(ctrl: StudioController): void {
   ipcMain.handle('studio:pasteEffectsLayer', (_, sourceLayer, opts) =>
     ctrl.pasteEffectsLayer(sourceLayer, opts)
   );
-  ipcMain.handle('studio:duplicateEffectsLayer', (_, lid) => ctrl.duplicateEffectsLayer(lid));
+  ipcMain.handle('studio:duplicateEffectsLayer', (_, lid, opts) =>
+    ctrl.duplicateEffectsLayer(lid, opts)
+  );
   ipcMain.handle('studio:splitEffectsLayerAt', (_, lid, t) => ctrl.splitEffectsLayerAt(lid, t));
   ipcMain.handle('studio:deleteEffectsLayer', (_, lid) => ctrl.deleteEffectsLayer(lid));
+  ipcMain.handle('studio:updateEffectsTrack', (_, tid, patch) =>
+    ctrl.updateEffectsTrack(tid, patch)
+  );
+  ipcMain.handle('studio:deleteEffectsTrack', (_, tid) => ctrl.deleteEffectsTrack(tid));
+  ipcMain.handle('studio:detachEffectsLayerToNewTrack', (_, lid) =>
+    ctrl.detachEffectsLayerToNewTrack(lid)
+  );
   ipcMain.handle('studio:updateEffectsV2Settings', (_, patch) =>
     ctrl.updateEffectsV2Settings(patch)
   );
@@ -668,6 +881,36 @@ function registerIPC(ctrl: StudioController): void {
     ctrl.setEffectsVideoSegmentSpeed(iid, idx, rate)
   );
   ipcMain.handle('studio:resetEffectsVideoCuts', (_, iid) => ctrl.resetEffectsVideoCuts(iid));
+  ipcMain.handle('studio:updateEffectsSubtitleConfig', (_, patch) =>
+    ctrl.updateEffectsSubtitleConfig(patch)
+  );
+  ipcMain.handle('studio:setEffectsSubtitleWorkMode', (_, iid, mode, apply) =>
+    ctrl.setEffectsSubtitleWorkMode(iid, mode, apply)
+  );
+  ipcMain.handle('studio:addEffectsSubtitleCue', (_, iid, opts) =>
+    ctrl.addEffectsSubtitleCue(iid, opts)
+  );
+  ipcMain.handle('studio:updateEffectsSubtitleCue', (_, iid, cid, patch) =>
+    ctrl.updateEffectsSubtitleCue(iid, cid, patch)
+  );
+  ipcMain.handle('studio:deleteEffectsSubtitleCue', (_, iid, cid) =>
+    ctrl.deleteEffectsSubtitleCue(iid, cid)
+  );
+  ipcMain.handle('studio:splitEffectsSubtitleCueAt', (_, iid, cid, t) =>
+    ctrl.splitEffectsSubtitleCueAt(iid, cid, t)
+  );
+  ipcMain.handle('studio:clearEffectsSubtitleCues', (_, iid) =>
+    ctrl.clearEffectsSubtitleCues(iid)
+  );
+  ipcMain.handle('studio:importSRTToEffectsVideo', (_, iid, srtPath, mode) =>
+    ctrl.importSRTToEffectsVideo(iid, srtPath, mode)
+  );
+  ipcMain.handle('studio:exportEffectsVideoSRT', (_, iid, dest, dm, onlyEn) =>
+    ctrl.exportEffectsVideoSRT(iid, dest, dm, onlyEn)
+  );
+  ipcMain.handle('studio:enqueueTranscribeEffectsSubtitles', (_, iid, mode) =>
+    ctrl.enqueueTranscribeEffectsSubtitles(iid, mode)
+  );
   ipcMain.handle('studio:setEffectsPoolAssetTags', (_, key, tags) =>
     ctrl.setEffectsPoolAssetTags(key, tags)
   );
@@ -748,6 +991,10 @@ function registerIPC(ctrl: StudioController): void {
   ipcMain.handle('studio:toggleQuickAppearance', () => ctrl.toggleQuickAppearance());
   ipcMain.handle('studio:selectMediaLibraryFolder', () => ctrl.selectMediaLibraryFolder());
   ipcMain.handle('studio:selectExportFolder', () => ctrl.selectExportFolder());
+  ipcMain.handle('studio:getStorageCacheSummary', () => ctrl.getStorageCacheSummary());
+  ipcMain.handle('studio:clearStorageCache', (_, categories) =>
+    ctrl.clearStorageCache(categories)
+  );
   ipcMain.handle('studio:getSecretsAvailability', () => ctrl.secrets.getAvailability());
   ipcMain.handle('studio:saveAPISettings', (_, params) => ctrl.saveAPISettings(params));
   ipcMain.handle('studio:clearMagpieKey', () => ctrl.clearMagpieKey());
@@ -759,21 +1006,60 @@ function registerIPC(ctrl: StudioController): void {
   ipcMain.handle('studio:startWhisperDownload', (_, m) => ctrl.startWhisperDownload(m));
   ipcMain.handle('studio:cancelWhisperDownload', () => ctrl.cancelWhisperDownload());
   ipcMain.handle('studio:removeWhisperModel', (_, m) => ctrl.removeWhisperModel(m));
-  ipcMain.handle('studio:clearIssue', () => {
-    ctrl.issue = '';
-    return ctrl.getSnapshot();
-  });
-  ipcMain.handle('studio:setStatusMessage', (_, msg) => {
-    ctrl.message = msg;
-    return ctrl.getSnapshot();
-  });
+  ipcMain.handle('studio:clearIssue', () => ctrl.clearIssue());
+  ipcMain.handle('studio:setStatusMessage', (_, msg) => ctrl.setStatusMessage(msg));
+
+  ipcMain.handle(
+    'effects:pushFrameChunk',
+    async (
+      _,
+      requestId: string,
+      chunk: Uint8Array,
+      done: boolean,
+      failed?: boolean
+    ): Promise<{ ok: boolean; cancelled: boolean }> => {
+      const sess = activeFrameSessions.get(requestId);
+      if (!sess || sess.settled) {
+        return { ok: false, cancelled: true };
+      }
+      sess.touch();
+      if (failed) {
+        sess.resolve(false);
+        return { ok: false, cancelled: true };
+      }
+      let chunkOk = true;
+      sess.chain = sess.chain.then(async () => {
+        if (sess.settled) {
+          chunkOk = false;
+          return;
+        }
+        try {
+          if (chunk && chunk.byteLength > 0) {
+            await sess.onChunk(chunk);
+            sess.touch();
+          }
+          if (done) sess.resolve(true);
+        } catch {
+          chunkOk = false;
+          sess.resolve(false);
+        }
+      });
+      await sess.chain;
+      return { ok: chunkOk && (!sess.settled || done), cancelled: !chunkOk || (sess.settled && !done) };
+    }
+  );
 
   ipcMain.on('effects:renderedFrameChunk', (_, requestId: string, chunk: Uint8Array, done: boolean) => {
     const sess = activeFrameSessions.get(requestId);
-    if (!sess) return;
+    if (!sess || sess.settled) return;
+    sess.touch();
     sess.chain = sess.chain
       .then(async () => {
-        if (chunk.byteLength > 0) await sess.onChunk(chunk);
+        if (sess.settled) return;
+        if (chunk && chunk.byteLength > 0) {
+          await sess.onChunk(chunk);
+          sess.touch();
+        }
         if (done) sess.resolve(true);
       })
       .catch(() => sess.resolve(false));
@@ -781,6 +1067,11 @@ function registerIPC(ctrl: StudioController): void {
 
   ipcMain.on('effects:renderedLayerPNG', (_, requestId: string, pngBytes: Uint8Array | null) => {
     const resolver = activeLayerPNGSessions.get(requestId);
+    if (resolver) resolver(pngBytes);
+  });
+
+  ipcMain.on('effects:renderedSubtitlePNG', (_, requestId: string, pngBytes: Uint8Array | null) => {
+    const resolver = activeSubtitlePNGSessions.get(requestId);
     if (resolver) resolver(pngBytes);
   });
 
@@ -795,11 +1086,15 @@ function registerIPC(ctrl: StudioController): void {
         componentStack?: string;
       }
     ) => {
+      const clampStr = (s: unknown, max: number) =>
+        typeof s === 'string' ? s.slice(0, max) : '';
       const lines = [
-        `source=${payload?.source ?? 'unknown'}`,
-        `message=${payload?.message ?? ''}`,
-        payload?.stack ? `stack:\n${payload.stack}` : '',
-        payload?.componentStack ? `componentStack:\n${payload.componentStack}` : ''
+        `source=${clampStr(payload?.source, 128) || 'unknown'}`,
+        `message=${clampStr(payload?.message, 4096)}`,
+        payload?.stack ? `stack:\n${clampStr(payload.stack, 16384)}` : '',
+        payload?.componentStack
+          ? `componentStack:\n${clampStr(payload.componentStack, 12288)}`
+          : ''
       ].filter(Boolean);
       appendCrashLog('RENDERER_ERROR', lines.join('\n'));
     }
@@ -807,6 +1102,28 @@ function registerIPC(ctrl: StudioController): void {
 }
 
 const rendererCrashTimestamps: number[] = [];
+let lastFocusRefreshAt = 0;
+
+function isAllowedRendererNavigation(targetUrl: string): boolean {
+  try {
+    const parsed = new URL(targetUrl);
+    if (DEV_RENDERER_ORIGIN && parsed.origin === DEV_RENDERER_ORIGIN) {
+      return true;
+    }
+    if (parsed.protocol === 'file:') {
+      const expectedEntry = path.resolve(__dirname, '../renderer/index.html');
+      const targetPath = path.resolve(decodeURIComponent(parsed.pathname));
+      if (process.platform === 'win32') {
+        const cleaned = targetPath.replace(/^\\([a-zA-Z]:)/, '$1');
+        return cleaned.toLowerCase() === expectedEntry.toLowerCase();
+      }
+      return targetPath === expectedEntry;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
 
 function loadRendererEntry(win: BrowserWindow): void {
   if (win.isDestroyed()) return;
@@ -818,6 +1135,7 @@ function loadRendererEntry(win: BrowserWindow): void {
 }
 
 function createWindow(): void {
+  const appIconPath = resolveAppIconPath();
   const win = new BrowserWindow({
     width: 1360,
     height: 840,
@@ -825,16 +1143,41 @@ function createWindow(): void {
     minHeight: 680,
     title: '幕剪 · 竖屏短剧剪辑台',
     backgroundColor: '#0E1218',
+    ...(appIconPath ? { icon: appIconPath } : {}),
     webPreferences: {
       preload: path.join(__dirname, '../preload/index.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false
+      sandbox: true
     }
   });
   mainWindow = win;
 
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+
+  win.webContents.on('will-navigate', (event, url) => {
+    if (!isAllowedRendererNavigation(url)) {
+      event.preventDefault();
+    }
+  });
+
+  win.webContents.on('did-start-navigation', (_event, _url, _isInPlace, isMainFrame) => {
+    if (isMainFrame) {
+      settleAllRenderSessions();
+    }
+  });
+
+  win.on('closed', () => {
+    if (mainWindow === win) {
+      mainWindow = null;
+    }
+    settleAllRenderSessions();
+  });
+
   win.on('focus', () => {
+    const now = Date.now();
+    if (now - lastFocusRefreshAt < 3000) return;
+    lastFocusRefreshAt = now;
     studio?.refreshMediaLibrary(false);
   });
 
@@ -851,6 +1194,7 @@ function createWindow(): void {
   });
 
   win.webContents.on('render-process-gone', (_event, details) => {
+    settleAllRenderSessions();
     appendCrashLog(
       'RENDER_PROCESS_GONE',
       `reason=${details.reason} exitCode=${details.exitCode}`
@@ -890,43 +1234,83 @@ function createWindow(): void {
   loadRendererEntry(win);
 }
 
-app.whenReady().then(() => {
-  app.on('child-process-gone', (_event, details) => {
-    if (details.reason === 'clean-exit') return;
-    appendCrashLog(
-      'CHILD_PROCESS_GONE',
-      `type=${details.type} name=${details.name ?? ''} reason=${details.reason} exitCode=${details.exitCode}`
-    );
-  });
+process.on('uncaughtException', (err) => {
+  appendCrashLog('MAIN_UNCAUGHT_EXCEPTION', err.stack || err.message || String(err));
+});
 
-  registerMediaProtocol();
-  studio = new StudioController({
-    frameStreamProvider: rendererFrameStreamProvider,
-    layerPNGRenderer: rendererLayerPNGRenderer,
-    onStateChanged: (snapshot) => {
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('studio:stateUpdated', snapshot);
-      }
+process.on('unhandledRejection', (reason) => {
+  const details =
+    reason instanceof Error ? reason.stack || reason.message : String(reason);
+  appendCrashLog('MAIN_UNHANDLED_REJECTION', details);
+});
+
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  // On macOS, calling app.quit() before app.whenReady() can be dropped by AppKit
+  // before -[NSApplication run] starts, leaving a windowless Electron icon stuck
+  // in the Dock. app.exit(0) terminates the duplicate instance immediately.
+  app.exit(0);
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    } else if (app.isReady()) {
+      createWindow();
     }
   });
 
-  const appearance = studio.displaySettings.appearance;
-  nativeTheme.themeSource =
-    appearance === '黑夜模式' ? 'dark' : appearance === '白天模式' ? 'light' : 'system';
+  app.whenReady().then(() => {
+    app.on('child-process-gone', (_event, details) => {
+      if (details.reason === 'clean-exit') return;
+      appendCrashLog(
+        'CHILD_PROCESS_GONE',
+        `type=${details.type} name=${details.name ?? ''} reason=${details.reason} exitCode=${details.exitCode}`
+      );
+    });
 
-  setupApplicationMenu();
-  registerIPC(studio);
-  createWindow();
+    registerMediaProtocol();
+    studio = new StudioController({
+      frameStreamProvider: rendererFrameStreamProvider,
+      layerPNGRenderer: rendererLayerPNGRenderer,
+      subtitlePNGRenderer: rendererSubtitlePNGRenderer,
+      onStateChanged: (snapshot) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('studio:stateUpdated', snapshot);
+        }
+      }
+    });
 
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    const appearance = studio.displaySettings.appearance;
+    nativeTheme.themeSource =
+      appearance === '黑夜模式' ? 'dark' : appearance === '白天模式' ? 'light' : 'system';
+
+    if (process.platform === 'darwin' && !app.isPackaged) {
+      const dockIcon = resolveAppIconPath();
+      if (dockIcon) {
+        try {
+          app.dock?.setIcon(dockIcon);
+        } catch {
+          // ignore dock icon errors in headless/CI environments
+        }
+      }
+    }
+
+    setupApplicationMenu();
+    registerIPC(studio);
+    createWindow();
+
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    });
   });
-});
+}
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
 });
 
 app.on('will-quit', () => {
+  settleAllRenderSessions();
   studio?.dispose();
 });

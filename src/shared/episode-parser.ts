@@ -3,12 +3,12 @@ import { pathParentName, pathStem } from './theme';
 
 export const EpisodeParser = {
   patterns: [
-    /(?:ep|episode)[\s._-]*0*([1-9]\d{0,3})(?!\d)/i,
+    /(?:^|[^a-z0-9])(?:ep|episode)[\s._-]*0*([1-9]\d{0,3})(?![a-z0-9])/i,
     /第\s*0*([1-9]\d{0,3})\s*[集话期节回]/,
-    /(?:^|[^a-z0-9])s?\d+e0*([1-9]\d{0,3})(?!\d)/i,
-    /(?:^|[^a-z0-9])e0*([1-9]\d{0,3})(?!\d)/i
+    /(?:^|[^a-z0-9])s\d{1,2}e0*([1-9]\d{0,3})(?![a-z0-9])/i,
+    /(?:^|[^a-z0-9])e0*([1-9]\d{0,3})(?![a-z0-9])/i
   ],
-  trailingPattern: /(?:[\s._-]+)0*([1-9]\d{0,2})$/,
+  trailingPattern: /(?:^|[\s._-]+)0*([1-9]\d{0,2})$/,
   rejectedNumbers: new Set([264, 265, 360, 480]),
 
   parse(rawName: string): number | null {
@@ -137,8 +137,9 @@ export const SourceLanguageHelper = {
   expectedFileSizeBytes(hash: string): number | null {
     const parts = hash.split('-');
     if (parts.length !== 3 || parts[0] !== 'f1') return null;
+    if (!/^\d+$/.test(parts[1])) return null;
     const size = Number(parts[1]);
-    return Number.isFinite(size) ? size : null;
+    return Number.isSafeInteger(size) && size >= 0 ? size : null;
   }
 };
 
@@ -325,6 +326,54 @@ export const LayoutMetrics = {
     const addLeft = Math.floor(extra / 2);
     const addRight = extra - addLeft;
     return { left: curL + addLeft, right: curR + addRight };
+  },
+
+  effectsMinimumCenterWidth(params: {
+    totalWidth: number;
+    minLeft?: number;
+    minRight?: number;
+    minCenter?: number;
+    splitterWidth?: number;
+  }): number {
+    const minLeft = params.minLeft ?? 300;
+    const minRight = params.minRight ?? 320;
+    const minCenter = params.minCenter ?? 296;
+    const splitterWidth = params.splitterWidth ?? 8;
+    const maxPossibleCenter = Math.max(240, params.totalWidth - minLeft - minRight - splitterWidth * 2);
+    return Math.min(maxPossibleCenter, Math.max(240, minCenter));
+  },
+
+  effectsDefaultSideWidths(params: {
+    totalWidth: number;
+    minLeft?: number;
+    minRight?: number;
+    minCenterWidth: number;
+    splitterWidth?: number;
+  }): { left: number; right: number } {
+    const minLeft = params.minLeft ?? 300;
+    const minRight = params.minRight ?? 320;
+    const splitterWidth = params.splitterWidth ?? 8;
+    const targetCenter = Math.max(
+      params.minCenterWidth,
+      Math.round(Math.max(326, Math.min(440, params.totalWidth * 0.24)))
+    );
+    const maxBudget = Math.max(
+      minLeft + minRight,
+      Math.floor(params.totalWidth - params.minCenterWidth - splitterWidth * 2)
+    );
+    const targetBudget = Math.max(
+      minLeft + minRight,
+      Math.floor(params.totalWidth - targetCenter - splitterWidth * 2)
+    );
+    const desiredRight = Math.min(580, Math.max(440, Math.round(targetBudget * 0.44)));
+    const desiredLeft = Math.max(480, targetBudget - desiredRight);
+    return this.resolveSideWidths({
+      storedLeft: desiredLeft,
+      storedRight: desiredRight,
+      minLeft,
+      minRight,
+      maxBudget
+    });
   }
 };
 

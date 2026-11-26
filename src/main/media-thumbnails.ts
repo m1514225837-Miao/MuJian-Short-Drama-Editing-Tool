@@ -48,6 +48,35 @@ function hashKeyForAsset(realPath: string, fingerprint: string): string {
 const inFlight = new Map<string, Promise<MediaAssetThumbMeta | null>>();
 let activeWorkers = 0;
 const waitQueue: Array<() => void> = [];
+let shutdownController = new AbortController();
+
+export function disposeThumbnails(): void {
+  shutdownController.abort();
+  shutdownController = new AbortController();
+}
+
+function createTimedShutdownSignal(timeoutMs: number): {
+  signal: AbortSignal;
+  cleanup: () => void;
+} {
+  const ac = new AbortController();
+  const parent = shutdownController.signal;
+  if (parent.aborted) {
+    ac.abort();
+    return { signal: ac.signal, cleanup: () => {} };
+  }
+  const onParentAbort = () => ac.abort();
+  parent.addEventListener('abort', onParentAbort, { once: true });
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  timer.unref?.();
+  return {
+    signal: ac.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      parent.removeEventListener('abort', onParentAbort);
+    }
+  };
+}
 
 async function withConcurrencySlot<T>(fn: () => Promise<T>): Promise<T> {
   if (activeWorkers >= MAX_CONCURRENCY) {
@@ -63,19 +92,19 @@ async function withConcurrencySlot<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
-async function runFFmpegQuiet(args: string[]): Promise<{ ok: boolean; stdout: Buffer }> {
+async function runFFmpegQuiet(args: string[], timeoutMs = 25_000): Promise<{ ok: boolean; stdout: Buffer }> {
+  const { signal, cleanup } = createTimedShutdownSignal(timeoutMs);
   try {
-    const res = await runTool('ffmpeg', [
-      '-hide_banner',
-      '-loglevel',
-      'error',
-      '-nostdin',
-      '-y',
-      ...args
-    ]);
+    const res = await runTool(
+      'ffmpeg',
+      ['-hide_banner', '-loglevel', 'error', '-nostdin', '-y', ...args],
+      { signal }
+    );
     return { ok: res.status === 0, stdout: res.stdout };
   } catch {
     return { ok: false, stdout: Buffer.alloc(0) };
+  } finally {
+    cleanup();
   }
 }
 
@@ -109,6 +138,8 @@ async function extractVideoThumbFile(params: {
       ...decoderArgs,
       '-i',
       filePath,
+      '-map',
+      '0:V:0',
       '-vf',
       'thumbnail=24,scale=480:480:force_original_aspect_ratio=decrease',
       '-frames:v',
@@ -126,6 +157,8 @@ async function extractVideoThumbFile(params: {
       ...decoderArgs,
       '-i',
       filePath,
+      '-map',
+      '0:V:0',
       '-vf',
       'scale=480:480:force_original_aspect_ratio=decrease',
       '-frames:v',
@@ -139,6 +172,8 @@ async function extractVideoThumbFile(params: {
     ...decoderArgs,
     '-i',
     filePath,
+    '-map',
+    '0:V:0',
     '-vf',
     'scale=480:480:force_original_aspect_ratio=decrease',
     '-frames:v',
@@ -228,11 +263,19 @@ async function buildAndCacheThumbMeta(
   let thumbFileName: string | null = null;
   let useOriginalAsThumb = false;
   let waveformPeaks: number[] | undefined;
+  let probeFailed = false;
+  let thumbFailed = false;
 
   const ext = path.extname(realPath).slice(1).toLowerCase();
 
   try {
-    const probe = await probeFileJSON(realPath);
+    const { signal: probeSignal, cleanup: cleanupProbe } = createTimedShutdownSignal(15_000);
+    let probe: Awaited<ReturnType<typeof probeFileJSON>>;
+    try {
+      probe = await probeFileJSON(realPath, probeSignal);
+    } finally {
+      cleanupProbe();
+    }
     const streams = probe.streams ?? [];
 
     if (kind === 'audio') {
@@ -279,7 +322,11 @@ async function buildAndCacheThumbMeta(
           } catch {
             // ignore
           }
-          useOriginalAsThumb = ext !== 'heic';
+          if (ext === 'heic') {
+            thumbFailed = true;
+          } else {
+            useOriginalAsThumb = true;
+          }
         }
       } else {
         useOriginalAsThumb = true;
@@ -290,10 +337,15 @@ async function buildAndCacheThumbMeta(
       );
       if (videoStream?.width && videoStream?.height) {
         let rotation = 0;
+        let hasSideRotation = false;
         if (Array.isArray(videoStream.side_data_list)) {
           const r = videoStream.side_data_list.find((d) => typeof d.rotation === 'number')?.rotation;
-          if (r != null) rotation = Math.round(r);
-        } else if (videoStream.tags?.rotate) {
+          if (r != null) {
+            rotation = Math.round(r);
+            hasSideRotation = true;
+          }
+        }
+        if (!hasSideRotation && videoStream.tags?.rotate) {
           rotation = Number.parseInt(videoStream.tags.rotate, 10) || 0;
         }
         const rotated = Math.abs(rotation) % 180 === 90;
@@ -319,9 +371,12 @@ async function buildAndCacheThumbMeta(
       });
       if (extracted) {
         thumbFileName = outName;
+      } else {
+        thumbFailed = true;
       }
     }
   } catch {
+    probeFailed = true;
     if (kind === 'image' && ext !== 'heic') {
       useOriginalAsThumb = true;
       hasAlpha = ext === 'png' || ext === 'webp' || ext === 'gif';
@@ -346,12 +401,14 @@ async function buildAndCacheThumbMeta(
     waveformPeaks
   };
 
-  try {
-    const tmpMeta = `${metaPath}.${crypto.randomUUID()}.tmp`;
-    fs.writeFileSync(tmpMeta, JSON.stringify(diskPayload), 'utf8');
-    fs.renameSync(tmpMeta, metaPath);
-  } catch {
-    // non-fatal cache write failure
+  if (!probeFailed && !thumbFailed) {
+    try {
+      const tmpMeta = `${metaPath}.${crypto.randomUUID()}.tmp`;
+      fs.writeFileSync(tmpMeta, JSON.stringify(diskPayload), 'utf8');
+      fs.renameSync(tmpMeta, metaPath);
+    } catch {
+      // non-fatal cache write failure
+    }
   }
 
   const resolvedThumbPath = thumbFileName
@@ -464,7 +521,8 @@ export async function getTimelineAudioWaveform(
   storageRoot = getStorageRoot()
 ): Promise<number[]> {
   if (!filePath || !fs.existsSync(filePath)) return [];
-  const bucketCount = Math.max(16, Math.min(320, Math.round(bucketCountRaw)));
+  const safeBucketRaw = Number.isFinite(bucketCountRaw) ? bucketCountRaw : 120;
+  const bucketCount = Math.max(16, Math.min(320, Math.round(safeBucketRaw)));
   let stat: fs.Stats;
   try {
     stat = fs.statSync(filePath);
@@ -537,7 +595,9 @@ export async function getTimelineAudioWaveform(
     );
     try {
       fs.mkdirSync(cacheDir, { recursive: true });
-      fs.writeFileSync(cacheFile, JSON.stringify({ fingerprint, peaks }), 'utf8');
+      const tmpWf = `${cacheFile}.${crypto.randomUUID()}.tmp`;
+      fs.writeFileSync(tmpWf, JSON.stringify({ fingerprint, peaks }), 'utf8');
+      fs.renameSync(tmpWf, cacheFile);
     } catch {
       // ignore cache write error
     }

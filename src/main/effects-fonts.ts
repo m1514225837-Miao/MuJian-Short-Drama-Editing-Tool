@@ -22,6 +22,8 @@ interface ParsedNameCacheEntry {
   detectedName: string;
 }
 
+const PARSED_NAME_CACHE_MAX = 1000;
+const MAX_FONT_NAME_TABLE_BYTES = 2 * 1024 * 1024;
 const parsedNameCache = new Map<string, ParsedNameCacheEntry>();
 
 function safeRealpath(target: string): string {
@@ -115,11 +117,21 @@ function extractNameTableBytes(buf: Buffer): Buffer | null {
         const offset = buf.readUInt32BE(entryOff + 4);
         const compLength = buf.readUInt32BE(entryOff + 8);
         const origLength = buf.readUInt32BE(entryOff + 12);
-        if (compLength === 0 || offset + compLength > buf.length) return null;
+        if (
+          compLength === 0 ||
+          origLength === 0 ||
+          compLength > origLength ||
+          origLength > MAX_FONT_NAME_TABLE_BYTES ||
+          offset + compLength > buf.length
+        ) {
+          return null;
+        }
         const rawSlice = buf.subarray(offset, offset + compLength);
         if (compLength < origLength) {
           try {
-            return zlib.inflateSync(rawSlice);
+            return zlib.inflateSync(rawSlice, {
+              maxOutputLength: Math.min(origLength + 1024, MAX_FONT_NAME_TABLE_BYTES)
+            });
           } catch {
             return null;
           }
@@ -137,7 +149,12 @@ const SIMPLIFIED_CHINESE_WIN_LANG_IDS = new Set([0x0804, 0x1004]);
 
 export function parseEmbeddedFontNameFromBuffer(buf: Buffer): string | null {
   const nameTable = extractNameTableBytes(buf);
-  if (!nameTable || nameTable.length < 6) return null;
+  if (!nameTable) return null;
+  return parseNameTableBytes(nameTable);
+}
+
+function parseNameTableBytes(nameTable: Buffer): string | null {
+  if (nameTable.length < 6) return null;
 
   const count = nameTable.readUInt16BE(2);
   const stringOffset = nameTable.readUInt16BE(4);
@@ -164,7 +181,10 @@ export function parseEmbeddedFontNameFromBuffer(buf: Buffer): string | null {
     if (length === 0 || strEnd > nameTable.length) continue;
 
     let decoded = '';
-    if (platformID === 3 || platformID === 0) {
+    if (
+      platformID === 0 ||
+      (platformID === 3 && (encodingID === 0 || encodingID === 1 || encodingID === 10))
+    ) {
       decoded = decodeUTF16BE(nameTable.subarray(strStart, strEnd));
     } else if (platformID === 1 && encodingID === 0) {
       decoded = nameTable.subarray(strStart, strEnd).toString('latin1');
@@ -202,6 +222,94 @@ export function parseEmbeddedFontNameFromBuffer(buf: Buffer): string | null {
   return bestName || null;
 }
 
+function readSliceSync(fd: number, offset: number, length: number): Buffer | null {
+  if (offset < 0 || length <= 0 || length > MAX_FONT_NAME_TABLE_BYTES) return null;
+  const buf = Buffer.allocUnsafe(length);
+  let totalRead = 0;
+  while (totalRead < length) {
+    const n = fs.readSync(fd, buf, totalRead, length - totalRead, offset + totalRead);
+    if (n <= 0) return null;
+    totalRead += n;
+  }
+  return buf;
+}
+
+function parseEmbeddedFontNameFromFile(filePath: string, fileSize: number): string | null {
+  if (fileSize < 16) return null;
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const headLen = Math.min(fileSize, 44);
+    const head = readSliceSync(fd, 0, headLen);
+    if (!head || head.length < 12) return null;
+    const sig = head.readUInt32BE(0);
+
+    // Uncompressed SFNT: TrueType, OpenType CFF, Apple TrueType
+    if (sig === 0x00010000 || sig === 0x4f54544f || sig === 0x74727565) {
+      const numTables = head.readUInt16BE(4);
+      if (numTables === 0 || numTables > 128) return null;
+      const dirBytes = numTables * 16;
+      if (12 + dirBytes > fileSize) return null;
+      const dirBuf = readSliceSync(fd, 12, dirBytes);
+      if (!dirBuf) return null;
+      for (let i = 0; i < numTables; i++) {
+        const entryOff = i * 16;
+        if (dirBuf.toString('ascii', entryOff, entryOff + 4) === 'name') {
+          const offset = dirBuf.readUInt32BE(entryOff + 8);
+          const length = dirBuf.readUInt32BE(entryOff + 12);
+          if (length <= 6 || length > MAX_FONT_NAME_TABLE_BYTES || offset + length > fileSize) {
+            return null;
+          }
+          const nameTable = readSliceSync(fd, offset, length);
+          if (!nameTable) return null;
+          return parseNameTableBytes(nameTable);
+        }
+      }
+      return null;
+    }
+
+    // WOFF 1.0
+    if (sig === 0x774f4646 && head.length >= 44) {
+      const numTables = head.readUInt16BE(12);
+      if (numTables === 0 || numTables > 128) return null;
+      const dirBytes = numTables * 20;
+      if (44 + dirBytes > fileSize) return null;
+      const dirBuf = readSliceSync(fd, 44, dirBytes);
+      if (!dirBuf) return null;
+      for (let i = 0; i < numTables; i++) {
+        const entryOff = i * 20;
+        if (dirBuf.toString('ascii', entryOff, entryOff + 4) === 'name') {
+          const offset = dirBuf.readUInt32BE(entryOff + 4);
+          const compLength = dirBuf.readUInt32BE(entryOff + 8);
+          const origLength = dirBuf.readUInt32BE(entryOff + 12);
+          if (
+            compLength === 0 ||
+            origLength === 0 ||
+            compLength > origLength ||
+            origLength > MAX_FONT_NAME_TABLE_BYTES ||
+            offset + compLength > fileSize
+          ) {
+            return null;
+          }
+          const rawSlice = readSliceSync(fd, offset, compLength);
+          if (!rawSlice) return null;
+          const nameTable =
+            compLength < origLength
+              ? zlib.inflateSync(rawSlice, {
+                  maxOutputLength: Math.min(origLength + 1024, MAX_FONT_NAME_TABLE_BYTES)
+                })
+              : rawSlice;
+          return parseNameTableBytes(nameTable);
+        }
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 export function detectFontDisplayName(filePath: string, stat?: fs.Stats): string {
   const fallback = path.basename(filePath, path.extname(filePath)).trim() || path.basename(filePath);
   try {
@@ -213,12 +321,12 @@ export function detectFontDisplayName(filePath: string, stat?: fs.Stats): string
     const ext = path.extname(filePath).slice(1).toLowerCase();
     let detected = fallback;
     if (ext === 'ttf' || ext === 'otf' || ext === 'woff') {
-      // Limit read size defensively to 64MB (commercial CJK fonts are typically 2-25MB)
-      if (st.size > 16 && st.size <= 64 * 1024 * 1024) {
-        const buf = fs.readFileSync(filePath);
-        const parsed = parseEmbeddedFontNameFromBuffer(buf);
-        if (parsed) detected = parsed;
-      }
+      const parsed = parseEmbeddedFontNameFromFile(filePath, st.size);
+      if (parsed) detected = parsed;
+    }
+    if (parsedNameCache.size >= PARSED_NAME_CACHE_MAX) {
+      const oldest = parsedNameCache.keys().next().value;
+      if (oldest !== undefined) parsedNameCache.delete(oldest);
     }
     parsedNameCache.set(filePath, {
       size: st.size,
@@ -394,7 +502,12 @@ export function importFontsToLibrary(
 
     // Already inside the fonts library directory
     const relCheck = toPosixRelative(stdDir, stdSrc);
-    if (relCheck && !relCheck.startsWith('..') && !path.isAbsolute(relCheck)) {
+    if (
+      relCheck &&
+      relCheck !== '..' &&
+      !relCheck.startsWith('../') &&
+      !path.isAbsolute(relCheck)
+    ) {
       duplicateCount += 1;
       importedFontIds.push(relCheck);
       return;
@@ -493,7 +606,9 @@ export function renameEffectsFontAlias(
   } else {
     customNames[cleanId] = trimmed;
   }
-  savePortableFontsMeta(mediaLibraryRoot, customNames);
+  if (!savePortableFontsMeta(mediaLibraryRoot, customNames)) {
+    throw new Error('保存字体别名失败：字体目录不可写入。');
+  }
   return { displayName: customNames[cleanId] || target.detectedName };
 }
 

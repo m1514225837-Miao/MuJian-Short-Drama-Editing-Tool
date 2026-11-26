@@ -59,6 +59,116 @@ function safeRealpath(target: string): string {
   }
 }
 
+function canonicalizeExistingPrefix(target: string): string {
+  const abs = path.resolve(target);
+  let cur = abs;
+  const tail: string[] = [];
+  while (true) {
+    try {
+      const real = fs.realpathSync(cur);
+      return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) return abs;
+      tail.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+export function resolveConfinedPath(
+  rootDir: string,
+  targetPathOrRel: string,
+  options?: { allowRoot?: boolean; mustExist?: boolean }
+): string {
+  const raw = String(targetPathOrRel ?? '');
+  if (raw.includes('\0')) {
+    throw new Error('路径包含非法空字符。');
+  }
+  const allowRoot = Boolean(options?.allowRoot);
+  const trimmed = raw.trim();
+  if (!trimmed && !allowRoot) {
+    throw new Error('路径不能为空。');
+  }
+  const canonicalRoot = canonicalizeExistingPrefix(rootDir);
+  const candidate = !trimmed
+    ? canonicalRoot
+    : path.isAbsolute(trimmed)
+      ? path.resolve(trimmed)
+      : path.resolve(canonicalRoot, ...trimmed.split(/[\\/]+/).filter(Boolean));
+  const canonicalTarget = canonicalizeExistingPrefix(candidate);
+  const rel = path.relative(canonicalRoot, canonicalTarget);
+  const inside =
+    rel === ''
+      ? allowRoot
+      : rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+  if (!inside) {
+    throw new Error('目标路径超出素材库目录范围，操作已拒绝。');
+  }
+  if (options?.mustExist && !fs.existsSync(canonicalTarget)) {
+    throw new Error('目标路径不存在。');
+  }
+  return canonicalTarget;
+}
+
+const WINDOWS_RESERVED_FS_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+
+export function isSameInode(a: string, b: string): boolean {
+  try {
+    const sa = fs.statSync(a);
+    const sb = fs.statSync(b);
+    return sa.dev === sb.dev && sa.ino === sb.ino;
+  } catch {
+    return false;
+  }
+}
+
+export function renameWithCaseSupport(oldPath: string, newPath: string): void {
+  if (oldPath === newPath) return;
+  if (fs.existsSync(newPath) && isSameInode(oldPath, newPath)) {
+    const tempPath = path.join(
+      path.dirname(oldPath),
+      `.rename-${crypto.randomUUID()}.tmp`
+    );
+    fs.renameSync(oldPath, tempPath);
+    try {
+      fs.renameSync(tempPath, newPath);
+    } catch (err) {
+      try {
+        fs.renameSync(tempPath, oldPath);
+      } catch {
+        // ignore rollback error
+      }
+      throw err;
+    }
+    return;
+  }
+  fs.renameSync(oldPath, newPath);
+}
+
+function moveFileSafe(src: string, dst: string): void {
+  try {
+    fs.renameSync(src, dst);
+    return;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code !== 'EXDEV') throw err;
+  }
+  const tmp = path.join(path.dirname(dst), `.move-${crypto.randomUUID()}.tmp`);
+  try {
+    fs.copyFileSync(src, tmp);
+    fs.renameSync(tmp, dst);
+    fs.unlinkSync(src);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+}
+
 function toPosixRelative(from: string, to: string): string {
   return path.relative(from, to).split(path.sep).join('/');
 }
@@ -87,6 +197,7 @@ export function scanSectionMedia(params: {
   const maxFiles = 5000;
 
   function walk(dirPath: string): void {
+    if (collected.length >= maxFiles) return;
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(dirPath, { withFileTypes: true });
@@ -233,7 +344,17 @@ function copyPresetTree(srcDir: string, dstDir: string, allowedKinds: Set<MediaA
     } else if (entry.isFile()) {
       const kind = assetKindFromPath(src);
       if (kind && allowedKinds.has(kind) && !fs.existsSync(dst)) {
-        fs.copyFileSync(src, dst);
+        const tmp = path.join(dstDir, `.preset-${crypto.randomUUID()}.tmp`);
+        try {
+          fs.copyFileSync(src, tmp);
+          fs.renameSync(tmp, dst);
+        } catch {
+          try {
+            if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+          } catch {
+            // ignore cleanup error
+          }
+        }
       }
     }
   }
@@ -273,10 +394,19 @@ export function validateFolderName(raw: string): string {
   if (!trimmed) throw new Error('分类名称不能为空。');
   if (trimmed.startsWith('.')) throw new Error('分类名称不能以「.」开头。');
   if (trimmed === '.' || trimmed === '..') throw new Error('分类名称无效。');
-  for (const bad of ['/', '\\', ':', '*', '?', '"', '<', '>', '|', '\r', '\n', '\t']) {
+  if (/[\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new Error('分类名称不能包含控制字符。');
+  }
+  if (/[. ]$/.test(trimmed)) {
+    throw new Error('分类名称不能以点号或空格结尾。');
+  }
+  for (const bad of ['/', '\\', ':', '*', '?', '"', '<', '>', '|']) {
     if (trimmed.includes(bad)) {
       throw new Error('分类名称不能包含斜杠或特殊非法字符。');
     }
+  }
+  if (WINDOWS_RESERVED_FS_NAME_RE.test(trimmed)) {
+    throw new Error(`分类名称「${trimmed}」为系统保留名称，请换一个名称。`);
   }
   return trimmed;
 }
@@ -290,15 +420,14 @@ export function createCategory(
   const cleanName = validateFolderName(name);
   const secRoot = path.join(path.resolve(rootPath), sectionFolderName(section));
   fs.mkdirSync(secRoot, { recursive: true });
-  const parentDir = parentRelPath
-    ? path.join(secRoot, ...parentRelPath.split('/').filter(Boolean))
-    : secRoot;
-  const targetDir = path.join(parentDir, cleanName);
+  const parentDir = resolveConfinedPath(secRoot, parentRelPath, { allowRoot: true });
+  const targetDir = resolveConfinedPath(secRoot, path.join(parentDir, cleanName));
   if (fs.existsSync(targetDir)) {
     throw new Error(`分类「${cleanName}」已存在。`);
   }
   fs.mkdirSync(targetDir, { recursive: true });
-  return parentRelPath ? `${parentRelPath}/${cleanName}` : cleanName;
+  const normParent = toPosixRelative(safeRealpath(secRoot), safeRealpath(parentDir));
+  return normParent ? `${normParent}/${cleanName}` : cleanName;
 }
 
 export function renameCategory(
@@ -310,29 +439,25 @@ export function renameCategory(
   if (!relPath) throw new Error('根目录不可重命名。');
   const cleanName = validateFolderName(newName);
   const secRoot = safeRealpath(path.join(path.resolve(rootPath), sectionFolderName(section)));
-  const oldDir = safeRealpath(path.join(secRoot, ...relPath.split('/').filter(Boolean)));
-  const newDir = path.join(path.dirname(oldDir), cleanName);
+  const oldDir = resolveConfinedPath(secRoot, relPath, { allowRoot: false, mustExist: true });
+  const newDir = resolveConfinedPath(secRoot, path.join(path.dirname(oldDir), cleanName));
   if (oldDir === newDir) {
-    return { renamedRelPath: relPath, move: [oldDir, newDir] };
+    return { renamedRelPath: toPosixRelative(secRoot, oldDir), move: [oldDir, newDir] };
   }
-  if (fs.existsSync(newDir)) {
+  if (fs.existsSync(newDir) && !isSameInode(oldDir, newDir)) {
     throw new Error(`同级目录下已存在「${cleanName}」。`);
   }
-  fs.renameSync(oldDir, newDir);
-  const parentRel = path.posix.dirname(relPath);
-  const renamedRelPath = parentRel === '.' ? cleanName : `${parentRel}/${cleanName}`;
-  return { renamedRelPath, move: [oldDir, safeRealpath(newDir)] };
+  renameWithCaseSupport(oldDir, newDir);
+  const stdNew = safeRealpath(newDir);
+  const renamedRelPath = toPosixRelative(secRoot, stdNew);
+  return { renamedRelPath, move: [oldDir, stdNew] };
 }
 
 export async function moveToTrashOrDelete(targetPath: string): Promise<void> {
   const el = getElectronModule();
   if (el?.shell?.trashItem) {
-    try {
-      await el.shell.trashItem(targetPath);
-      return;
-    } catch {
-      // fallback on filesystems without Trash (e.g. /tmp)
-    }
+    await el.shell.trashItem(targetPath);
+    return;
   }
   fs.rmSync(targetPath, { recursive: true, force: true });
 }
@@ -359,9 +484,7 @@ export function ingestExternalPaths(params: {
   const { sourcePaths, rootPath, section, targetRelPath, operation } = params;
   const secRoot = path.join(path.resolve(rootPath), sectionFolderName(section));
   fs.mkdirSync(secRoot, { recursive: true });
-  const targetDir = targetRelPath
-    ? path.join(secRoot, ...targetRelPath.split('/').filter(Boolean))
-    : secRoot;
+  const targetDir = resolveConfinedPath(secRoot, targetRelPath, { allowRoot: true });
   fs.mkdirSync(targetDir, { recursive: true });
 
   const allowed = sectionAllowedKinds(section);
@@ -383,15 +506,21 @@ export function ingestExternalPaths(params: {
     }
     const dest = uniqueDestinationPath(stdDestDir, path.basename(stdSrc));
     if (operation === '移动（省空间）') {
-      try {
-        fs.renameSync(stdSrc, dest);
-      } catch {
-        fs.copyFileSync(stdSrc, dest);
-        fs.unlinkSync(stdSrc);
-      }
+      moveFileSafe(stdSrc, dest);
       moves.push([stdSrc, safeRealpath(dest)]);
     } else {
-      fs.copyFileSync(stdSrc, dest);
+      const tmp = path.join(stdDestDir, `.copy-${crypto.randomUUID()}.tmp`);
+      try {
+        fs.copyFileSync(stdSrc, tmp);
+        fs.renameSync(tmp, dest);
+      } catch (err) {
+        try {
+          if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+        } catch {
+          // ignore
+        }
+        throw err;
+      }
     }
     importedCount += 1;
   }
@@ -400,6 +529,7 @@ export function ingestExternalPaths(params: {
     fs.mkdirSync(destDir, { recursive: true });
     for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
       if (entry.name.startsWith('.')) continue;
+      if (entry.isSymbolicLink()) continue;
       const s = path.join(srcDir, entry.name);
       if (entry.isDirectory()) {
         walkDir(s, path.join(destDir, entry.name));
@@ -413,12 +543,20 @@ export function ingestExternalPaths(params: {
     if (!fs.existsSync(p)) continue;
     const st = fs.statSync(p);
     if (st.isDirectory()) {
-      const destSub = path.join(targetDir, path.basename(p));
-      if (safeRealpath(p) === safeRealpath(destSub)) {
+      const realSrc = safeRealpath(p);
+      const realTargetDir = safeRealpath(targetDir);
+      const destSub = path.join(realTargetDir, path.basename(p));
+      const relToTarget = path.relative(realSrc, realTargetDir);
+      const targetIsInsideSrc =
+        relToTarget === '' ||
+        (!relToTarget.startsWith(`..${path.sep}`) &&
+          relToTarget !== '..' &&
+          !path.isAbsolute(relToTarget));
+      if (realSrc === safeRealpath(destSub) || targetIsInsideSrc) {
         skippedCount += 1;
         continue;
       }
-      walkDir(p, destSub);
+      walkDir(realSrc, destSub);
     } else if (st.isFile()) {
       placeSingleFile(p, targetDir);
     }
@@ -433,19 +571,19 @@ export function moveFilesInMediaLibrary(params: {
   section: MediaLibrarySection;
   targetRelPath: string;
 }): Array<[string, string]> {
-  const secRoot = path.join(path.resolve(params.rootPath), sectionFolderName(params.section));
-  const destDir = params.targetRelPath
-    ? path.join(secRoot, ...params.targetRelPath.split('/').filter(Boolean))
-    : secRoot;
+  const stdRoot = safeRealpath(params.rootPath);
+  const secRoot = path.join(stdRoot, sectionFolderName(params.section));
+  fs.mkdirSync(secRoot, { recursive: true });
+  const destDir = resolveConfinedPath(secRoot, params.targetRelPath, { allowRoot: true });
   fs.mkdirSync(destDir, { recursive: true });
+  const stdDestDir = safeRealpath(destDir);
   const moves: Array<[string, string]> = [];
   for (const src of params.filePaths) {
     if (!fs.existsSync(src)) continue;
-    const stdSrc = safeRealpath(src);
-    const stdDestDir = safeRealpath(destDir);
+    const stdSrc = resolveConfinedPath(stdRoot, src, { allowRoot: false, mustExist: true });
     if (safeRealpath(path.dirname(stdSrc)) === stdDestDir) continue;
     const dst = uniqueDestinationPath(stdDestDir, path.basename(stdSrc));
-    fs.renameSync(stdSrc, dst);
+    moveFileSafe(stdSrc, dst);
     moves.push([stdSrc, safeRealpath(dst)]);
   }
   return moves;
@@ -453,20 +591,33 @@ export function moveFilesInMediaLibrary(params: {
 
 export function renameMediaLibraryFile(
   filePath: string,
-  rawNewName: string
+  rawNewName: string,
+  mediaLibraryRoot?: string
 ): { move: [string, string]; newPath: string; newFileName: string } {
   if (!fs.existsSync(filePath)) {
     throw new Error('目标素材文件不存在。');
   }
-  const stdSrc = safeRealpath(filePath);
+  const stdSrc = mediaLibraryRoot
+    ? resolveConfinedPath(mediaLibraryRoot, filePath, { allowRoot: false, mustExist: true })
+    : safeRealpath(filePath);
   const oldExt = path.extname(stdSrc);
   const trimmed = rawNewName.trim();
   if (!trimmed) throw new Error('文件名不能为空。');
   if (trimmed.startsWith('.')) throw new Error('文件名不能以「.」开头。');
-  for (const bad of ['/', '\\', ':', '*', '?', '"', '<', '>', '|', '\r', '\n', '\t']) {
+  if (trimmed === '.' || trimmed === '..') throw new Error('文件名无效。');
+  if (/[\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new Error('文件名不能包含控制字符。');
+  }
+  if (/[. ]$/.test(trimmed)) {
+    throw new Error('文件名不能以点号或空格结尾。');
+  }
+  for (const bad of ['/', '\\', ':', '*', '?', '"', '<', '>', '|']) {
     if (trimmed.includes(bad)) {
       throw new Error('文件名不能包含斜杠或特殊非法字符。');
     }
+  }
+  if (WINDOWS_RESERVED_FS_NAME_RE.test(trimmed)) {
+    throw new Error(`文件名「${trimmed}」为系统保留名称，请换一个名称。`);
   }
 
   // Keep original extension automatically if user omits it
@@ -478,10 +629,10 @@ export function renameMediaLibraryFile(
   if (dst === stdSrc) {
     return { move: [stdSrc, stdSrc], newPath: stdSrc, newFileName: path.basename(stdSrc) };
   }
-  if (fs.existsSync(dst) && dst.toLowerCase() !== stdSrc.toLowerCase()) {
+  if (fs.existsSync(dst) && !isSameInode(stdSrc, dst)) {
     throw new Error(`同目录下已存在同名文件「${finalFileName}」。`);
   }
-  fs.renameSync(stdSrc, dst);
+  renameWithCaseSupport(stdSrc, dst);
   const stdDst = safeRealpath(dst);
   return { move: [stdSrc, stdDst], newPath: stdDst, newFileName: path.basename(stdDst) };
 }
@@ -551,18 +702,26 @@ export function savePortableEffectsPoolMeta(rootPath: string, meta: EffectsPoolM
 // Path Rewriting & Offline Fingerprint Reconnection
 // ============================================================================
 
+function normalizeForPrefixCompare(p: string): string {
+  const norm = path.normalize(p).replace(/[/\\]+$/, '');
+  return process.platform === 'win32' || process.platform === 'darwin' ? norm.toLowerCase() : norm;
+}
+
 function remapPath(
   existingPath: string,
   moves: Array<[string, string]>
 ): string | null {
-  const clean = existingPath;
+  if (!existingPath) return null;
+  const clean = path.normalize(existingPath);
   if (fs.existsSync(clean)) return null;
+  const cmpClean = normalizeForPrefixCompare(clean);
   for (const [oldPrefixRaw, newPrefixRaw] of moves) {
-    const oldPrefix = oldPrefixRaw.replace(/[/\\]+$/, '');
-    const newPrefix = newPrefixRaw.replace(/[/\\]+$/, '');
-    if (clean === oldPrefix) {
-      if (fs.existsSync(newPrefix)) return newPrefix;
-    } else if (clean.startsWith(oldPrefix + path.sep) || clean.startsWith(oldPrefix + '/')) {
+    const oldPrefix = path.normalize(oldPrefixRaw).replace(/[/\\]+$/, '');
+    const newPrefix = path.normalize(newPrefixRaw).replace(/[/\\]+$/, '');
+    const cmpOld = normalizeForPrefixCompare(oldPrefix);
+    if (cmpClean === cmpOld) {
+      if (fs.existsSync(newPrefix)) return safeRealpath(newPrefix);
+    } else if (cmpClean.startsWith(cmpOld + path.sep)) {
       const suffix = clean.slice(oldPrefix.length);
       const cand = newPrefix + suffix;
       if (fs.existsSync(cand)) return safeRealpath(cand);
@@ -647,11 +806,51 @@ export function rewriteLibraryPaths(library: Library, moves: Array<[string, stri
         }
       }
     }
+    if (proj.effects.config.customIconPath) {
+      const next = check(proj.effects.config.customIconPath);
+      if (next) {
+        proj.effects.config.customIconPath = next;
+        updated = true;
+      }
+    }
+    if (proj.effects.config.customSFXPaths) {
+      for (const slotKey of Object.keys(proj.effects.config.customSFXPaths) as Array<
+        keyof typeof proj.effects.config.customSFXPaths
+      >) {
+        const sfxPath = proj.effects.config.customSFXPaths[slotKey];
+        if (sfxPath) {
+          const next = check(sfxPath);
+          if (next) {
+            proj.effects.config.customSFXPaths[slotKey] = next;
+            updated = true;
+          }
+        }
+      }
+    }
     for (const exp of proj.exports) {
       const next = check(exp.path);
       if (next) {
         exp.path = next;
         updated = true;
+      }
+    }
+  }
+
+  for (const tpl of library.sharedEffectsTemplates ?? []) {
+    for (const layer of tpl.layers ?? []) {
+      if (layer.mediaPath) {
+        const next = check(layer.mediaPath);
+        if (next) {
+          layer.mediaPath = next;
+          updated = true;
+        }
+      }
+      if (layer.audioPath) {
+        const next = check(layer.audioPath);
+        if (next) {
+          layer.audioPath = next;
+          updated = true;
+        }
       }
     }
   }
@@ -683,11 +882,27 @@ export function hasAnyOfflineAsset(library: Library): boolean {
         }
       }
     }
+    for (const combo of proj.stitch.combinations) {
+      for (const seg of combo.segments) {
+        const it = seg.item;
+        if (it.payload.kind === 'videoFile') {
+          if (!fs.existsSync(it.payload.path)) return true;
+        } else {
+          for (const ref of it.payload.sourceRefs) {
+            if (!fs.existsSync(ref.path)) return true;
+          }
+        }
+      }
+    }
     for (const it of proj.effects.items) {
       if (!fs.existsSync(it.path)) return true;
     }
     for (const ov of proj.effects.overlayItems) {
       if (!fs.existsSync(ov.path)) return true;
+    }
+    for (const layer of proj.effects.layers ?? []) {
+      if (layer.mediaPath && !fs.existsSync(layer.mediaPath)) return true;
+      if (layer.audioPath && !fs.existsSync(layer.audioPath)) return true;
     }
   }
   for (const pool of library.sharedStitchPool) {
@@ -764,21 +979,21 @@ export async function reconnectOfflineAssets(
   const candidates = collectSearchRootVideos(uniqueRoots);
   if (candidates.length === 0) return false;
 
-  const hashMatchCache = new Map<string, string>();
+  const hashMatchCache = new Map<string, string | null>();
   const metadataCache = new Map<string, { width: number; height: number; duration: number }>();
 
   const findByHash = (oldPath: string, expectedHash: string): string | null => {
     if (hashMatchCache.has(expectedHash)) {
-      return hashMatchCache.get(expectedHash)!;
+      return hashMatchCache.get(expectedHash) ?? null;
     }
     const oldName = path.basename(oldPath).normalize('NFC').toLowerCase();
     const oldParent = path.basename(path.dirname(oldPath)).normalize('NFC').toLowerCase();
 
     let pool = candidates;
     const parts = expectedHash.split('-');
-    if (parts.length === 3 && parts[0] === 'f1') {
+    if (parts.length === 3 && parts[0] === 'f1' && /^\d+$/.test(parts[1])) {
       const expectedSize = Number(parts[1]);
-      if (Number.isFinite(expectedSize)) {
+      if (Number.isSafeInteger(expectedSize)) {
         pool = candidates.filter((c) => c.size === expectedSize);
       }
     }
@@ -793,11 +1008,16 @@ export async function reconnectOfflineAssets(
     });
 
     for (const cand of sorted) {
-      if (matchesFileHash(cand.path, expectedHash)) {
-        hashMatchCache.set(expectedHash, cand.path);
-        return cand.path;
+      try {
+        if (matchesFileHash(cand.path, expectedHash)) {
+          hashMatchCache.set(expectedHash, cand.path);
+          return cand.path;
+        }
+      } catch {
+        // ignore transient unreadable file during reconnect scan
       }
     }
+    hashMatchCache.set(expectedHash, null);
     return null;
   };
 
@@ -919,6 +1139,28 @@ export async function reconnectOfflineAssets(
         }
       }
     }
+    for (const layer of proj.effects.layers ?? []) {
+      if (
+        layer.kind === 'media' &&
+        layer.mediaKind === 'video' &&
+        layer.mediaPath &&
+        !fs.existsSync(layer.mediaPath) &&
+        layer.mediaWidth &&
+        layer.mediaHeight &&
+        layer.mediaDuration
+      ) {
+        const hit = await findUnhashed(
+          layer.mediaPath,
+          layer.mediaWidth,
+          layer.mediaHeight,
+          layer.mediaDuration
+        );
+        if (hit) {
+          layer.mediaPath = hit;
+          changed = true;
+        }
+      }
+    }
   }
 
   for (const pool of library.sharedStitchPool) {
@@ -942,6 +1184,7 @@ export class MediaLibraryWatcher {
   private watcher: FSWatcher | null = null;
   private debounceTimer: NodeJS.Timeout | null = null;
   private watchedRoot = '';
+  private generation = 0;
 
   start(rootPath: string, onChanged: () => void): void {
     const resolved = path.resolve(rootPath);
@@ -949,25 +1192,36 @@ export class MediaLibraryWatcher {
     this.stop();
     if (!fs.existsSync(resolved)) return;
     this.watchedRoot = resolved;
+    const gen = ++this.generation;
 
     import('chokidar')
       .then(({ default: chokidar }) => {
-        if (this.watchedRoot !== resolved) return;
-        this.watcher = chokidar.watch(resolved, {
+        if (this.generation !== gen || this.watchedRoot !== resolved) return;
+        const w = chokidar.watch(resolved, {
           ignoreInitial: true,
           depth: 6,
-          ignored: /(^|[/\\])\../
+          ignored: (filePath: string) => {
+            const rel = path.relative(resolved, filePath);
+            if (!rel || rel.startsWith('..')) return false;
+            return rel.split(path.sep).some((seg) => seg.startsWith('.'));
+          }
         });
+        this.watcher = w;
         const trigger = () => {
+          if (this.generation !== gen) return;
           if (this.debounceTimer) clearTimeout(this.debounceTimer);
           this.debounceTimer = setTimeout(() => {
+            if (this.generation !== gen) return;
             onChanged();
           }, 300);
         };
-        this.watcher.on('add', trigger);
-        this.watcher.on('unlink', trigger);
-        this.watcher.on('addDir', trigger);
-        this.watcher.on('unlinkDir', trigger);
+        w.on('add', trigger);
+        w.on('unlink', trigger);
+        w.on('addDir', trigger);
+        w.on('unlinkDir', trigger);
+        w.on('error', () => {
+          // prevent unhandled EventEmitter error crash on deleted/unmounted dirs
+        });
       })
       .catch(() => {
         // optional in stripped environments
@@ -975,6 +1229,7 @@ export class MediaLibraryWatcher {
   }
 
   stop(): void {
+    this.generation += 1;
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;

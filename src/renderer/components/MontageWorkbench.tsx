@@ -61,6 +61,8 @@ import {
   useElementSize
 } from './SplitHandles';
 import { SequencePlayer, type SequenceSegment } from './SequencePlayer';
+import { subscribeRendererMediaCacheCleared } from './MediaCover';
+import { clipThumbCache, clipThumbKey } from '../utils/clipThumbCache';
 
 function isSourceAnalyzed(src: Source): boolean {
   return (
@@ -297,12 +299,15 @@ export const MontageWorkbench: React.FC = () => {
   // Right Pane Menus / Drag-drop / Thumbnails
   const [customTargetInput, setCustomTargetInput] = useState('');
   const [versionsOpen, setVersionsOpen] = useState(false);
+  const versionsRef = useRef<HTMLDivElement>(null);
   const [draggingClipIndex, setDraggingClipIndex] = useState<number | null>(null);
   const [dragStartSnapshotClips, setDragStartSnapshotClips] = useState<Clip[] | null>(null);
   const [dragPreviewClips, setDragPreviewClips] = useState<Clip[] | null>(null);
+  const didDropClipRef = useRef(false);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; source: Source } | null>(null);
   const [pendingRemoveSourceIDs, setPendingRemoveSourceIDs] = useState<string[] | null>(null);
-  const [clipThumbs, setClipThumbs] = useState<Record<string, string>>({});
+  const [, setClipThumbRevision] = useState(0);
+  const [clipThumbResetTick, setClipThumbResetTick] = useState(0);
   const candidatesListRef = useRef<HTMLDivElement>(null);
   const [aiDirectDoneNotice, setAiDirectDoneNotice] = useState<string | null>(null);
   const prevDirectingRef = useRef<{ projectID: string | null; active: boolean }>({
@@ -312,7 +317,43 @@ export const MontageWorkbench: React.FC = () => {
 
   useEffect(() => {
     setPendingRemoveSourceIDs(null);
+    setVersionsOpen(false);
+    setContextMenu(null);
   }, [project?.id]);
+
+  // Reset source-bound selections/marks when switching focus episode
+  useEffect(() => {
+    setCheckedDialogues({});
+    setMarkIn(null);
+    setMarkOut(null);
+  }, [focusSource?.id]);
+
+  // Drive SequencePlayer seek whenever store playback triggers a new playToken
+  useEffect(() => {
+    if (montagePlayback.playToken === 0) return;
+    const nextSeek = montagePlayback.mode === 'pick' ? 0 : Math.max(0, montagePlayback.playhead);
+    setSeekTarget(nextSeek);
+    setSeekToken((n) => n + 1);
+  }, [montagePlayback.playToken]);
+
+  // Dismiss version history popover on outside click or Escape
+  useEffect(() => {
+    if (!versionsOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (versionsRef.current && !versionsRef.current.contains(e.target as Node)) {
+        setVersionsOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.code === 'Escape') setVersionsOpen(false);
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [versionsOpen]);
 
   useEffect(() => {
     const pid = project?.id ?? null;
@@ -362,29 +403,54 @@ export const MontageWorkbench: React.FC = () => {
         }
         return;
       }
-      const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      const targetEl = e.target as HTMLElement | null;
+      const tag = targetEl?.tagName;
+      const isRangeInput =
+        tag === 'INPUT' && ((targetEl as HTMLInputElement).type || '').toLowerCase() === 'range';
+      const isEditable =
+        Boolean(targetEl?.isContentEditable) ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        (tag === 'INPUT' && !isRangeInput);
+      if (isEditable) return;
+
       const st = useStudioStore.getState();
       if (
         st.trimTarget ||
         st.showSettingsModal ||
+        st.showNewProjectModal ||
+        st.renameProjectTarget ||
         st.showAnalysisModal ||
         st.showBatchExportModal ||
-        st.editEpisodeSourceID
+        st.editEpisodeSourceID ||
+        st.exportPlayerRecord ||
+        st.snapshot?.pendingImportConflict ||
+        st.snapshot?.issue
       ) {
         return;
       }
 
+      const sourcePlayhead =
+        st.montagePlayback.mode === 'pick'
+          ? st.montagePlayback.from + st.montagePlayback.playhead
+          : st.montagePlayback.playhead;
+
       if (e.code === 'Space') {
         e.preventDefault();
         setMontagePlaying(!st.montagePlayback.isPlaying);
-      } else if (e.key === '[') {
+      } else if (e.key === '[' && st.montagePlayback.mode !== 'timeline') {
         e.preventDefault();
-        setMarkIn(Number(st.montagePlayback.playhead.toFixed(2)));
-      } else if (e.key === ']') {
+        setMarkIn(Number(sourcePlayhead.toFixed(2)));
+      } else if (e.key === ']' && st.montagePlayback.mode !== 'timeline') {
         e.preventDefault();
-        setMarkOut(Number(st.montagePlayback.playhead.toFixed(2)));
-      } else if (e.code === 'Enter' && markIn != null && markOut != null && focusSource) {
+        setMarkOut(Number(sourcePlayhead.toFixed(2)));
+      } else if (
+        e.code === 'Enter' &&
+        st.montagePlayback.mode !== 'timeline' &&
+        markIn != null &&
+        markOut != null &&
+        focusSource
+      ) {
         e.preventDefault();
         const a = Math.min(markIn, markOut);
         const b = Math.max(markIn, markOut);
@@ -410,6 +476,7 @@ export const MontageWorkbench: React.FC = () => {
         setMarkIn(null);
         setMarkOut(null);
         setContextMenu(null);
+        setVersionsOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -423,23 +490,79 @@ export const MontageWorkbench: React.FC = () => {
     return () => window.removeEventListener('mousedown', onDown);
   }, [contextMenu]);
 
-  // Preload thumbnails for timeline clips
   useEffect(() => {
-    if (!project) return;
-    let cancelled = false;
+    const offThumb = clipThumbCache.subscribe(() => setClipThumbRevision((n) => n + 1));
+    const offReset = subscribeRendererMediaCacheCleared(() =>
+      setClipThumbResetTick((n) => n + 1)
+    );
+    return () => {
+      offThumb();
+      offReset();
+    };
+  }, []);
+
+  // Preload thumbnails for timeline clips via shared bounded LRU cache
+  const clipThumbTargets = useMemo(() => {
+    if (!project) return [];
+    const byID = new Map(project.sources.map((s) => [s.id, s]));
+    const seen = new Set<string>();
+    const targets: Array<{ key: string; sourceID: string; start: number; sourcePath: string }> = [];
     for (const clip of project.clips) {
-      const key = `${clip.source}:${Math.round(clip.pick.start * 10)}`;
-      if (clipThumbs[key]) continue;
-      void window.dramacut.getThumbnailDataURL(clip.source, clip.pick.start).then((url) => {
-        if (!cancelled && url) {
-          setClipThumbs((prev) => ({ ...prev, [key]: url }));
-        }
+      const src = byID.get(clip.source);
+      const key = clipThumbKey(clip.source, clip.pick.start, src?.hash);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      targets.push({
+        key,
+        sourceID: clip.source,
+        start: clip.pick.start,
+        sourcePath: src?.path ?? ''
       });
     }
-    return () => {
-      cancelled = true;
+    return targets;
+  }, [project?.clips, project?.sources]);
+
+  const clipThumbSpec = useMemo(
+    () => clipThumbTargets.map((t) => `${t.key}@${t.sourcePath}`).join('|'),
+    [clipThumbTargets]
+  );
+
+  useEffect(() => {
+    if (!clipThumbSpec) return;
+    let disposed = false;
+    const retryTimers = new Set<number>();
+
+    const fetchWithRetry = (
+      target: { key: string; sourceID: string; start: number },
+      attempt: number
+    ) => {
+      if (disposed || clipThumbCache.has(target.key)) return;
+      void clipThumbCache
+        .load(target.key, () =>
+          window.dramacut.getThumbnailDataURL(target.sourceID, target.start)
+        )
+        .then((url) => {
+          if (disposed || url || attempt >= 2) return;
+          const timer = window.setTimeout(() => {
+            retryTimers.delete(timer);
+            fetchWithRetry(target, attempt + 1);
+          }, (attempt + 1) * 1200);
+          retryTimers.add(timer);
+        });
     };
-  }, [project?.clips]);
+
+    for (const target of clipThumbTargets) {
+      fetchWithRetry(target, 0);
+    }
+
+    return () => {
+      disposed = true;
+      for (const timer of retryTimers) {
+        window.clearTimeout(timer);
+      }
+      retryTimers.clear();
+    };
+  }, [clipThumbSpec, clipThumbResetTick]);
 
   // Sequence Segments for SequencePlayer
   const playerSegments = useMemo<SequenceSegment[]>(() => {
@@ -623,6 +746,7 @@ export const MontageWorkbench: React.FC = () => {
   };
 
   const handleDragStartClip = (idx: number) => {
+    didDropClipRef.current = false;
     setDraggingClipIndex(idx);
     setDragStartSnapshotClips([...project.clips]);
     setDragPreviewClips([...project.clips]);
@@ -639,12 +763,19 @@ export const MontageWorkbench: React.FC = () => {
   };
 
   const handleDragEndClip = () => {
+    const committed = didDropClipRef.current;
+    didDropClipRef.current = false;
     const finalClips = dragPreviewClips;
     const initialClips = dragStartSnapshotClips;
     setDraggingClipIndex(null);
     setDragStartSnapshotClips(null);
     setDragPreviewClips(null);
-    if (finalClips && initialClips && JSON.stringify(finalClips) !== JSON.stringify(initialClips)) {
+    if (
+      committed &&
+      finalClips &&
+      initialClips &&
+      JSON.stringify(finalClips) !== JSON.stringify(initialClips)
+    ) {
       void runStudioAction(() =>
         window.dramacut.setTimelineClips(finalClips, '已调整片段顺序（可用 ⌘Z 撤销）。')
       );
@@ -1248,7 +1379,12 @@ export const MontageWorkbench: React.FC = () => {
                   : '原片监视'}
             </span>
             <span className="truncate" style={{ fontSize: 12, fontWeight: 600 }}>
-              {focusSource ? `EP${String(focusSource.episode).padStart(2, '0')} · ${SourceLanguageHelper.sourceDisplayName(focusSource)}` : '未选择原片'}
+              {(() => {
+                const headerSource = activeVideoSource ?? focusSource;
+                return headerSource
+                  ? `EP${String(headerSource.episode).padStart(2, '0')} · ${SourceLanguageHelper.sourceDisplayName(headerSource)}`
+                  : '未选择原片';
+              })()}
             </span>
           </div>
 
@@ -1273,14 +1409,20 @@ export const MontageWorkbench: React.FC = () => {
               disabled={!focusSource}
               onClick={() => {
                 if (!focusSource) return;
-                const a = markIn ?? Math.max(0, montagePlayback.playhead - 2);
+                const currentSrcTime =
+                  montagePlayback.mode === 'pick'
+                    ? montagePlayback.from + montagePlayback.playhead
+                    : montagePlayback.mode === 'timeline'
+                      ? 0
+                      : montagePlayback.playhead;
+                const a = markIn ?? Math.max(0, currentSrcTime - 2);
                 const b = markOut ?? Math.min(focusSource.duration, a + 6);
                 setTrimTarget({
                   kind: 'appendFromSource',
                   sourceID: focusSource.id,
                   start: Math.min(a, b),
                   end: Math.max(a, b),
-                  initialPlayhead: montagePlayback.playhead
+                  initialPlayhead: currentSrcTime
                 });
               }}
             >
@@ -1403,13 +1545,25 @@ export const MontageWorkbench: React.FC = () => {
               <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
                 <button
                   className="dc-btn dc-btn-xs"
-                  onClick={() => setMarkIn(Number(montagePlayback.playhead.toFixed(2)))}
+                  onClick={() => {
+                    const srcTime =
+                      montagePlayback.mode === 'pick'
+                        ? montagePlayback.from + montagePlayback.playhead
+                        : montagePlayback.playhead;
+                    setMarkIn(Number(srcTime.toFixed(2)));
+                  }}
                 >
                   [ 设起点 {markIn != null ? clock(markIn) : ''}
                 </button>
                 <button
                   className="dc-btn dc-btn-xs"
-                  onClick={() => setMarkOut(Number(montagePlayback.playhead.toFixed(2)))}
+                  onClick={() => {
+                    const srcTime =
+                      montagePlayback.mode === 'pick'
+                        ? montagePlayback.from + montagePlayback.playhead
+                        : montagePlayback.playhead;
+                    setMarkOut(Number(srcTime.toFixed(2)));
+                  }}
                 >
                   ] 设终点 {markOut != null ? clock(markOut) : ''}
                 </button>
@@ -1810,7 +1964,7 @@ export const MontageWorkbench: React.FC = () => {
               </span>
             </div>
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+            <div ref={versionsRef} style={{ position: 'relative', display: 'flex', alignItems: 'center', gap: 4 }}>
               <button
                 className="dc-btn dc-btn-primary dc-btn-xs"
                 disabled={project.clips.length === 0}
@@ -1839,30 +1993,37 @@ export const MontageWorkbench: React.FC = () => {
               >
                 <History size={12} />
               </button>
-            </div>
 
-            {versionsOpen && (
-              <div
-                className="dc-context-menu"
-                style={{ top: '100%', right: 10, width: 220, maxHeight: 220, overflowY: 'auto' }}
-              >
-                {project.versions.map((ver, i) => (
-                  <button
-                    key={ver.id}
-                    className="dc-context-item"
-                    onClick={() => {
-                      setVersionsOpen(false);
-                      void runStudioAction(() => window.dramacut.restoreTimelineVersion(ver.id));
-                    }}
-                  >
-                    <span>版本 #{project.versions.length - i}</span>
-                    <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-tertiary)' }}>
-                      {ver.clips.length}段 · {clock(projectDuration(ver.clips))}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            )}
+              {versionsOpen && (
+                <div
+                  className="dc-context-menu"
+                  style={{
+                    position: 'absolute',
+                    top: 'calc(100% + 4px)',
+                    right: 0,
+                    width: 220,
+                    maxHeight: 220,
+                    overflowY: 'auto'
+                  }}
+                >
+                  {project.versions.map((ver, i) => (
+                    <button
+                      key={ver.id}
+                      className="dc-context-item"
+                      onClick={() => {
+                        setVersionsOpen(false);
+                        void runStudioAction(() => window.dramacut.restoreTimelineVersion(ver.id));
+                      }}
+                    >
+                      <span>版本 #{project.versions.length - i}</span>
+                      <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-tertiary)' }}>
+                        {ver.clips.length}段 · {clock(projectDuration(ver.clips))}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
 
           <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 8, display: 'flex', flexDirection: 'column', gap: 5 }}>
@@ -1873,8 +2034,8 @@ export const MontageWorkbench: React.FC = () => {
             ) : (
               (dragPreviewClips ?? project.clips).map((clip, idx) => {
                 const src = sourceByID.get(clip.source);
-                const thumbKey = `${clip.source}:${Math.round(clip.pick.start * 10)}`;
-                const thumbUrl = clipThumbs[thumbKey];
+                const thumbKey = clipThumbKey(clip.source, clip.pick.start, src?.hash);
+                const thumbUrl = clipThumbCache.get(thumbKey);
                 const isSelected = activeTimelineClipID === clip.id;
 
                 return (
@@ -1885,6 +2046,10 @@ export const MontageWorkbench: React.FC = () => {
                     onDragOver={(e) => {
                       e.preventDefault();
                       handleDragOverClip(idx);
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      didDropClipRef.current = true;
                     }}
                     onDragEnd={handleDragEndClip}
                     onClick={() => {
@@ -1913,7 +2078,7 @@ export const MontageWorkbench: React.FC = () => {
                         width: 32,
                         height: 44,
                         borderRadius: 4,
-                        background: '#080B10',
+                        background: thumbUrl ? '#080B10' : 'var(--card-secondary)',
                         overflow: 'hidden',
                         flexShrink: 0,
                         display: 'flex',
@@ -1922,7 +2087,13 @@ export const MontageWorkbench: React.FC = () => {
                       }}
                     >
                       {thumbUrl ? (
-                        <img src={thumbUrl} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                        <img
+                          src={thumbUrl}
+                          alt=""
+                          draggable={false}
+                          onError={() => clipThumbCache.invalidate(thumbKey)}
+                          style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+                        />
                       ) : (
                         <Film size={13} color="var(--text-tertiary)" />
                       )}
@@ -2026,9 +2197,13 @@ export const MontageWorkbench: React.FC = () => {
                     project.name,
                     'montage'
                   );
-                  const dest = await window.dramacut.pickSavePath(`${stem}.mp4`, defaultDir);
-                  if (dest) {
-                    await runStudioAction(() => window.dramacut.exportSingle(dest));
+                  try {
+                    const dest = await window.dramacut.pickSavePath(`${stem}.mp4`, defaultDir);
+                    if (dest) {
+                      await runStudioAction(() => window.dramacut.exportSingle(dest));
+                    }
+                  } catch {
+                    // ignore dialog errors
                   }
                 }}
               >
@@ -2040,8 +2215,8 @@ export const MontageWorkbench: React.FC = () => {
               disabled={project.clips.length === 0}
               title="保存混剪成片至 01_高光混剪 并送入特效台（同内容未改动时 0 秒复用）"
               onClick={async () => {
-                await runStudioAction(() => window.dramacut.sendMontageToEffects());
-                setActiveModule('effects');
+                const snap = await runStudioAction(() => window.dramacut.sendMontageToEffects());
+                if (snap) setActiveModule('effects');
               }}
             >
               <Wand2 size={13} />
@@ -2055,7 +2230,10 @@ export const MontageWorkbench: React.FC = () => {
       {contextMenu && (
         <div
           className="dc-context-menu"
-          style={{ left: contextMenu.x, top: contextMenu.y }}
+          style={{
+            left: Math.max(8, Math.min(contextMenu.x, window.innerWidth - 200)),
+            top: Math.max(8, Math.min(contextMenu.y, window.innerHeight - 210))
+          }}
           onMouseDown={(e) => e.stopPropagation()}
         >
           <button
@@ -2263,12 +2441,16 @@ const BatchExportModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
               <button
                 className="dc-btn dc-btn-xs"
                 onClick={async () => {
-                  const picked = await window.dramacut.pickFilesOrFolders({
-                    title: '选择本次批量导出父目录',
-                    multiple: false,
-                    directories: true
-                  });
-                  if (picked[0]) setCustomParentDir(picked[0]);
+                  try {
+                    const picked = await window.dramacut.pickFilesOrFolders({
+                      title: '选择本次批量导出父目录',
+                      multiple: false,
+                      directories: true
+                    });
+                    if (picked[0]) setCustomParentDir(picked[0]);
+                  } catch {
+                    // ignore dialog errors
+                  }
                 }}
               >
                 <FolderOpen size={11} />
@@ -2314,13 +2496,13 @@ const BatchExportModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
             className="dc-btn dc-btn-primary"
             disabled={chosen.length === 0}
             onClick={async () => {
-              await runStudioAction(() =>
+              const snap = await runStudioAction(() =>
                 window.dramacut.enqueueBatchExport(chosen, resolution, {
                   customParentDir: customParentDir.trim() || null,
                   batchName: customBatchName.trim() || null
                 })
               );
-              onClose();
+              if (snap) onClose();
             }}
           >
             加入导出队列 ({chosen.length})
@@ -2408,14 +2590,14 @@ const EditEpisodeModal: React.FC<{ sourceID: string; onClose: () => void }> = ({
               const audioIdx = audio === 'none' ? null : Number.parseInt(audio, 10);
               const changedAudioOrLang =
                 audioIdx !== (source.audio ?? null) || forcedLanguage !== source.forcedLanguage;
-              await runStudioAction(() =>
+              const snap = await runStudioAction(() =>
                 window.dramacut.updateSource(
                   source.id,
                   { episode: ep, audio: Number.isFinite(audioIdx as number) ? audioIdx : null, forcedLanguage },
                   changedAudioOrLang
                 )
               );
-              onClose();
+              if (snap) onClose();
             }}
           >
             保存设置

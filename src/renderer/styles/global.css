@@ -312,6 +312,10 @@ button:disabled {
   }
 }
 
+.dc-spin {
+  animation: spin 1s linear infinite;
+}
+
 /* Media Library Covers & Highlighting */
 .dc-checkerboard {
   background-color: var(--stage-bg);

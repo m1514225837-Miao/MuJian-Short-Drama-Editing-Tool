@@ -199,15 +199,19 @@ export class AnalysisRunner {
       if (res) return res;
       if (Date.now() >= deadline) break;
       await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(resolve, this.pollIntervalMs);
-        signal?.addEventListener(
-          'abort',
-          () => {
-            clearTimeout(timer);
-            reject(new DOMException('已取消', 'AbortError'));
-          },
-          { once: true }
-        );
+        if (signal?.aborted) {
+          reject(new DOMException('已取消', 'AbortError'));
+          return;
+        }
+        const onAbort = () => {
+          clearTimeout(timer);
+          reject(new DOMException('已取消', 'AbortError'));
+        };
+        const timer = setTimeout(() => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve();
+        }, this.pollIntervalMs);
+        signal?.addEventListener('abort', onAbort, { once: true });
       });
     }
     throw new Error('百炼仍在转录。已保留任务编号，再次开始可继续查询。');
@@ -294,7 +298,7 @@ export class AnalysisRunner {
 
     while (cursor < duration - 0.02) {
       if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
-      const length = await computeSilenceChunkLength(pseudoSource, cursor);
+      const length = await computeSilenceChunkLength(pseudoSource, cursor, signal);
       if (length <= 0.05) break;
 
       onProgress?.(`正在 AI 识别字幕（${clock(cursor)} / ${clock(duration)}）`);
@@ -310,12 +314,12 @@ export class AnalysisRunner {
         });
       } else if (bailian) {
         const client = new BailianService(this.service, bailian, voiceKey);
-        const audio = await extractAudioFLAC(pseudoSource, cursor, length);
+        const audio = await extractAudioFLAC(pseudoSource, cursor, length, signal);
         const id = await client.submitASR(audio, forcedLanguage, signal);
         onProgress?.(`已提交百炼识别字幕（${clock(cursor)} / ${clock(duration)}）`);
         result = await this.waitForBailian(client, id, noopAllow, signal);
       } else {
-        const audio = await extractAudioFLAC(pseudoSource, cursor, length);
+        const audio = await extractAudioFLAC(pseudoSource, cursor, length, signal);
         result = await this.service.transcribeGroq({
           audio,
           language: forcedLanguage,
@@ -374,7 +378,7 @@ export class AnalysisRunner {
       throw new Error('素材长度不足 1 秒。');
     }
 
-    if (source.through < source.duration - 0.001) {
+    if (source.audio != null && source.through < source.duration - 0.001) {
       if (localWhisper) {
         // validated inside whisper.transcribe
       } else if (bailian) {
@@ -402,7 +406,12 @@ export class AnalysisRunner {
           source.bailianTask.workspace.id === bailian.id) {
         length = source.bailianTask.length;
       } else {
-        length = await computeSilenceChunkLength(source, start);
+        length = await computeSilenceChunkLength(source, start, signal);
+      }
+      if (!Number.isFinite(length) || length <= 0.05) {
+        source.through = source.duration;
+        source.bailianTask = null;
+        break;
       }
 
       await save(source, `正在识别台词（${clock(start)} / ${clock(source.duration)}）`);
@@ -437,7 +446,7 @@ export class AnalysisRunner {
             throw err;
           }
         } else {
-          const audio = await extractAudioFLAC(source, start, length);
+          const audio = await extractAudioFLAC(source, start, length, signal);
           const est = bailianEstimateASR(bailian, length);
           await allow(est);
           const id = await client.submitASR(audio, source.forcedLanguage, signal);
@@ -454,9 +463,8 @@ export class AnalysisRunner {
             throw err;
           }
         }
-        source.bailianTask = null;
       } else {
-        const audio = await extractAudioFLAC(source, start, length);
+        const audio = await extractAudioFLAC(source, start, length, signal);
         const est = estimateVoiceCost(length, groqRatePerHour);
         await allow(est);
         result = await this.service.transcribeGroq({
@@ -469,6 +477,7 @@ export class AnalysisRunner {
         source.voiceCost += est;
       }
 
+      source.bailianTask = null;
       const { lines, languages } = voiceResultToDialogue(result, start, length);
       for (const l of languages) {
         const norm = SourceLanguageHelper.normalizeCode(l);
@@ -546,7 +555,7 @@ export class AnalysisRunner {
             textFiltered = true;
             const mid = Math.floor(dialogue.length / 2);
             const halves =
-              mid > 0 ? [dialogue.slice(0, mid), dialogue.slice(mid)] : [dialogue];
+              mid > 0 ? [dialogue.slice(0, mid), dialogue.slice(mid)] : [];
             for (const half of halves) {
               if (half.length === 0) continue;
               const subLines = half
@@ -607,7 +616,7 @@ export class AnalysisRunner {
       const uniqueTimes = Array.from(
         new Set(
           stamps.map((s) => {
-            const clamped = Math.min(Math.max(0, source.duration - 0.12), s);
+            const clamped = Math.max(0, Math.min(Math.max(0, source.duration - 0.12), s));
             return Math.floor(clamped * 10) / 10;
           })
         )
@@ -615,8 +624,17 @@ export class AnalysisRunner {
 
       const frames: Array<{ second: number; data: Buffer }> = [];
       for (const t of uniqueTimes) {
-        const jpg = await extractFrameJPEG(source, t);
-        frames.push({ second: t, data: jpg });
+        if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
+        let jpg = await extractFrameJPEG(source, t, signal);
+        if (jpg.length === 0 && t > 0.2) {
+          jpg = await extractFrameJPEG(source, Math.max(0, t - 0.25), signal);
+        }
+        if (jpg.length > 0) {
+          frames.push({ second: t, data: jpg });
+        }
+      }
+      if (uniqueTimes.length > 0 && frames.length === 0) {
+        throw new Error('无法读取候选画面，请检查素材是否损坏。');
       }
 
       const proposalsJSON = JSON.stringify(candidates);
@@ -742,12 +760,12 @@ export class AnalysisRunner {
     }
 
     const batchSize = 40;
-    let totalTranslated = 0;
+    const translatedSet = new Set<number>();
     const system = `你是资深海外短剧字幕翻译。把输入的多语种对白准确、口语化、紧凑地翻译为目标语言「${label}」，保留人称称谓与情绪张力。严格输出 JSON：{"items":[{"i":原序号,"t":"译文"}]}，不要漏掉任何序号。`;
 
-    for (let offset = 0; offset < pendingIndices.length; offset += batchSize) {
+    const translateChunk = async (chunk: number[]): Promise<void> => {
+      if (chunk.length === 0) return;
       if (params.signal?.aborted) throw new DOMException('已取消', 'AbortError');
-      const chunk = pendingIndices.slice(offset, offset + batchSize);
       const linesText = chunk.map((i) => `${i}: ${source.segments[i].text}`).join('\n');
       const user = `目标语言：${label}（${code}）\n待翻译台词（格式 序号: 原文）：\n${linesText}`;
       const est = bailianVision
@@ -755,40 +773,63 @@ export class AnalysisRunner {
         : AIService.estimateVisionCost(user, 0);
       await params.allow(est);
 
-      const res = await this.completeTextJSON({
-        system,
-        user,
-        key: params.gptKey,
-        bailianVision,
-        magpieVision,
-        openAIVision,
-        maxTokens: 2400,
-        signal: params.signal
-      });
+      let res: { text: string; input: number; output: number; cost: number };
+      try {
+        res = await this.completeTextJSON({
+          system,
+          user,
+          key: params.gptKey,
+          bailianVision,
+          magpieVision,
+          openAIVision,
+          maxTokens: 2400,
+          signal: params.signal
+        });
+      } catch (err) {
+        if (err instanceof ContentInspectionError) {
+          if (chunk.length > 1) {
+            const mid = Math.floor(chunk.length / 2);
+            await translateChunk(chunk.slice(0, mid));
+            await translateChunk(chunk.slice(mid));
+          }
+          return;
+        }
+        throw err;
+      }
+
       source.aiCost += res.cost;
       source.inputTokens += res.input;
       source.outputTokens += res.output;
 
-      const decoded = decodeJSONObject<{ items: Array<{ i: number; t: string }> }>(res.text);
+      const decoded = decodeJSONObject<{ items?: Array<{ i?: unknown; t?: unknown }> }>(res.text);
       if (!decoded || !Array.isArray(decoded.items)) {
+        await params.save(source, `翻译返回格式异常（已记录本次调用费用）`);
         throw new Error('模型返回的翻译格式无法解析，请稍后重试。');
       }
       const validSet = new Set(chunk);
       for (const item of decoded.items) {
-        if (!validSet.has(item.i)) continue;
+        if (!item || typeof item !== 'object') continue;
+        const idx = Number(item.i);
+        if (!Number.isInteger(idx) || !validSet.has(idx)) continue;
         const text = String(item.t ?? '').trim();
         if (text) {
-          source.segments[item.i].translations[code] = text;
-          totalTranslated += 1;
+          source.segments[idx].translations[code] = text;
+          translatedSet.add(idx);
         }
       }
+    };
+
+    for (let offset = 0; offset < pendingIndices.length; offset += batchSize) {
+      if (params.signal?.aborted) throw new DOMException('已取消', 'AbortError');
+      const chunk = pendingIndices.slice(offset, offset + batchSize);
+      await translateChunk(chunk);
       await params.save(
         source,
         `正在翻译为${label}（${Math.min(offset + chunk.length, pendingIndices.length)}/${pendingIndices.length} 句）`
       );
     }
 
-    return { source, translatedCount: totalTranslated };
+    return { source, translatedCount: translatedSet.size };
   }
 
   async directMontage(params: {
@@ -1013,6 +1054,9 @@ export class AnalysisRunner {
       : AIService.estimateVisionCost(user, 0);
     await allow(est);
 
+    const directorMaxTokens = isMultiSingleMode
+      ? Math.min(8192, Math.max(2400, sortedSources.length * 220))
+      : 2400;
     const res = await this.completeTextJSON({
       system,
       user,
@@ -1020,13 +1064,13 @@ export class AnalysisRunner {
       bailianVision,
       magpieVision,
       openAIVision,
-      maxTokens: 2400,
+      maxTokens: directorMaxTokens,
       signal
     });
     if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
 
     const decoded = decodeJSONObject<{
-      plans: Array<{ title: string; subtitle: string; badge: string; keys: string[] }>;
+      plans?: Array<{ title?: unknown; subtitle?: unknown; badge?: unknown; keys?: unknown }>;
     }>(res.text);
     if (!decoded || !Array.isArray(decoded.plans)) {
       throw new Error('AI 编导方案格式无法解析。');
@@ -1037,28 +1081,38 @@ export class AnalysisRunner {
       const preferChrono = (project.preferredCutStyle ?? '顺剪') === '顺剪';
       const perSourcePlan = new Map<string, MontageCandidate>();
       for (const plan of decoded.plans) {
+        if (!plan || typeof plan !== 'object' || !Array.isArray(plan.keys)) continue;
         const used = new Set<string>();
         let ownerID: string | null = null;
         const clips: Clip[] = [];
         for (const rawKey of plan.keys) {
+          if (typeof rawKey !== 'string') continue;
           const trimmed = rawKey.trim();
           const match = keyMap.get(trimmed);
           if (!match) continue;
           if (!ownerID) ownerID = match.source;
           if (match.source !== ownerID || used.has(trimmed)) continue;
           used.add(trimmed);
-          clips.push({ id: crypto.randomUUID().toUpperCase(), source: match.source, audio: match.audio, pick: match.pick });
+          clips.push({
+            id: crypto.randomUUID().toUpperCase(),
+            source: match.source,
+            audio: match.audio,
+            pick: { ...match.pick }
+          });
         }
         if (!ownerID || clips.length === 0 || perSourcePlan.has(ownerID)) continue;
         if (preferChrono) clips.sort((a, b) => a.pick.start - b.pick.start);
         const ep = sortedSources.find((s) => s.id === ownerID)?.episode ?? 1;
-        const rawTitle = plan.title.trim() || (preferChrono ? '顺剪独立版' : '投流独立版');
+        const rawTitle = String(plan.title ?? '').trim() || (preferChrono ? '顺剪独立版' : '投流独立版');
         const finalTitle = hasEpisodeMarker(rawTitle, ep) ? rawTitle : `第${ep}集 · ${rawTitle}`;
         perSourcePlan.set(ownerID, {
           id: crypto.randomUUID().toUpperCase(),
           title: finalTitle,
-          subtitle: plan.subtitle.trim() || `仅取第 ${ep} 集高光，独立编排成片`,
-          badge: formatAIBadge(plan.badge, preferChrono ? 'AI·单集顺剪' : 'AI单集'),
+          subtitle: String(plan.subtitle ?? '').trim() || `仅取第 ${ep} 集高光，独立编排成片`,
+          badge: formatAIBadge(
+            typeof plan.badge === 'string' ? plan.badge : undefined,
+            preferChrono ? 'AI·单集顺剪' : 'AI单集'
+          ),
           style: preferChrono ? '顺剪' : '混剪',
           score: Math.round(clips.reduce((s, c) => s + c.pick.score, 0) / clips.length),
           clips,
@@ -1083,31 +1137,40 @@ export class AnalysisRunner {
     const singleOnly =
       project.candidateScope === '单集独立' && sortedSources.length === 1 ? sortedSources[0] : null;
     for (const plan of decoded.plans) {
+      if (!plan || typeof plan !== 'object' || !Array.isArray(plan.keys)) continue;
       const used = new Set<string>();
       const clips: Clip[] = [];
       for (const rawKey of plan.keys) {
+        if (typeof rawKey !== 'string') continue;
         const trimmed = rawKey.trim();
         if (used.has(trimmed)) continue;
         const match = keyMap.get(trimmed);
         if (!match) continue;
         if (singleOnly && match.source !== singleOnly.id) continue;
         used.add(trimmed);
-        clips.push({ id: crypto.randomUUID().toUpperCase(), source: match.source, audio: match.audio, pick: match.pick });
+        clips.push({
+          id: crypto.randomUUID().toUpperCase(),
+          source: match.source,
+          audio: match.audio,
+          pick: { ...match.pick }
+        });
       }
       if (clips.length === 0) continue;
       const sig = clips.map((c) => `${c.source}:${c.pick.start}:${c.pick.end}`).join('|');
       if (seenSig.has(sig)) continue;
       seenSig.add(sig);
 
-      let title = plan.title.trim() || 'AI 编导方案';
+      let title = String(plan.title ?? '').trim() || 'AI 编导方案';
       if (singleOnly && !hasEpisodeMarker(title, singleOnly.episode)) {
         title = `第${singleOnly.episode}集 · ${title}`;
       }
       candidates.push({
         id: crypto.randomUUID().toUpperCase(),
         title,
-        subtitle: plan.subtitle.trim() || (singleOnly ? '本集人物主线连贯编排' : '跨集人物主线连贯编排'),
-        badge: formatAIBadge(plan.badge, 'AI编导'),
+        subtitle:
+          String(plan.subtitle ?? '').trim() ||
+          (singleOnly ? '本集人物主线连贯编排' : '跨集人物主线连贯编排'),
+        badge: formatAIBadge(typeof plan.badge === 'string' ? plan.badge : undefined, 'AI编导'),
         style: '混剪',
         score: Math.round(clips.reduce((s, c) => s + c.pick.score, 0) / clips.length),
         clips,

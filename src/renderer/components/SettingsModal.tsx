@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { CheckCircle2, Download, FolderOpen, Loader2, RefreshCw, ShieldCheck, Trash2, X, XCircle } from 'lucide-react';
 import {
   APPEARANCE_MODES,
@@ -9,12 +9,14 @@ import {
   VOICE_PROVIDERS,
   WHISPER_MODELS,
   type BailianRegion,
+  type CacheCategoryKey,
   type ConnectionTestReport,
   type DisplaySettings,
   type SecretsAvailability,
+  type StorageCacheSummary,
   type VoiceSettings
 } from '@shared/types';
-import { fileManagerLabel } from '@shared/theme';
+import { fileManagerLabel, formatFileSize } from '@shared/theme';
 import {
   EXPORT_MODULE_FOLDERS,
   getProjectExportDirPreview,
@@ -22,6 +24,7 @@ import {
   sanitizeNameSegment
 } from '@shared/export-naming';
 import { formatIPCError, getCurrentProject, runStudioAction, useStudioStore } from '../store/useStudioStore';
+import { clearRendererMediaCaches } from './MediaCover';
 
 function pickPulledModel(list: string[], currentModel: string): string {
   const cur = currentModel.trim();
@@ -68,13 +71,28 @@ export const SettingsModal: React.FC = () => {
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
 
+  const [cacheSummary, setCacheSummary] = useState<StorageCacheSummary | null>(null);
+  const [loadingCache, setLoadingCache] = useState(false);
+  const [clearingCacheMode, setClearingCacheMode] = useState<'all' | 'previews' | null>(null);
+  const [cacheNotice, setCacheNotice] = useState('');
+  const openSessionRef = useRef(0);
+
   useEffect(() => {
+    openSessionRef.current += 1;
+    const session = openSessionRef.current;
     if (!showSettingsModal) {
       setVoiceSettings(null);
       setDisplaySettings(null);
       setOpenAIModels([]);
       setMagpieModels([]);
       setModelNotice('');
+      setCacheNotice('');
+      setTesting(false);
+      setSaving(false);
+      setFetchingOpenAIModels(false);
+      setFetchingMagpieModels(false);
+      setLoadingCache(false);
+      setClearingCacheMode(null);
       return;
     }
     if (!snapshot) return;
@@ -83,14 +101,42 @@ export const SettingsModal: React.FC = () => {
     setOpenAIModels([]);
     setMagpieModels([]);
     setModelNotice('');
+    setCacheNotice('');
     setTestReport(null);
     setErrorMsg('');
     setGroqKey('');
     setOpenAIKey('');
     setMagpieKey('');
     setBailianKey('');
-    void window.dramacut.getSecretsAvailability().then(setSecrets);
+    void window.dramacut
+      .getSecretsAvailability()
+      .then((res) => {
+        if (openSessionRef.current === session) setSecrets(res);
+      })
+      .catch(() => {
+        // non-fatal secrets availability check failure
+      });
   }, [showSettingsModal]);
+
+  useEffect(() => {
+    if (!showSettingsModal || activeTab !== 'storage') return;
+    let cancelled = false;
+    setLoadingCache(true);
+    void window.dramacut
+      .getStorageCacheSummary()
+      .then((summary) => {
+        if (!cancelled) setCacheSummary(summary);
+      })
+      .catch(() => {
+        // non-fatal cache stats failure
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingCache(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [showSettingsModal, activeTab]);
 
   useEffect(() => {
     if (!showSettingsModal) return;
@@ -142,7 +188,53 @@ export const SettingsModal: React.FC = () => {
 
   const fmLabel = fileManagerLabel(snapshot.platform);
 
+  const refreshCacheSummary = async () => {
+    const session = openSessionRef.current;
+    setLoadingCache(true);
+    try {
+      const summary = await window.dramacut.getStorageCacheSummary();
+      if (openSessionRef.current !== session) return;
+      setCacheSummary(summary);
+    } catch (err) {
+      if (openSessionRef.current !== session) return;
+      setErrorMsg(formatIPCError(err));
+    } finally {
+      if (openSessionRef.current === session) setLoadingCache(false);
+    }
+  };
+
+  const handleClearCache = async (mode: 'all' | 'previews') => {
+    const session = openSessionRef.current;
+    setClearingCacheMode(mode);
+    setCacheNotice('');
+    setErrorMsg('');
+    try {
+      const categories: CacheCategoryKey[] | undefined = mode === 'previews' ? ['previews'] : undefined;
+      const res = await window.dramacut.clearStorageCache(categories);
+      if (mode === 'all') {
+        clearRendererMediaCaches();
+      }
+      if (openSessionRef.current !== session) return;
+      setCacheSummary(res.summary);
+      if (res.deletedFiles > 0) {
+        const skippedHint = res.skippedFiles > 0 ? `，另有 ${res.skippedFiles} 个占用中已跳过` : '';
+        setCacheNotice(`已释放 ${formatFileSize(res.freedBytes)}（清理 ${res.deletedFiles} 个文件${skippedHint}）`);
+      } else if (res.skippedFiles > 0) {
+        setCacheNotice(`有 ${res.skippedFiles} 个缓存文件正在使用中，未能清理`);
+      } else {
+        setCacheNotice(mode === 'previews' ? '当前没有可清理的临时预览视频' : '当前没有可清理的缓存文件');
+      }
+    } catch (err) {
+      if (openSessionRef.current !== session) return;
+      setErrorMsg(formatIPCError(err));
+    } finally {
+      if (openSessionRef.current === session) setClearingCacheMode(null);
+    }
+  };
+
   const handleSave = async () => {
+    if (saving) return;
+    const session = openSessionRef.current;
     setSaving(true);
     setErrorMsg('');
     try {
@@ -155,7 +247,7 @@ export const SettingsModal: React.FC = () => {
           bailianKey
         });
         useStudioStore.getState().setSnapshot(apiSnap);
-        closeSettings();
+        if (openSessionRef.current === session) closeSettings();
         return;
       }
 
@@ -180,15 +272,17 @@ export const SettingsModal: React.FC = () => {
         });
         useStudioStore.getState().setSnapshot(apiSnap);
       }
-      closeSettings();
+      if (openSessionRef.current === session) closeSettings();
     } catch (err) {
-      setErrorMsg(formatIPCError(err));
+      if (openSessionRef.current === session) setErrorMsg(formatIPCError(err));
     } finally {
-      setSaving(false);
+      if (openSessionRef.current === session) setSaving(false);
     }
   };
 
   const handleTest = async () => {
+    if (testing) return;
+    const session = openSessionRef.current;
     setTesting(true);
     try {
       const report = await window.dramacut.testConnections({
@@ -198,18 +292,20 @@ export const SettingsModal: React.FC = () => {
         magpieKey,
         bailianKey
       });
-      setTestReport(report);
+      if (openSessionRef.current === session) setTestReport(report);
     } catch (err) {
+      if (openSessionRef.current !== session) return;
+      const msg = formatIPCError(err);
       setTestReport({
         voiceOK: false,
-        voiceMessage: err instanceof Error ? err.message : String(err),
+        voiceMessage: msg,
         visionOK: false,
         visionMessage: '检测中断',
         allOK: false,
-        summaryText: err instanceof Error ? err.message : String(err)
+        summaryText: msg
       });
     } finally {
-      setTesting(false);
+      if (openSessionRef.current === session) setTesting(false);
     }
   };
 
@@ -486,16 +582,28 @@ export const SettingsModal: React.FC = () => {
                       <button
                         className="dc-btn dc-btn-xs"
                         onClick={async () => {
-                          const paths = await window.dramacut.pickFilesOrFolders({
-                            title: '选择 Whisper GGML 模型 (.bin)',
-                            multiple: false,
-                            filters: [{ name: 'Whisper Model', extensions: ['bin'] }]
-                          });
-                          if (paths[0]) {
-                            setVoiceSettings({
-                              ...voiceSettings,
-                              whisper: { ...voiceSettings.whisper, model: 'custom', customPath: paths[0] }
+                          const session = openSessionRef.current;
+                          try {
+                            const paths = await window.dramacut.pickFilesOrFolders({
+                              title: '选择 Whisper GGML 模型 (.bin)',
+                              multiple: false,
+                              filters: [{ name: 'Whisper Model', extensions: ['bin'] }]
                             });
+                            if (openSessionRef.current !== session) return;
+                            if (paths[0]) {
+                              setVoiceSettings((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      whisper: { ...prev.whisper, model: 'custom', customPath: paths[0] }
+                                    }
+                                  : prev
+                              );
+                            }
+                          } catch (err) {
+                            if (openSessionRef.current === session) {
+                              setErrorMsg(formatIPCError(err));
+                            }
                           }
                         }}
                       >
@@ -568,6 +676,7 @@ export const SettingsModal: React.FC = () => {
                         className="dc-btn dc-btn-xs"
                         disabled={fetchingOpenAIModels}
                         onClick={async () => {
+                          const session = openSessionRef.current;
                           setErrorMsg('');
                           setModelNotice('');
                           setFetchingOpenAIModels(true);
@@ -576,6 +685,7 @@ export const SettingsModal: React.FC = () => {
                               voiceSettings.openAI.baseURL,
                               openAIKey
                             );
+                            if (openSessionRef.current !== session) return;
                             setOpenAIModels(list);
                             const prevModel = voiceSettings.openAI.model.trim();
                             const nextModel = pickPulledModel(list, prevModel);
@@ -588,13 +698,17 @@ export const SettingsModal: React.FC = () => {
                               setModelNotice(`已拉取 ${list.length} 个模型`);
                             }
                           } catch (err) {
-                            setErrorMsg(formatIPCError(err));
+                            if (openSessionRef.current === session) {
+                              setErrorMsg(formatIPCError(err));
+                            }
                           } finally {
-                            setFetchingOpenAIModels(false);
+                            if (openSessionRef.current === session) {
+                              setFetchingOpenAIModels(false);
+                            }
                           }
                         }}
                       >
-                        {fetchingOpenAIModels ? <Loader2 size={11} /> : <RefreshCw size={11} />}
+                        {fetchingOpenAIModels ? <Loader2 size={11} className="dc-spin" /> : <RefreshCw size={11} />}
                         拉取模型
                       </button>
                     </div>
@@ -679,8 +793,15 @@ export const SettingsModal: React.FC = () => {
                         <button
                           className="dc-btn dc-btn-xs dc-btn-danger"
                           onClick={async () => {
-                            const next = await window.dramacut.clearMagpieKey();
-                            setSecrets(next);
+                            const session = openSessionRef.current;
+                            try {
+                              const next = await window.dramacut.clearMagpieKey();
+                              if (openSessionRef.current === session) setSecrets(next);
+                            } catch (err) {
+                              if (openSessionRef.current === session) {
+                                setErrorMsg(formatIPCError(err));
+                              }
+                            }
                           }}
                         >
                           <Trash2 size={11} />
@@ -708,6 +829,7 @@ export const SettingsModal: React.FC = () => {
                         className="dc-btn dc-btn-xs"
                         disabled={fetchingMagpieModels}
                         onClick={async () => {
+                          const session = openSessionRef.current;
                           setErrorMsg('');
                           setModelNotice('');
                           setFetchingMagpieModels(true);
@@ -717,6 +839,7 @@ export const SettingsModal: React.FC = () => {
                               voiceSettings.magpie.mode,
                               magpieKey
                             );
+                            if (openSessionRef.current !== session) return;
                             setMagpieModels(list);
                             const prevModel = voiceSettings.magpie.model.trim();
                             const nextModel = pickPulledModel(list, prevModel);
@@ -729,13 +852,17 @@ export const SettingsModal: React.FC = () => {
                               setModelNotice(`已拉取 ${list.length} 个模型`);
                             }
                           } catch (err) {
-                            setErrorMsg(formatIPCError(err));
+                            if (openSessionRef.current === session) {
+                              setErrorMsg(formatIPCError(err));
+                            }
                           } finally {
-                            setFetchingMagpieModels(false);
+                            if (openSessionRef.current === session) {
+                              setFetchingMagpieModels(false);
+                            }
                           }
                         }}
                       >
-                        {fetchingMagpieModels ? <Loader2 size={11} /> : <RefreshCw size={11} />}
+                        {fetchingMagpieModels ? <Loader2 size={11} className="dc-spin" /> : <RefreshCw size={11} />}
                         拉取模型
                       </button>
                     </div>
@@ -912,7 +1039,7 @@ export const SettingsModal: React.FC = () => {
                   </button>
                   <button
                     className="dc-btn dc-btn-xs"
-                    onClick={() => void window.dramacut.openInFileManager(exportRoot, false)}
+                    onClick={() => void window.dramacut.openInFileManager(exportRoot, false).catch(() => {})}
                   >
                     <FolderOpen size={11} />
                     在{fmLabel}打开
@@ -993,7 +1120,9 @@ export const SettingsModal: React.FC = () => {
                   <button
                     className="dc-btn dc-btn-xs"
                     onClick={() =>
-                      void window.dramacut.openInFileManager(snapshot.mediaLibrarySnapshot.rootPath, false)
+                      void window.dramacut
+                        .openInFileManager(snapshot.mediaLibrarySnapshot.rootPath, false)
+                        .catch(() => {})
                     }
                   >
                     <FolderOpen size={11} />
@@ -1002,18 +1131,189 @@ export const SettingsModal: React.FC = () => {
                 </div>
               </div>
 
-              <div style={{ padding: 12, borderRadius: 8, background: 'var(--card)', border: '1px solid var(--border)' }}>
-                <div style={{ fontSize: 12.5, fontWeight: 600, marginBottom: 4 }}>应用配置与缓存目录</div>
-                <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', wordBreak: 'break-all', marginBottom: 8 }}>
+              <div
+                style={{
+                  padding: 12,
+                  borderRadius: 8,
+                  background: 'var(--card)',
+                  border: '1px solid var(--border)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                  <div>
+                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>缓存管理</div>
+                    <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginTop: 2 }}>
+                      仅统计缩略图、波形与临时预览代理，可随时安全清理
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+                    <span className="mono" style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-primary)' }}>
+                      {loadingCache && !cacheSummary
+                        ? '统计中…'
+                        : formatFileSize(cacheSummary?.totalBytes ?? 0)}
+                    </span>
+                    <button
+                      className="dc-btn dc-btn-xs"
+                      disabled={loadingCache || clearingCacheMode !== null}
+                      onClick={() => void refreshCacheSummary()}
+                      title="重新统计缓存占用"
+                    >
+                      {loadingCache ? <Loader2 size={11} className="dc-spin" /> : <RefreshCw size={11} />}
+                      刷新
+                    </button>
+                  </div>
+                </div>
+
+                {cacheSummary && (
+                  <div
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
+                      gap: '6px 12px',
+                      padding: '8px 10px',
+                      borderRadius: 6,
+                      background: 'var(--panel)',
+                      border: '1px solid var(--border)'
+                    }}
+                  >
+                    {cacheSummary.categories.map((cat) => (
+                      <div
+                        key={cat.key}
+                        title={cat.description}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                          fontSize: 11.5
+                        }}
+                      >
+                        <span style={{ color: 'var(--text-secondary)' }}>{cat.label}</span>
+                        <span className="mono" style={{ fontSize: 11, color: 'var(--text-primary)' }}>
+                          {formatFileSize(cat.sizeBytes)}
+                          <span style={{ color: 'var(--text-tertiary)', marginLeft: 4 }}>
+                            ({cat.fileCount})
+                          </span>
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div style={{ fontSize: 11, color: 'var(--text-tertiary)', lineHeight: 1.5 }}>
+                  应用启动及生成新预览时会自动回收超过 3 天的临时预览残留；清理缓存不会影响项目工程、模板、素材库、API 密钥或本地语音模型。
+                </div>
+
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <button
+                    className={`dc-btn dc-btn-xs ${(cacheSummary?.totalFiles ?? 0) > 0 ? 'dc-btn-danger' : ''}`}
+                    disabled={
+                      clearingCacheMode !== null ||
+                      loadingCache ||
+                      !cacheSummary ||
+                      cacheSummary.totalFiles === 0
+                    }
+                    onClick={() => void handleClearCache('all')}
+                  >
+                    {clearingCacheMode === 'all' ? <Loader2 size={11} className="dc-spin" /> : <Trash2 size={11} />}
+                    {clearingCacheMode === 'all' ? '正在清理…' : '一键清理全部缓存'}
+                  </button>
+                  <button
+                    className="dc-btn dc-btn-xs"
+                    disabled={
+                      clearingCacheMode !== null ||
+                      loadingCache ||
+                      (cacheSummary?.categories.find((c) => c.key === 'previews')?.fileCount ?? 0) === 0
+                    }
+                    onClick={() => void handleClearCache('previews')}
+                  >
+                    {clearingCacheMode === 'previews' ? <Loader2 size={11} className="dc-spin" /> : <Trash2 size={11} />}
+                    仅清临时预览
+                  </button>
+                </div>
+
+                {cacheNotice && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      fontSize: 11.5,
+                      color: 'var(--success)'
+                    }}
+                  >
+                    <CheckCircle2 size={13} />
+                    <span>{cacheNotice}</span>
+                  </div>
+                )}
+              </div>
+
+              <div
+                style={{
+                  padding: 12,
+                  borderRadius: 8,
+                  background: 'var(--card)',
+                  border: '1px solid var(--border)'
+                }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                    marginBottom: 4
+                  }}
+                >
+                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>应用数据与配置</div>
+                  {cacheSummary && (
+                    <span className="mono" style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
+                      核心数据 {formatFileSize(cacheSummary.protectedDataBytes)}
+                      {cacheSummary.whisperModelsBytes > 0
+                        ? `（含模型 ${formatFileSize(cacheSummary.whisperModelsBytes)}）`
+                        : ''}
+                    </span>
+                  )}
+                </div>
+                <div style={{ fontSize: 11, color: 'var(--text-tertiary)', lineHeight: 1.5, marginBottom: 6 }}>
+                  保存项目工程、模板预设、偏好设置、API 密钥、自定义特效资产与本地语音模型，请勿直接删除此目录。
+                </div>
+                <div
+                  className="mono"
+                  style={{
+                    fontSize: 11,
+                    color: 'var(--text-secondary)',
+                    wordBreak: 'break-all',
+                    marginBottom: 8
+                  }}
+                >
                   {snapshot.storageRoot}
                 </div>
-                <button
-                  className="dc-btn dc-btn-xs"
-                  onClick={() => void window.dramacut.openInFileManager(snapshot.storageRoot, false)}
-                >
-                  <FolderOpen size={11} />
-                  打开配置与日志目录
-                </button>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  <button
+                    className="dc-btn dc-btn-xs"
+                    onClick={() =>
+                      void window.dramacut.openInFileManager(snapshot.storageRoot, false).catch(() => {})
+                    }
+                  >
+                    <FolderOpen size={11} />
+                    打开数据目录
+                  </button>
+                  {snapshot.crashLogsDir && (
+                    <button
+                      className="dc-btn dc-btn-xs"
+                      onClick={() =>
+                        void window.dramacut.openInFileManager(snapshot.crashLogsDir, false).catch(() => {})
+                      }
+                    >
+                      <FolderOpen size={11} />
+                      打开崩溃日志目录
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
             );
@@ -1068,7 +1368,7 @@ export const SettingsModal: React.FC = () => {
         >
           {activeTab === 'ai' ? (
             <button className="dc-btn" disabled={testing} onClick={() => void handleTest()}>
-              {testing ? <Loader2 size={13} /> : <ShieldCheck size={13} />}
+              {testing ? <Loader2 size={13} className="dc-spin" /> : <ShieldCheck size={13} />}
               测试接口连通性
             </button>
           ) : (

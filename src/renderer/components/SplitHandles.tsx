@@ -1,4 +1,6 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
 
 export function loadSplitNum(key: string, fallback: number): number {
   try {
@@ -28,61 +30,70 @@ export function saveSplitNum(key: string, val: number): void {
   }
 }
 
+export function clearSplitNum(key: string): void {
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    // ignore storage errors
+  }
+}
+
 /**
  * Callback-ref ResizeObserver hook that tracks an element's inner content size
- * (excluding padding and border) and handles conditional mounting reliably.
+ * (excluding padding and border) and handles conditional mounting and React 18
+ * StrictMode double-effect invocation reliably.
  */
 export function useElementSize<T extends HTMLElement>(): [
   (node: T | null) => void,
   { width: number; height: number }
 ] {
+  const [node, setNode] = useState<T | null>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
-  const roRef = useRef<ResizeObserver | null>(null);
 
-  const ref = useCallback((el: T | null) => {
-    if (roRef.current) {
-      roRef.current.disconnect();
-      roRef.current = null;
+  useIsomorphicLayoutEffect(() => {
+    if (!node) {
+      setSize((prev) => (prev.width === 0 && prev.height === 0 ? prev : { width: 0, height: 0 }));
+      return;
     }
-    if (!el) return;
 
-    const readNow = () => {
-      const style = window.getComputedStyle(el);
-      const padX = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
-      const padY = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
-      const w = Math.max(0, el.clientWidth - padX);
-      const h = Math.max(0, el.clientHeight - padY);
+    const updateSize = (w: number, h: number) => {
+      const safeW = Math.max(0, w);
+      const safeH = Math.max(0, h);
       setSize((prev) =>
-        Math.abs(prev.width - w) < 0.5 && Math.abs(prev.height - h) < 0.5 ? prev : { width: w, height: h }
+        Math.abs(prev.width - safeW) < 0.5 && Math.abs(prev.height - safeH) < 0.5
+          ? prev
+          : { width: safeW, height: safeH }
       );
     };
 
+    const readNow = () => {
+      const style = window.getComputedStyle(node);
+      const padX = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
+      const padY = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
+      updateSize(node.clientWidth - padX, node.clientHeight - padY);
+    };
+
     readNow();
+
+    let ro: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined') {
-      const ro = new ResizeObserver((entries) => {
+      ro = new ResizeObserver((entries) => {
         const entry = entries[0];
         if (!entry) return;
-        const w = entry.contentRect.width;
-        const h = entry.contentRect.height;
-        setSize((prev) =>
-          Math.abs(prev.width - w) < 0.5 && Math.abs(prev.height - h) < 0.5
-            ? prev
-            : { width: w, height: h }
-        );
+        updateSize(entry.contentRect.width, entry.contentRect.height);
       });
-      ro.observe(el);
-      roRef.current = ro;
+      ro.observe(node);
     }
-  }, []);
 
-  useEffect(() => {
+    window.addEventListener('resize', readNow);
+
     return () => {
-      roRef.current?.disconnect();
-      roRef.current = null;
+      ro?.disconnect();
+      window.removeEventListener('resize', readNow);
     };
-  }, []);
+  }, [node]);
 
-  return [ref, size];
+  return [setNode, size];
 }
 
 interface AxisDragCallbacks {

@@ -1,5 +1,7 @@
 import type {
   BailianRegion,
+  CacheCategoryKey,
+  CacheCleanupResult,
   CandidateScopeMode,
   Clip,
   ConnectionTestReport,
@@ -17,6 +19,7 @@ import type {
   EffectsRegionPreset,
   EffectsSFXSlot,
   EffectsSoundPack,
+  EffectsSubtitleConfig,
   EffectsTagDefaultPreset,
   EffectsTagGroup,
   EffectsTemplateConfig,
@@ -41,7 +44,11 @@ import type {
   StitchResolvedSlice,
   StitchStructureTemplate,
   StitchTemplateSlotSpec,
+  StorageCacheSummary,
   StudioStateSnapshot,
+  SubtitleCue,
+  SubtitleDisplayMode,
+  SubtitleWorkMode,
   VoiceSettings,
   WhisperModel
 } from './types';
@@ -353,11 +360,21 @@ export interface DramaCutAPI {
       pasteAtTime?: number | null;
       keepOriginalTiming?: boolean;
       scope?: EffectsLayerScope;
+      placement?: 'sameTrack' | 'newTrack';
     }
   ) => Promise<StudioStateSnapshot>;
-  duplicateEffectsLayer: (layerID: string) => Promise<StudioStateSnapshot>;
+  duplicateEffectsLayer: (
+    layerID: string,
+    options?: { newTrack?: boolean }
+  ) => Promise<StudioStateSnapshot>;
   splitEffectsLayerAt: (layerID: string, timelineTime: number) => Promise<StudioStateSnapshot>;
   deleteEffectsLayer: (layerID: string) => Promise<StudioStateSnapshot>;
+  updateEffectsTrack: (
+    trackID: string,
+    patch: { visible?: boolean; locked?: boolean }
+  ) => Promise<StudioStateSnapshot>;
+  deleteEffectsTrack: (trackID: string) => Promise<StudioStateSnapshot>;
+  detachEffectsLayerToNewTrack: (layerID: string) => Promise<StudioStateSnapshot>;
   updateEffectsV2Settings: (
     patch: Partial<{
       originalVolume: number;
@@ -388,6 +405,55 @@ export interface DramaCutAPI {
     playbackRate: number
   ) => Promise<StudioStateSnapshot>;
   resetEffectsVideoCuts: (itemID: string) => Promise<StudioStateSnapshot>;
+  updateEffectsSubtitleConfig: (
+    patch: Partial<EffectsSubtitleConfig>
+  ) => Promise<StudioStateSnapshot>;
+  setEffectsSubtitleWorkMode: (
+    itemID: string,
+    mode: SubtitleWorkMode,
+    applyToExisting?: boolean
+  ) => Promise<StudioStateSnapshot>;
+  addEffectsSubtitleCue: (
+    itemID: string,
+    options?: {
+      start?: number;
+      end?: number;
+      text?: string;
+      translation?: string;
+      coverOriginal?: boolean;
+      enabled?: boolean;
+    }
+  ) => Promise<{ snapshot: StudioStateSnapshot; createdCueID: string | null }>;
+  updateEffectsSubtitleCue: (
+    itemID: string,
+    cueID: string,
+    patch: Partial<SubtitleCue>
+  ) => Promise<StudioStateSnapshot>;
+  deleteEffectsSubtitleCue: (
+    itemID: string,
+    cueID: string
+  ) => Promise<StudioStateSnapshot>;
+  splitEffectsSubtitleCueAt: (
+    itemID: string,
+    cueID: string,
+    splitTime: number
+  ) => Promise<StudioStateSnapshot>;
+  clearEffectsSubtitleCues: (itemID: string) => Promise<StudioStateSnapshot>;
+  importSRTToEffectsVideo: (
+    itemID: string,
+    srtPath: string,
+    workMode?: SubtitleWorkMode
+  ) => Promise<StudioStateSnapshot>;
+  exportEffectsVideoSRT: (
+    itemID: string,
+    destinationPath: string,
+    displayMode?: SubtitleDisplayMode,
+    onlyEnabled?: boolean
+  ) => Promise<StudioStateSnapshot>;
+  enqueueTranscribeEffectsSubtitles: (
+    itemID: string,
+    workMode?: SubtitleWorkMode
+  ) => Promise<StudioStateSnapshot>;
   setEffectsPoolAssetTags: (
     assetKey: string,
     tags: string[]
@@ -485,6 +551,8 @@ export interface DramaCutAPI {
   toggleQuickAppearance: () => Promise<StudioStateSnapshot>;
   selectMediaLibraryFolder: () => Promise<StudioStateSnapshot>;
   selectExportFolder: () => Promise<StudioStateSnapshot>;
+  getStorageCacheSummary: () => Promise<StorageCacheSummary>;
+  clearStorageCache: (categories?: CacheCategoryKey[]) => Promise<CacheCleanupResult>;
   getSecretsAvailability: () => Promise<SecretsAvailability>;
   saveAPISettings: (params: {
     settings: VoiceSettings;
@@ -530,6 +598,13 @@ export interface DramaCutAPI {
     chunkRGBA: Uint8Array,
     done: boolean
   ) => void;
+  pushRenderedEffectsFrameChunk: (
+    requestId: string,
+    chunkRGBA: Uint8Array,
+    done: boolean,
+    failed?: boolean
+  ) => Promise<{ ok: boolean; cancelled: boolean }>;
+  onCancelEffectsFramesRequest: (listener: (requestId: string) => void) => () => void;
   onRenderEffectsLayerPNGRequest: (
     listener: (req: {
       requestId: string;
@@ -539,6 +614,16 @@ export interface DramaCutAPI {
     }) => void
   ) => () => void;
   sendRenderedEffectsLayerPNG: (requestId: string, pngBytes: Uint8Array | null) => void;
+  onRenderEffectsSubtitlePNGRequest: (
+    listener: (req: {
+      requestId: string;
+      width: number;
+      height: number;
+      cue: SubtitleCue;
+      config: EffectsSubtitleConfig;
+    }) => void
+  ) => () => void;
+  sendRenderedEffectsSubtitlePNG: (requestId: string, pngBytes: Uint8Array | null) => void;
   reportRendererError: (payload: {
     source: string;
     message: string;

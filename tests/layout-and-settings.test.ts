@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { LayoutMetrics } from '@shared/episode-parser';
 import { resolveSettingsOpenState } from '@shared/theme';
@@ -156,6 +158,153 @@ describe('LayoutMetrics resizable module boundaries & video floor protection', (
     const videoBox = LayoutMetrics.fittedVideoBox(innerW, stageHeight, 9 / 16);
     expect(videoBox.height).toBe(stageHeight);
     expect(innerW - videoBox.width).toBeLessThanOrEqual(1);
+  });
+
+  it('re-computes tight-fit and allows inward border dragging after window expands from default 1360x840', () => {
+    // 1. Initial tight-fit at default 1360x840 window (bodyWidth=1292, stageHeight=586)
+    const initialMinCenter = LayoutMetrics.minimumCenterWidth({
+      totalWidth: 1292,
+      totalHeight: 756,
+      stageHeight: 586,
+      horizontalChrome: 34,
+      videoWidth: 720,
+      videoHeight: 1280,
+      minLeft: 240,
+      minRight: 300
+    });
+    const initialTight = LayoutMetrics.tightFitSideWidths({
+      currentLeft: 280,
+      currentRight: 350,
+      minLeft: 240,
+      minRight: 300,
+      totalWidth: 1292,
+      minCenterWidth: initialMinCenter
+    });
+    expect(1292 - initialTight.left - initialTight.right - 16).toBe(initialMinCenter);
+
+    // 2. Window maximizes to ~1920x1020 (bodyWidth=1852, stageHeight=745)
+    const expandedTotalW = 1852;
+    const expandedStageH = 745;
+    const expandedMinCenter = LayoutMetrics.minimumCenterWidth({
+      totalWidth: expandedTotalW,
+      totalHeight: 936,
+      stageHeight: expandedStageH,
+      horizontalChrome: 34,
+      videoWidth: 720,
+      videoHeight: 1280,
+      minLeft: 240,
+      minRight: 300
+    });
+    const resolvedAfterExpand = LayoutMetrics.resolveSideWidths({
+      storedLeft: initialTight.left,
+      storedRight: initialTight.right,
+      minLeft: 240,
+      minRight: 300,
+      maxBudget: Math.max(540, expandedTotalW - expandedMinCenter - 16)
+    });
+    const expandedCenterW = expandedTotalW - resolvedAfterExpand.left - resolvedAfterExpand.right - 16;
+    expect(expandedCenterW).toBeGreaterThan(expandedMinCenter + 12);
+
+    // Dragging left edge inward must move smoothly right up to expandedMinCenter
+    const draggedLeft = LayoutMetrics.clampDragSideWidth({
+      startWidth: resolvedAfterExpand.left,
+      otherSideWidth: resolvedAfterExpand.right,
+      delta: 200,
+      minWidth: 240,
+      totalWidth: expandedTotalW,
+      minCenterWidth: expandedMinCenter
+    });
+    expect(draggedLeft).toBe(resolvedAfterExpand.left + 200);
+
+    // Clicking tight-fit again snaps center tightly to expanded full-height portrait video
+    const expandedTight = LayoutMetrics.tightFitSideWidths({
+      currentLeft: resolvedAfterExpand.left,
+      currentRight: resolvedAfterExpand.right,
+      minLeft: 240,
+      minRight: 300,
+      totalWidth: expandedTotalW,
+      minCenterWidth: expandedMinCenter
+    });
+    const finalCenterW = expandedTotalW - expandedTight.left - expandedTight.right - 16;
+    expect(finalCenterW).toBe(expandedMinCenter);
+    const finalBox = LayoutMetrics.fittedVideoBox(finalCenterW - 34, expandedStageH, 9 / 16);
+    expect(finalBox.height).toBe(expandedStageH);
+    expect(finalCenterW - 34 - finalBox.width).toBeLessThanOrEqual(1);
+  });
+
+  it('keeps useElementSize ResizeObserver lifecycle paired inside a node-dependent effect (React 18 StrictMode safe)', () => {
+    const src = fs.readFileSync(path.resolve('src/renderer/components/SplitHandles.tsx'), 'utf8');
+    const hookStart = src.indexOf('export function useElementSize');
+    const hookEnd = src.indexOf('interface AxisDragCallbacks');
+    expect(hookStart).toBeGreaterThan(-1);
+    expect(hookEnd).toBeGreaterThan(hookStart);
+    const hookBody = src.slice(hookStart, hookEnd);
+
+    // Must store attached DOM node in state and manage ResizeObserver setup+teardown in the same [node] effect
+    expect(hookBody).toMatch(/useState<T \| null>\(null\)/);
+    expect(hookBody).toMatch(/useIsomorphicLayoutEffect\(/);
+    expect(hookBody).toMatch(/new ResizeObserver/);
+    expect(hookBody).toMatch(/ro\.observe\(node\)/);
+    expect(hookBody).toMatch(/ro\?\.disconnect\(\)/);
+    expect(hookBody).toMatch(/window\.addEventListener\('resize', readNow\)/);
+    expect(hookBody).toMatch(/window\.removeEventListener\('resize', readNow\)/);
+    expect(hookBody).toMatch(/\},\s*\[node\]\);/);
+    // Regression guard: never disconnect a callback-ref observer inside an empty-deps cleanup effect
+    expect(hookBody).not.toMatch(/useEffect\(\(\)\s*=>\s*\{\s*return\s*\(\)\s*=>\s*\{\s*roRef\.current\?\.disconnect\(\)/);
+  });
+
+  it('gives EffectsWorkbench larger left/right defaults, compact center floor, and proportional 9:16 stage scaling', () => {
+    // Default 1360x840 window (bodyWidth = 1292): wider left/right than legacy 336/340, compact center
+    const minCenter1360 = LayoutMetrics.effectsMinimumCenterWidth({ totalWidth: 1292 });
+    const def1360 = LayoutMetrics.effectsDefaultSideWidths({
+      totalWidth: 1292,
+      minCenterWidth: minCenter1360
+    });
+    const center1360 = 1292 - def1360.left - def1360.right - 16;
+    expect(minCenter1360).toBe(296);
+    expect(def1360.left).toBeGreaterThanOrEqual(480);
+    expect(def1360.right).toBeGreaterThanOrEqual(440);
+    expect(center1360).toBeGreaterThanOrEqual(minCenter1360);
+    expect(center1360).toBeLessThanOrEqual(360);
+
+    // Wide 1920x1080 window (bodyWidth = 1852): side panels scale generously while center stays compact
+    const minCenter1920 = LayoutMetrics.effectsMinimumCenterWidth({ totalWidth: 1852 });
+    const def1920 = LayoutMetrics.effectsDefaultSideWidths({
+      totalWidth: 1852,
+      minCenterWidth: minCenter1920
+    });
+    const center1920 = 1852 - def1920.left - def1920.right - 16;
+    expect(minCenter1920).toBe(296);
+    expect(def1920.left).toBeGreaterThanOrEqual(750);
+    expect(def1920.right).toBeGreaterThanOrEqual(500);
+    expect(center1920).toBeLessThanOrEqual(440);
+
+    // Minimum 1100x680 window (bodyWidth = 1032): resolves cleanly without dipping below minCenterW
+    const minCenter1100 = LayoutMetrics.effectsMinimumCenterWidth({ totalWidth: 1032 });
+    const def1100 = LayoutMetrics.effectsDefaultSideWidths({
+      totalWidth: 1032,
+      minCenterWidth: minCenter1100
+    });
+    const center1100 = 1032 - def1100.left - def1100.right - 16;
+    expect(def1100.left).toBeGreaterThanOrEqual(300);
+    expect(def1100.right).toBeGreaterThanOrEqual(320);
+    expect(center1100).toBeGreaterThanOrEqual(minCenter1100);
+
+    // Dragging center down to minCenterW scales a tall 9:16 stage proportionally without distortion
+    const narrowStageW = minCenter1920 - 16;
+    const fitted = LayoutMetrics.fittedVideoBox(narrowStageW, 660, 9 / 16);
+    expect(fitted.width).toBe(narrowStageW);
+    expect(Math.abs(fitted.width / fitted.height - 9 / 16)).toBeLessThan(0.01);
+  });
+
+  it('uses dynamic auto-fill effects pool grid, fitted 9:16 stage box, and non-overlapping stage top bar in EffectsWorkbench', () => {
+    const src = fs.readFileSync(path.resolve('src/renderer/components/EffectsWorkbench.tsx'), 'utf8');
+    expect(src).toContain("gridTemplateColumns: 'repeat(auto-fill, minmax(132px, 1fr))'");
+    expect(src).toContain('LayoutMetrics.effectsMinimumCenterWidth(');
+    expect(src).toContain('LayoutMetrics.effectsDefaultSideWidths(');
+    expect(src).toContain('LayoutMetrics.fittedVideoBox(stageSize.width, stageSize.height, 9 / 16)');
+    expect(src).toContain('isWideStageHeader');
+    expect(src).toContain("whiteSpace: 'nowrap'");
   });
 });
 

@@ -320,9 +320,14 @@ export function getStitchSlotsReadiness(slots: StitchSlot[]): StitchSlotsReadine
 
 export function stitchItemRawDuration(item: StitchItem): number {
   if (item.payload.kind === 'videoFile') {
-    return Math.max(0.1, item.payload.rawDuration);
+    const raw = item.payload.rawDuration;
+    return Number.isFinite(raw) ? Math.max(0.1, raw) : 0.1;
   }
-  return Math.max(0.1, item.payload.clips.reduce((acc, c) => acc + Math.max(0.1, clipLength(c)), 0));
+  const sum = item.payload.clips.reduce((acc, c) => {
+    const len = clipLength(c);
+    return acc + (Number.isFinite(len) && len >= 0.08 ? len : 0);
+  }, 0);
+  return Math.max(0.1, sum);
 }
 
 export function stitchItemEffectiveRange(item: StitchItem): {
@@ -333,8 +338,10 @@ export function stitchItemEffectiveRange(item: StitchItem): {
   isTrimmed: boolean;
 } {
   const raw = stitchItemRawDuration(item);
-  const start = Math.max(0, Math.min(Math.max(0, raw - 0.1), item.trimStart));
-  const end = Math.max(Math.min(raw, start + 0.1), Math.min(raw, item.trimEnd));
+  const rawStart = Number.isFinite(item.trimStart) ? item.trimStart : 0;
+  const rawEnd = Number.isFinite(item.trimEnd) ? item.trimEnd : raw;
+  const start = Math.max(0, Math.min(Math.max(0, raw - 0.1), rawStart));
+  const end = Math.max(Math.min(raw, start + 0.1), Math.min(raw, rawEnd));
   const duration = Math.max(0.1, end - start);
   const isTrimmed = start > 0.05 || end < raw - 0.05;
   return { rawDuration: raw, start, end, duration, isTrimmed };
@@ -412,7 +419,9 @@ export function resolveStitchItemSlices(
   let cursor = 0;
 
   for (const clip of item.payload.clips) {
-    const clipLen = Math.max(0.1, clipLength(clip));
+    const rawClipLen = clipLength(clip);
+    if (!Number.isFinite(rawClipLen) || rawClipLen < 0.08) continue;
+    const clipLen = rawClipLen;
     const clipEndCursor = cursor + clipLen;
     if (clipEndCursor > range.start && cursor < range.end) {
       const segStartOffset = Math.max(range.start, cursor) - cursor;
@@ -428,8 +437,9 @@ export function resolveStitchItemSlices(
         const w = live?.width ?? ref?.width ?? 720;
         const h = live?.height ?? ref?.height ?? 1280;
         const actualStart = Math.max(0, clip.pick.start + segStartOffset);
-        const maxAvail = Math.max(0.05, totalDur - actualStart);
-        const actualDur = Math.min(maxAvail, segEndOffset - segStartOffset);
+        const maxAvail = Math.max(0, totalDur - actualStart);
+        const pickAvail = Math.max(0, clip.pick.end - actualStart);
+        const actualDur = Math.min(maxAvail, pickAvail, segEndOffset - segStartOffset);
         if (actualDur >= 0.08) {
           resolved.push({
             path: filePath,
@@ -524,7 +534,9 @@ export const StitchCombiner = {
     randomCount: number;
     maxLimit?: number;
   }): StitchCombination[] {
-    const maxLimit = params.maxLimit ?? this.maxGeneratedCombinations;
+    const rawLimit = params.maxLimit ?? this.maxGeneratedCombinations;
+    const maxLimit = Number.isFinite(rawLimit) ? Math.floor(rawLimit) : this.maxGeneratedCombinations;
+    if (maxLimit <= 0) return [];
     const activeSlots = params.slots.map((slot) => ({
       slotID: slot.id,
       slotName: slot.name,
@@ -539,7 +551,8 @@ export const StitchCombiner = {
     if (params.mode === '全量穷举生成') {
       sequences = this.buildCartesian(activeSlots, Math.min(total, maxLimit));
     } else {
-      const target = Math.max(1, Math.min(params.randomCount, Math.min(total, maxLimit)));
+      const safeRandom = Number.isFinite(params.randomCount) ? Math.floor(params.randomCount) : 1;
+      const target = Math.max(1, Math.min(safeRandom, Math.min(total, maxLimit)));
       if (total <= this.maxPoolCartesianSize) {
         sequences = this.sampleBalancedFromFullPool(activeSlots, target, total);
       } else {
@@ -559,23 +572,30 @@ export const StitchCombiner = {
     activeSlots: Array<{ slotID: string; slotName: string; items: StitchItem[] }>,
     limit: number
   ): StitchCombinationSegment[][] {
+    const safeLimit = Number.isFinite(limit) ? Math.floor(limit) : 0;
+    if (safeLimit <= 0 || activeSlots.length === 0) return [];
     let sequences: StitchCombinationSegment[][] = [[]];
     for (const entry of activeSlots) {
       const next: StitchCombinationSegment[][] = [];
       for (const prefix of sequences) {
         for (const item of entry.items) {
+          const clonedPrefix = prefix.map((seg) => ({
+            ...seg,
+            id: makeUUID(),
+            item: structuredClone(seg.item)
+          }));
           next.push([
-            ...prefix,
+            ...clonedPrefix,
             {
               id: makeUUID(),
               slotID: entry.slotID,
               slotName: entry.slotName,
-              item
+              item: structuredClone(item)
             }
           ]);
-          if (next.length >= limit) break;
+          if (next.length >= safeLimit) break;
         }
-        if (next.length >= limit) break;
+        if (next.length >= safeLimit) break;
       }
       sequences = next;
     }
@@ -656,7 +676,7 @@ export const StitchCombiner = {
             id: makeUUID(),
             slotID: entry.slotID,
             slotName: entry.slotName,
-            item: pickedItem
+            item: structuredClone(pickedItem)
           });
         }
         const sig = seq.map((s) => `${s.slotID}:${s.item.id}`).join('|');

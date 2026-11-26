@@ -71,14 +71,54 @@ function main() {
         console.log(`Copied ${binName} -> ${dst}`);
       }
     }
+    // On Windows, companion .dll files (e.g. whisper.dll, ggml*.dll) must live next to .exe in bin/
+    if (platform.startsWith('win32-')) {
+      for (const searchDir of [absFrom, path.join(absFrom, 'bin'), path.join(absFrom, 'lib')]) {
+        if (!fs.existsSync(searchDir)) continue;
+        for (const entry of fs.readdirSync(searchDir, { withFileTypes: true })) {
+          if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.dll')) continue;
+          const src = path.join(searchDir, entry.name);
+          const dst = path.join(binDir, entry.name);
+          fs.copyFileSync(src, dst);
+          console.log(`Copied DLL ${entry.name} -> ${dst}`);
+        }
+      }
+    }
     const libSrc = path.join(absFrom, 'lib');
+    const libDst = path.join(ROOT, 'resources', 'runtime', platform, 'lib');
     if (fs.existsSync(libSrc)) {
-      const libDst = path.join(ROOT, 'resources', 'runtime', platform, 'lib');
       fs.mkdirSync(libDst, { recursive: true });
       for (const file of fs.readdirSync(libSrc)) {
+        if (file.startsWith('.')) continue;
         const src = path.join(libSrc, file);
-        if (fs.statSync(src).isFile()) {
-          fs.copyFileSync(src, path.join(libDst, file));
+        const dst = path.join(libDst, file);
+        const lstat = fs.lstatSync(src);
+        if (lstat.isSymbolicLink()) {
+          if (fs.existsSync(dst) || fs.lstatSync(dst, { throwIfNoEntry: false })) {
+            fs.rmSync(dst, { force: true });
+          }
+          fs.symlinkSync(fs.readlinkSync(src), dst);
+        } else if (lstat.isFile()) {
+          fs.copyFileSync(src, dst);
+          if (!platform.startsWith('win32-')) fs.chmodSync(dst, 0o755);
+        }
+      }
+    }
+    if (platform.startsWith('darwin-') && process.platform === 'darwin') {
+      if (fs.existsSync(libDst)) {
+        for (const file of fs.readdirSync(libDst)) {
+          if (file.startsWith('.')) continue;
+          const p = path.join(libDst, file);
+          if (fs.lstatSync(p).isFile()) {
+            execFileSync('codesign', ['--force', '--sign', '-', p], { stdio: 'ignore' });
+          }
+        }
+      }
+      for (const file of fs.readdirSync(binDir)) {
+        if (file.startsWith('.')) continue;
+        const p = path.join(binDir, file);
+        if (fs.lstatSync(p).isFile()) {
+          execFileSync('codesign', ['--force', '--sign', '-', p], { stdio: 'ignore' });
         }
       }
     }

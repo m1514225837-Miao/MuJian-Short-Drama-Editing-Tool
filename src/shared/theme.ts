@@ -82,6 +82,8 @@ export function roleColor(role: NarrativeRole, palette: StudioPalette): string {
       return '#A855F7';
     case 'resolution':
       return palette.success;
+    default:
+      return palette.processing;
   }
 }
 
@@ -105,12 +107,17 @@ export function clock(seconds: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${frac}`;
 }
 
+const SAFE_FILENAME_RESERVED_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+
 export function safeFilename(raw: string): string {
-  let clean = raw.trim();
+  let clean = (raw ?? '').replace(/[\x00-\x1f\x7f]+/g, '').trim();
   for (const ch of ['/', ':', '\\', '?', '%', '*', '|', '"', '<', '>']) {
     clean = clean.split(ch).join('-');
   }
-  return clean.trim() || '幕剪成品';
+  clean = clean.replace(/[. ]+$/g, '').trim();
+  if (!clean || clean === '.' || clean === '..') return '幕剪成品';
+  if (SAFE_FILENAME_RESERVED_RE.test(clean)) return `_${clean}`;
+  return clean;
 }
 
 export function formatFileSize(bytes: number): string {
@@ -127,7 +134,8 @@ export function formatFileSize(bytes: number): string {
 }
 
 export function formatShortDate(ms: number): string {
-  const d = new Date(ms || Date.now());
+  const safeMs = Number.isFinite(ms) && ms > 0 ? ms : Date.now();
+  const d = new Date(safeMs);
   const y = d.getFullYear();
   const m = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');
@@ -159,7 +167,8 @@ export function toMediaURL(filePath: string): string {
 }
 
 export function pathBasename(filePath: string): string {
-  const normalized = filePath.replace(/\\/g, '/');
+  const normalized = filePath.replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!normalized) return filePath.startsWith('/') ? '/' : '';
   const idx = normalized.lastIndexOf('/');
   return idx >= 0 ? normalized.slice(idx + 1) : normalized;
 }
@@ -176,7 +185,9 @@ export function pathParentName(filePath: string): string {
   if (idx <= 0) return '';
   const parent = normalized.slice(0, idx);
   const pIdx = parent.lastIndexOf('/');
-  return pIdx >= 0 ? parent.slice(pIdx + 1) : parent;
+  const segment = pIdx >= 0 ? parent.slice(pIdx + 1) : parent;
+  if (/^[a-zA-Z]:$/.test(segment)) return '';
+  return segment;
 }
 
 export type SettingsTab = 'ai' | 'storage' | 'display';

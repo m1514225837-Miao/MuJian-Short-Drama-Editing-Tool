@@ -37,11 +37,12 @@ import {
   isLayerFontMissing
 } from '@shared/effects-v2';
 import { formatFileSize } from '@shared/theme';
-import { runStudioAction, useStudioStore } from '../store/useStudioStore';
+import { formatIPCError, runStudioAction, useStudioStore } from '../store/useStudioStore';
 import {
   getEffectsFontLoadStatus,
   subscribeEffectsFontsLoaded
 } from '../utils/effectsFontLoader';
+import { ImeTextarea } from './ImeFields';
 
 // ============================================================================
 // 1. Custom Font Picker Dropdown (with live glyph rendering)
@@ -401,9 +402,13 @@ export const EffectsTextInspectorPanel: React.FC<EffectsTextInspectorPanelProps>
     const clean = presetName.trim();
     if (!clean) return;
     const spec = extractTextStyleSpecFromLayer(layer);
-    await runStudioAction(() => window.dramacut.saveEffectsTextStylePreset(clean, spec));
-    setPresetName('');
-    setSavingPreset(false);
+    const snap = await runStudioAction(() =>
+      window.dramacut.saveEffectsTextStylePreset(clean, spec)
+    );
+    if (snap) {
+      setPresetName('');
+      setSavingPreset(false);
+    }
   };
 
   return (
@@ -464,12 +469,13 @@ export const EffectsTextInspectorPanel: React.FC<EffectsTextInspectorPanelProps>
           <span style={{ fontSize: 10, color: 'var(--text-tertiary)' }}>画布双击可直接改字</span>
         </div>
 
-        <textarea
+        <ImeTextarea
           className="dc-input"
+          resetKey={layer.id}
           rows={3}
           placeholder="输入标题文案或免责声明…"
           value={layer.text ?? ''}
-          onChange={(e) => onPatch({ text: e.target.value })}
+          onCommit={(nextVal) => onPatch({ text: nextVal })}
         />
 
         {/* Font Picker + Manage Button */}
@@ -613,7 +619,7 @@ export const EffectsTextInspectorPanel: React.FC<EffectsTextInspectorPanelProps>
               value={presetName}
               onChange={(e) => setPresetName(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter') void handleSaveStylePreset();
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) void handleSaveStylePreset();
                 if (e.key === 'Escape') setSavingPreset(false);
               }}
               style={{ flex: 1, padding: '3px 7px', fontSize: 11 }}
@@ -1040,6 +1046,19 @@ export const EffectsFontManagerModal: React.FC<EffectsFontManagerModalProps> = (
 
   useEffect(() => subscribeEffectsFontsLoaded(() => setFontRev((n) => n + 1)), []);
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (renamingId) {
+        setRenamingId(null);
+      } else {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [renamingId, onClose]);
+
   const filteredFonts = useMemo(() => {
     const q = search.trim().toLowerCase();
     if (!q) return fonts;
@@ -1088,27 +1107,37 @@ export const EffectsFontManagerModal: React.FC<EffectsFontManagerModalProps> = (
   };
 
   const handlePickFiles = async () => {
-    const paths = await window.dramacut.pickFilesOrFolders({
-      title: '选择要导入的商用字体文件（.ttf / .otf / .woff / .woff2）',
-      multiple: true,
-      directories: false,
-      filters: [{ name: '字体文件', extensions: ['ttf', 'otf', 'woff', 'woff2'] }]
-    });
-    await runImportPaths(paths);
+    try {
+      const paths = await window.dramacut.pickFilesOrFolders({
+        title: '选择要导入的商用字体文件（.ttf / .otf / .woff / .woff2）',
+        multiple: true,
+        directories: false,
+        filters: [{ name: '字体文件', extensions: ['ttf', 'otf', 'woff', 'woff2'] }]
+      });
+      await runImportPaths(paths);
+    } catch (err) {
+      setImportNotice({ kind: 'warning', text: formatIPCError(err) });
+    }
   };
 
   const handlePickFolder = async () => {
-    const paths = await window.dramacut.pickFilesOrFolders({
-      title: '选择包含字体的文件夹（自动递归导入）',
-      multiple: true,
-      directories: true
-    });
-    await runImportPaths(paths);
+    try {
+      const paths = await window.dramacut.pickFilesOrFolders({
+        title: '选择包含字体的文件夹（自动递归导入）',
+        multiple: true,
+        directories: true
+      });
+      await runImportPaths(paths);
+    } catch (err) {
+      setImportNotice({ kind: 'warning', text: formatIPCError(err) });
+    }
   };
 
   const commitRename = async (fontId: string) => {
-    await runStudioAction(() => window.dramacut.renameEffectsFont(fontId, renameDraft));
-    setRenamingId(null);
+    const snap = await runStudioAction(() =>
+      window.dramacut.renameEffectsFont(fontId, renameDraft)
+    );
+    if (snap) setRenamingId(null);
   };
 
   return (
@@ -1349,8 +1378,11 @@ export const EffectsFontManagerModal: React.FC<EffectsFontManagerModalProps> = (
                             value={renameDraft}
                             onChange={(e) => setRenameDraft(e.target.value)}
                             onKeyDown={(e) => {
-                              if (e.key === 'Enter') void commitRename(font.id);
-                              if (e.key === 'Escape') setRenamingId(null);
+                              if (e.key === 'Enter' && !e.nativeEvent.isComposing) void commitRename(font.id);
+                              if (e.key === 'Escape') {
+                                e.stopPropagation();
+                                setRenamingId(null);
+                              }
                             }}
                             style={{ flex: 1, maxWidth: 240, padding: '2px 7px', fontSize: 12 }}
                           />
@@ -1541,6 +1573,14 @@ export const MissingFontExportConfirmModal: React.FC<MissingFontExportConfirmMod
   onProceedWithFallback,
   onClose
 }) => {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
   return (
     <div className="dc-modal-backdrop" onClick={onClose}>
       <div
