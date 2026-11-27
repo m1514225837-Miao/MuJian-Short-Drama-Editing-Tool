@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import type {
+  DedupProfile,
   EffectsLayer,
   EffectsSubtitleConfig,
   EffectsVideoItem,
@@ -13,12 +14,18 @@ import type {
 import { resolveExportDimensions } from '../shared/types';
 import { EFFECTS_SFX_SAMPLE_RATE } from '../shared/effects-audio-synth';
 import {
-  buildFFmpegAtempoFilter,
+  applyDedupQualityJitter,
+  applyDedupToStereoPCM,
+  buildDedupAudioFilter,
+  buildDedupBaseVideoFilter,
+  generateDedupRecipe
+} from '../shared/dedup-engine';
+import {
+  buildExactFFmpegAtempoFilter,
   buildLayerFFmpegMotionSpec,
   buildSubtitleConcatTimeline,
   clampLayerFadeDurations,
   getEffectiveLayerForVideo,
-  getEffectiveVideoDuration,
   getEffectiveVideoSegments,
   isLayerVisibleOnVideo,
   normalizeEffectsSubtitleConfig,
@@ -26,8 +33,7 @@ import {
   resolveLayerPixelRect,
   resolveLayerTimeRange,
   resolveSubtitleCoverBox,
-  resolveSubtitleCoverPixelRect,
-  segmentEffectiveDuration
+  resolveSubtitleCoverPixelRect
 } from '../shared/effects-v2';
 import { pathBasename } from '../shared/theme';
 import { createTempWorkDir } from './disk-and-secrets';
@@ -38,6 +44,7 @@ import {
   runFFmpeg,
   softwareVideoArgs
 } from './media-engine';
+import { isNVENCConcurrencyError } from './render-pool';
 
 export type EffectsLayerPNGRenderer = (params: {
   width: number;
@@ -253,7 +260,7 @@ async function decodePCM48kStereo(params: {
   if (params.sourceDuration != null && params.sourceDuration > 0.02) {
     afParts.push(`atrim=duration=${params.sourceDuration.toFixed(3)}`, 'asetpts=PTS-STARTPTS');
   }
-  const atempo = params.playbackRate != null ? buildFFmpegAtempoFilter(params.playbackRate) : null;
+  const atempo = params.playbackRate != null ? buildExactFFmpegAtempoFilter(params.playbackRate) : null;
   if (atempo) {
     afParts.push(atempo);
   }
@@ -370,6 +377,10 @@ export async function exportEffectsV2MultiLayer(params: {
   destination: string;
   layerPNGRenderer?: EffectsLayerPNGRenderer | null;
   subtitlePNGRenderer?: EffectsSubtitlePNGRenderer | null;
+  dedupProfile?: DedupProfile;
+  dedupSeed?: string;
+  softwareThreadLimit?: number;
+  onConcurrencyThrottle?: () => void;
   signal?: AbortSignal;
   onProgress?: (fraction: number, label: string) => void;
 }): Promise<void> {
@@ -385,6 +396,10 @@ export async function exportEffectsV2MultiLayer(params: {
     destination,
     layerPNGRenderer,
     subtitlePNGRenderer,
+    dedupProfile = 'off',
+    dedupSeed,
+    softwareThreadLimit,
+    onConcurrencyThrottle,
     signal,
     onProgress
   } = params;
@@ -397,8 +412,30 @@ export async function exportEffectsV2MultiLayer(params: {
     throw new Error('不能覆盖原片文件。请更换导出位置。');
   }
 
-  const segments = getEffectiveVideoSegments(videoItem);
-  const totalDuration = getEffectiveVideoDuration(videoItem);
+  const dedupRecipe = generateDedupRecipe(dedupProfile, dedupSeed || destination);
+  const dedupSpeed = dedupRecipe.enabled ? dedupRecipe.speedFactor : 1;
+  const hasDedupSpeed = Math.abs(dedupSpeed - 1) >= 0.0005;
+  const rawSegments = getEffectiveVideoSegments(videoItem);
+  // Preserve exact 4-decimal multiplied playback rate (do NOT round via normalizePlaybackRate's toFixed(2))
+  // so video setpts, audio atempo, totalDuration, overlays, and subtitles stay frame-accurate with zero drift!
+  const segments = rawSegments.map((s) => {
+    const exactRate = Math.max(
+      0.2,
+      Math.min(4.5, Number((normalizePlaybackRate(s.playbackRate) * dedupSpeed).toFixed(5)))
+    );
+    const rawLen = Math.max(0.05, s.end - s.start);
+    const exactEffLen = Math.max(0.05, rawLen / exactRate);
+    return {
+      ...s,
+      playbackRate: exactRate,
+      exactRate,
+      exactEffLen
+    };
+  });
+  const totalDuration = Math.max(
+    0.1,
+    Number(segments.reduce((sum, s) => sum + s.exactEffLen, 0).toFixed(3))
+  );
   const { width, height } = resolveExportDimensions(
     resolution,
     videoItem.width,
@@ -415,19 +452,45 @@ export async function exportEffectsV2MultiLayer(params: {
     .filter((l) => l.visible)
     .sort((a, b) => a.zIndex - b.zIndex);
 
-  for (const layer of sortedAll) {
-    if (layer.mediaPath && path.resolve(layer.mediaPath) === destResolved) {
+  for (const rawLayer of sortedAll) {
+    if (rawLayer.mediaPath && path.resolve(rawLayer.mediaPath) === destResolved) {
       throw new Error('不能覆盖特效图层源素材文件。请更换导出位置。');
     }
-    if (layer.audioPath && path.resolve(layer.audioPath) === destResolved) {
+    if (rawLayer.audioPath && path.resolve(rawLayer.audioPath) === destResolved) {
       throw new Error('不能覆盖音效源素材文件。请更换导出位置。');
     }
-    const rng = resolveLayerTimeRange(layer, videoItem);
+    const rng = resolveLayerTimeRange(rawLayer, videoItem);
     if (rng.outOfBounds || rng.duration < 0.05) continue;
+    const scaledStart = Number((rng.start / dedupSpeed).toFixed(3));
+    const scaledEnd = Number(Math.min(totalDuration, rng.end / dedupSpeed).toFixed(3));
+    const scaledDur = Math.max(0.05, scaledEnd - scaledStart);
+    // Scale layer keyframes, fadeIn/Out, and entry/exit animDuration consistently with dedupSpeed
+    const layer: EffectsLayer = hasDedupSpeed
+      ? {
+          ...rawLayer,
+          ...(rawLayer.keyframes && rawLayer.keyframes.length > 0
+            ? {
+                keyframes: rawLayer.keyframes.map((kf) => ({
+                  ...kf,
+                  time: Math.max(0, Number((kf.time / dedupSpeed).toFixed(3)))
+                }))
+              }
+            : {}),
+          ...(rawLayer.fadeInDuration
+            ? { fadeInDuration: Number((rawLayer.fadeInDuration / dedupSpeed).toFixed(3)) }
+            : {}),
+          ...(rawLayer.fadeOutDuration
+            ? { fadeOutDuration: Number((rawLayer.fadeOutDuration / dedupSpeed).toFixed(3)) }
+            : {}),
+          ...(rawLayer.animDuration
+            ? { animDuration: Number((rawLayer.animDuration / dedupSpeed).toFixed(3)) }
+            : {})
+        }
+      : rawLayer;
     if (layer.kind === 'audio') {
-      activeAudioLayers.push({ layer, start: rng.start, end: rng.end, duration: rng.duration });
+      activeAudioLayers.push({ layer, start: scaledStart, end: scaledEnd, duration: scaledDur });
     } else {
-      activeVisualLayers.push({ layer, start: rng.start, end: rng.end, duration: rng.duration });
+      activeVisualLayers.push({ layer, start: scaledStart, end: scaledEnd, duration: scaledDur });
     }
   }
 
@@ -447,8 +510,8 @@ export async function exportEffectsV2MultiLayer(params: {
         if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
         const seg = segments[i];
         const rawSegLen = Math.max(0.05, seg.end - seg.start);
-        const segRate = normalizePlaybackRate(seg.playbackRate);
-        const effSegLen = segmentEffectiveDuration(seg);
+        const segRate = seg.exactRate;
+        const effSegLen = seg.exactEffLen;
         const segFrames = Math.round(effSegLen * sr);
         if (!seg.muted) {
           const pcm = await decodePCM48kStereo({
@@ -591,6 +654,9 @@ export async function exportEffectsV2MultiLayer(params: {
     for (let i = 0; i < baseMix.length; i++) {
       baseMix[i] += fxMix[i];
     }
+    if (dedupRecipe.enabled) {
+      applyDedupToStereoPCM(baseMix, dedupRecipe);
+    }
 
     const mixedWAV = path.join(tempDir, 'mixed_v2.wav');
     writeSoftLimitedWAV(baseMix, totalFrames, mixedWAV);
@@ -606,7 +672,7 @@ export async function exportEffectsV2MultiLayer(params: {
       segments.length === 1 &&
       segments[0].start <= 0.02 &&
       segments[0].end >= videoItem.duration - 0.02 &&
-      Math.abs(normalizePlaybackRate(segments[0].playbackRate) - 1) <= 0.005;
+      Math.abs(segments[0].exactRate - 1) <= 0.0005;
 
     let mainSrcLabel = '[0:V:0]';
     if (!isSingleUntrimmed) {
@@ -614,10 +680,10 @@ export async function exportEffectsV2MultiLayer(params: {
       for (let i = 0; i < segments.length; i++) {
         const s = segments[i];
         const lbl = `[mseg${i}]`;
-        const segRate = normalizePlaybackRate(s.playbackRate);
+        const segRate = s.exactRate;
         const segPts =
-          Math.abs(segRate - 1) > 0.005
-            ? `setpts=(PTS-STARTPTS)/${segRate.toFixed(4)},fps=30`
+          Math.abs(segRate - 1) > 0.0005
+            ? `setpts=(PTS-STARTPTS)/${segRate.toFixed(5)},fps=30`
             : 'setpts=PTS-STARTPTS,fps=30';
         filterSteps.push(
           `[0:V:0]trim=start=${s.start.toFixed(3)}:end=${s.end.toFixed(3)},${segPts}${lbl}`
@@ -632,24 +698,126 @@ export async function exportEffectsV2MultiLayer(params: {
       }
     }
 
+    const dedupVideoFilter = buildDedupBaseVideoFilter(dedupRecipe, width, height, {
+      includeSpeed: false
+    });
+    const subCfg = rawSubtitleConfig ? normalizeEffectsSubtitleConfig(rawSubtitleConfig) : null;
+    const rawSubCues = (Array.isArray(videoItem.subtitleCues) ? videoItem.subtitleCues : []).map(
+      (cue) =>
+        hasDedupSpeed
+          ? {
+              ...cue,
+              start: Number((cue.start / dedupSpeed).toFixed(3)),
+              end: Number(Math.min(totalDuration, cue.end / dedupSpeed).toFixed(3))
+            }
+          : cue
+    );
+    const hasCoverMasks = Boolean(
+      subCfg?.enabled && rawSubCues.some((c) => c.enabled && c.coverOriginal)
+    );
+    const hasMosaicMasks = activeVisualLayers.some((e) => e.layer.kind === 'mosaicMask');
+    const preDedupMasksExist = hasCoverMasks || (Boolean(dedupVideoFilter) && hasMosaicMasks);
+    const initialPixFmt = dedupVideoFilter && !preDedupMasksExist ? 'yuv420p' : 'rgba';
+
     const blurW = Math.max(64, Math.floor(width / 6 / 2) * 2);
     const blurH = Math.max(64, Math.floor(height / 6 / 2) * 2);
     if (aspectFit === '居中黑边') {
       filterSteps.push(
-        `${mainSrcLabel}scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=rgba[v0]`
+        `${mainSrcLabel}scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=${initialPixFmt}[v0]`
       );
     } else {
       filterSteps.push(
-        `${mainSrcLabel}split=2[mbg][mfg];[mbg]scale=${blurW}:${blurH}:force_original_aspect_ratio=increase,crop=${blurW}:${blurH},gblur=sigma=10,scale=${width}:${height},setsar=1[mbgb];[mfg]scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1[mfgs];[mbgb][mfgs]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30,format=rgba[v0]`
+        `${mainSrcLabel}split=2[mbg][mfg];[mbg]scale=${blurW}:${blurH}:force_original_aspect_ratio=increase,crop=${blurW}:${blurH},gblur=sigma=10,scale=${width}:${height},setsar=1[mbgb];[mfg]scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1[mfgs];[mbgb][mfgs]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30,format=${initialPixFmt}[v0]`
       );
     }
 
     let curLabel = 'v0';
     let stepIdx = 0;
 
-    // 2A. Original burned-in subtitle cover masks (applied ONLY to base video, BEFORE all visual effect layers!)
-    const subCfg = rawSubtitleConfig ? normalizeEffectsSubtitleConfig(rawSubtitleConfig) : null;
-    const rawSubCues = Array.isArray(videoItem.subtitleCues) ? videoItem.subtitleCues : [];
+    const appendMosaicMaskStep = (entry: {
+      layer: EffectsLayer;
+      start: number;
+      end: number;
+      duration: number;
+    }) => {
+      const l = entry.layer;
+      const t0 = entry.start;
+      const t1 = entry.end;
+      const enableExpr = `between(t,${t0.toFixed(3)},${t1.toFixed(3)})`;
+      const rect = resolveLayerPixelRect(l, width, height);
+      const opacity = Math.max(0.05, Math.min(1, l.opacity ?? 1));
+      const motion = buildLayerFFmpegMotionSpec(l, entry, width, height);
+      const nextLabel = `v${++stepIdx}`;
+      const style = l.maskStyle ?? 'mosaic';
+      const alphaMod = opacity < 0.99 ? `,format=rgba,colorchannelmixer=aa=${opacity.toFixed(3)}` : '';
+
+      if (!motion.animated) {
+        const bx = Math.max(0, Math.min(width - 4, Math.round(rect.x)));
+        const by = Math.max(0, Math.min(height - 4, Math.round(rect.y)));
+        const x1 = Math.max(bx + 4, Math.min(width, Math.round(rect.x + rect.width)));
+        const y1 = Math.max(by + 4, Math.min(height, Math.round(rect.y + rect.height)));
+        const bw = Math.max(4, Math.floor((x1 - bx) / 2) * 2);
+        const bh = Math.max(4, Math.floor((y1 - by) / 2) * 2);
+
+        if (style === 'solid') {
+          const hex = normalizeFFmpegHexColor(l.maskColor, '0x0F172A');
+          filterSteps.push(
+            `[${curLabel}]drawbox=x=${bx}:y=${by}:w=${bw}:h=${bh}:color=${hex}@${opacity.toFixed(2)}:t=fill:enable='${enableExpr}'[${nextLabel}]`
+          );
+        } else if (style === 'blur') {
+          const sigma = Math.max(2, Math.min(36, Math.round(l.maskIntensity ?? 14)));
+          filterSteps.push(
+            `[${curLabel}]split=2[${curLabel}_a][${curLabel}_b];[${curLabel}_b]crop=${bw}:${bh}:${bx}:${by},gblur=sigma=${sigma}${alphaMod}[${curLabel}_m];[${curLabel}_a][${curLabel}_m]overlay=x=${bx}:y=${by}:enable='${enableExpr}'[${nextLabel}]`
+          );
+        } else {
+          const block = Math.max(4, Math.min(40, Math.round(l.maskIntensity ?? 14)));
+          const sw = Math.max(2, Math.floor(bw / block));
+          const sh = Math.max(2, Math.floor(bh / block));
+          filterSteps.push(
+            `[${curLabel}]split=2[${curLabel}_a][${curLabel}_b];[${curLabel}_b]crop=${bw}:${bh}:${bx}:${by},scale=${sw}:${sh}:flags=neighbor,scale=${bw}:${bh}:flags=neighbor${alphaMod}[${curLabel}_m];[${curLabel}_a][${curLabel}_m]overlay=x=${bx}:y=${by}:enable='${enableExpr}'[${nextLabel}]`
+          );
+        }
+      } else {
+        const bw = Math.max(4, Math.min(width - 2, Math.floor(rect.width / 2) * 2));
+        const bh = Math.max(4, Math.min(height - 2, Math.floor(rect.height / 2) * 2));
+        const maxBx = Math.max(0, width - bw);
+        const maxBy = Math.max(0, height - bh);
+        const bxExpr = `clip((${motion.cxExpr})-${(bw / 2).toFixed(1)},0,${maxBx})`;
+        const byExpr = `clip((${motion.cyExpr})-${(bh / 2).toFixed(1)},0,${maxBy})`;
+        const maskFadeParts: string[] = [];
+        if (motion.fadeInDur > 0) {
+          maskFadeParts.push(`fade=t=in:st=${t0.toFixed(3)}:d=${motion.fadeInDur.toFixed(3)}:alpha=1`);
+        }
+        if (motion.fadeOutDur > 0) {
+          maskFadeParts.push(
+            `fade=t=out:st=${Math.max(t0, t1 - motion.fadeOutDur).toFixed(3)}:d=${motion.fadeOutDur.toFixed(3)}:alpha=1`
+          );
+        }
+        const fadeSuffix = maskFadeParts.length > 0 ? `,${maskFadeParts.join(',')}` : '';
+
+        if (style === 'solid') {
+          const hex = normalizeFFmpegHexColor(l.maskColor, '0x0F172A');
+          filterSteps.push(
+            `color=c=${hex}:s=${bw}x${bh}:r=30:d=${totalDuration.toFixed(3)},format=rgba,colorchannelmixer=aa=${opacity.toFixed(3)}${fadeSuffix}[${curLabel}_m];[${curLabel}][${curLabel}_m]overlay=x='${bxExpr}':y='${byExpr}':shortest=1:enable='${enableExpr}'[${nextLabel}]`
+          );
+        } else if (style === 'blur') {
+          const sigma = Math.max(2, Math.min(36, Math.round(l.maskIntensity ?? 14)));
+          filterSteps.push(
+            `[${curLabel}]split=2[${curLabel}_a][${curLabel}_b];[${curLabel}_b]crop=w=${bw}:h=${bh}:x='${bxExpr}':y='${byExpr}',gblur=sigma=${sigma},format=rgba${opacity < 0.99 ? `,colorchannelmixer=aa=${opacity.toFixed(3)}` : ''}${fadeSuffix}[${curLabel}_m];[${curLabel}_a][${curLabel}_m]overlay=x='${bxExpr}':y='${byExpr}':enable='${enableExpr}'[${nextLabel}]`
+          );
+        } else {
+          const block = Math.max(4, Math.min(40, Math.round(l.maskIntensity ?? 14)));
+          const sw = Math.max(2, Math.floor(bw / block));
+          const sh = Math.max(2, Math.floor(bh / block));
+          filterSteps.push(
+            `[${curLabel}]split=2[${curLabel}_a][${curLabel}_b];[${curLabel}_b]crop=w=${bw}:h=${bh}:x='${bxExpr}':y='${byExpr}',scale=${sw}:${sh}:flags=neighbor,scale=${bw}:${bh}:flags=neighbor,format=rgba${opacity < 0.99 ? `,colorchannelmixer=aa=${opacity.toFixed(3)}` : ''}${fadeSuffix}[${curLabel}_m];[${curLabel}_a][${curLabel}_m]overlay=x='${bxExpr}':y='${byExpr}':enable='${enableExpr}'[${nextLabel}]`
+          );
+        }
+      }
+      curLabel = nextLabel;
+    };
+
+    // 2A. Original burned-in subtitle cover masks (applied ONLY to base video, BEFORE dedup zoom/crop & all visual layers!)
     if (subCfg?.enabled && rawSubCues.length > 0) {
       const coverGroups = new Map<
         string,
@@ -713,89 +881,36 @@ export async function exportEffectsV2MultiLayer(params: {
       }
     }
 
-    // 2B. Composite all visual effect layers ABOVE the base cover mask
+    // 2A-2. When dedup video zoom/crop is active, apply base-attached mosaicMask layers BEFORE zoom/crop
+    //       so covered watermarks/hard-subtitles zoom identically with the base and never peek out!
+    if (dedupVideoFilter) {
+      for (const entry of activeVisualLayers) {
+        if (entry.layer.kind === 'mosaicMask') {
+          appendMosaicMaskStep(entry);
+        }
+      }
+      const nextLabel = `v${++stepIdx}`;
+      const preFmt = preDedupMasksExist ? 'format=yuv420p,' : '';
+      filterSteps.push(`[${curLabel}]${preFmt}${dedupVideoFilter},format=rgba[${nextLabel}]`);
+      curLabel = nextLabel;
+    }
+
+    // 2B. Composite all visual effect layers ABOVE the base video (+ dedup layer)
     for (const entry of activeVisualLayers) {
       if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
       const l = entry.layer;
+      if (l.kind === 'mosaicMask') {
+        if (!dedupVideoFilter) {
+          appendMosaicMaskStep(entry);
+        }
+        continue;
+      }
       const t0 = entry.start;
       const t1 = entry.end;
       const enableExpr = `between(t,${t0.toFixed(3)},${t1.toFixed(3)})`;
       const rect = resolveLayerPixelRect(l, width, height);
       const opacity = Math.max(0.05, Math.min(1, l.opacity ?? 1));
       const motion = buildLayerFFmpegMotionSpec(l, entry, width, height);
-
-      if (l.kind === 'mosaicMask') {
-        const nextLabel = `v${++stepIdx}`;
-        const style = l.maskStyle ?? 'mosaic';
-        const alphaMod = opacity < 0.99 ? `,format=rgba,colorchannelmixer=aa=${opacity.toFixed(3)}` : '';
-
-        if (!motion.animated) {
-          const bx = Math.max(0, Math.min(width - 4, Math.round(rect.x)));
-          const by = Math.max(0, Math.min(height - 4, Math.round(rect.y)));
-          const x1 = Math.max(bx + 4, Math.min(width, Math.round(rect.x + rect.width)));
-          const y1 = Math.max(by + 4, Math.min(height, Math.round(rect.y + rect.height)));
-          const bw = Math.max(4, Math.floor((x1 - bx) / 2) * 2);
-          const bh = Math.max(4, Math.floor((y1 - by) / 2) * 2);
-
-          if (style === 'solid') {
-            const hex = normalizeFFmpegHexColor(l.maskColor, '0x0F172A');
-            filterSteps.push(
-              `[${curLabel}]drawbox=x=${bx}:y=${by}:w=${bw}:h=${bh}:color=${hex}@${opacity.toFixed(2)}:t=fill:enable='${enableExpr}'[${nextLabel}]`
-            );
-          } else if (style === 'blur') {
-            const sigma = Math.max(2, Math.min(36, Math.round(l.maskIntensity ?? 14)));
-            filterSteps.push(
-              `[${curLabel}]split=2[${curLabel}_a][${curLabel}_b];[${curLabel}_b]crop=${bw}:${bh}:${bx}:${by},gblur=sigma=${sigma}${alphaMod}[${curLabel}_m];[${curLabel}_a][${curLabel}_m]overlay=x=${bx}:y=${by}:enable='${enableExpr}'[${nextLabel}]`
-            );
-          } else {
-            const block = Math.max(4, Math.min(40, Math.round(l.maskIntensity ?? 14)));
-            const sw = Math.max(2, Math.floor(bw / block));
-            const sh = Math.max(2, Math.floor(bh / block));
-            filterSteps.push(
-              `[${curLabel}]split=2[${curLabel}_a][${curLabel}_b];[${curLabel}_b]crop=${bw}:${bh}:${bx}:${by},scale=${sw}:${sh}:flags=neighbor,scale=${bw}:${bh}:flags=neighbor${alphaMod}[${curLabel}_m];[${curLabel}_a][${curLabel}_m]overlay=x=${bx}:y=${by}:enable='${enableExpr}'[${nextLabel}]`
-            );
-          }
-        } else {
-          // Animated / keyframe-tracked privacy mask (moves smoothly across frame!)
-          const bw = Math.max(4, Math.min(width - 2, Math.floor(rect.width / 2) * 2));
-          const bh = Math.max(4, Math.min(height - 2, Math.floor(rect.height / 2) * 2));
-          const maxBx = Math.max(0, width - bw);
-          const maxBy = Math.max(0, height - bh);
-          const bxExpr = `clip((${motion.cxExpr})-${(bw / 2).toFixed(1)},0,${maxBx})`;
-          const byExpr = `clip((${motion.cyExpr})-${(bh / 2).toFixed(1)},0,${maxBy})`;
-          const maskFadeParts: string[] = [];
-          if (motion.fadeInDur > 0) {
-            maskFadeParts.push(`fade=t=in:st=${t0.toFixed(3)}:d=${motion.fadeInDur.toFixed(3)}:alpha=1`);
-          }
-          if (motion.fadeOutDur > 0) {
-            maskFadeParts.push(
-              `fade=t=out:st=${Math.max(t0, t1 - motion.fadeOutDur).toFixed(3)}:d=${motion.fadeOutDur.toFixed(3)}:alpha=1`
-            );
-          }
-          const fadeSuffix = maskFadeParts.length > 0 ? `,${maskFadeParts.join(',')}` : '';
-
-          if (style === 'solid') {
-            const hex = normalizeFFmpegHexColor(l.maskColor, '0x0F172A');
-            filterSteps.push(
-              `color=c=${hex}:s=${bw}x${bh}:r=30:d=${totalDuration.toFixed(3)},format=rgba,colorchannelmixer=aa=${opacity.toFixed(3)}${fadeSuffix}[${curLabel}_m];[${curLabel}][${curLabel}_m]overlay=x='${bxExpr}':y='${byExpr}':shortest=1:enable='${enableExpr}'[${nextLabel}]`
-            );
-          } else if (style === 'blur') {
-            const sigma = Math.max(2, Math.min(36, Math.round(l.maskIntensity ?? 14)));
-            filterSteps.push(
-              `[${curLabel}]split=2[${curLabel}_a][${curLabel}_b];[${curLabel}_b]crop=w=${bw}:h=${bh}:x='${bxExpr}':y='${byExpr}',gblur=sigma=${sigma},format=rgba${opacity < 0.99 ? `,colorchannelmixer=aa=${opacity.toFixed(3)}` : ''}${fadeSuffix}[${curLabel}_m];[${curLabel}_a][${curLabel}_m]overlay=x='${bxExpr}':y='${byExpr}':enable='${enableExpr}'[${nextLabel}]`
-            );
-          } else {
-            const block = Math.max(4, Math.min(40, Math.round(l.maskIntensity ?? 14)));
-            const sw = Math.max(2, Math.floor(bw / block));
-            const sh = Math.max(2, Math.floor(bh / block));
-            filterSteps.push(
-              `[${curLabel}]split=2[${curLabel}_a][${curLabel}_b];[${curLabel}_b]crop=w=${bw}:h=${bh}:x='${bxExpr}':y='${byExpr}',scale=${sw}:${sh}:flags=neighbor,scale=${bw}:${bh}:flags=neighbor,format=rgba${opacity < 0.99 ? `,colorchannelmixer=aa=${opacity.toFixed(3)}` : ''}${fadeSuffix}[${curLabel}_m];[${curLabel}_a][${curLabel}_m]overlay=x='${bxExpr}':y='${byExpr}':enable='${enableExpr}'[${nextLabel}]`
-            );
-          }
-        }
-        curLabel = nextLabel;
-        continue;
-      }
 
       if (l.kind === 'text' || l.kind === 'dynamicBanner') {
         const useTransform = motion.needsTransform;
@@ -1088,12 +1203,27 @@ export async function exportEffectsV2MultiLayer(params: {
     const audioInputIdx = nextInputIdx++;
     inputArgs.push('-i', mixedWAV);
 
+    // Optional pitch/EQ audio dedup filter (gain & noise floor already applied in PCM mix)
+    const audioDedupFilter = dedupRecipe.enabled
+      ? buildDedupAudioFilter(
+          { ...dedupRecipe, audioGainDB: 0 },
+          { sampleRate: EFFECTS_SFX_SAMPLE_RATE, includeSpeed: false }
+        )
+      : '';
+    let mappedAudioSpec = `${audioInputIdx}:a:0`;
+    if (audioDedupFilter) {
+      filterSteps.push(`[${audioInputIdx}:a:0]${audioDedupFilter}[aout_dedup]`);
+      mappedAudioSpec = '[aout_dedup]';
+    }
+
     fs.mkdirSync(path.dirname(destination), { recursive: true });
     const staging = path.join(path.dirname(destination), `.${crypto.randomUUID()}.mp4`);
     const hwArgs = await getPreferredHardwareVideoArgs();
 
     const encode = async (useHardware: boolean) => {
-      const videoArgs = useHardware && hwArgs ? hwArgs : softwareVideoArgs(true);
+      const baseVideoArgs =
+        useHardware && hwArgs ? hwArgs : softwareVideoArgs(true, softwareThreadLimit);
+      const videoArgs = applyDedupQualityJitter(baseVideoArgs, dedupRecipe);
       await runFFmpeg(
         [
           '-y',
@@ -1103,7 +1233,7 @@ export async function exportEffectsV2MultiLayer(params: {
           '-map',
           '[vout]',
           '-map',
-          `${audioInputIdx}:a:0`,
+          mappedAudioSpec,
           '-t',
           totalDuration.toFixed(3),
           '-map_metadata',
@@ -1143,8 +1273,13 @@ export async function exportEffectsV2MultiLayer(params: {
         }
         fs.rmSync(staging, { force: true });
         if (hwArgs) {
-          await encode(false);
-          invalidateHardwareEncoderCache();
+          if (isNVENCConcurrencyError(err)) {
+            onConcurrencyThrottle?.();
+            await encode(false);
+          } else {
+            await encode(false);
+            invalidateHardwareEncoderCache();
+          }
         } else {
           throw err;
         }

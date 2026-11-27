@@ -52,6 +52,8 @@ export interface EffectsStageProps {
   duckingFloorRatio: number;
   playhead: number;
   isPlaying: boolean;
+  /** Preview shuttle speed multiplier (1, 2, 3 from J/K/L shuttle controls) */
+  playbackSpeed?: number;
   compareOriginal: boolean;
   showSafeZone: boolean;
   drawMaskMode: boolean;
@@ -137,6 +139,7 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
   duckingFloorRatio,
   playhead,
   isPlaying,
+  playbackSpeed = 1,
   compareOriginal,
   showSafeZone,
   drawMaskMode,
@@ -492,9 +495,11 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
     if (isPlaying) {
       const mapped = timelineToSourceTime(segments, playhead);
       activeSegIdxRef.current = mapped.segmentIndex;
+      const shuttleMult = Math.max(0.25, Math.min(4, Number(playbackSpeed) || 1));
+      const targetRate = Math.max(0.25, Math.min(4, mapped.playbackRate * shuttleMult));
       try {
-        if (Math.abs(v.playbackRate - mapped.playbackRate) > 0.005) {
-          v.playbackRate = mapped.playbackRate;
+        if (Math.abs(v.playbackRate - targetRate) > 0.005) {
+          v.playbackRate = targetRate;
         }
       } catch {
         // ignore
@@ -526,6 +531,23 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isPlaying, baseItem?.id]);
 
+  // Immediately update base <video> playbackRate when shuttle speed changes mid-playback
+  useEffect(() => {
+    const v = baseVideoRef.current;
+    if (!v || !isPlaying || segments.length === 0) return;
+    const mapped = timelineToSourceTime(segments, playhead);
+    const shuttleMult = Math.max(0.25, Math.min(4, Number(playbackSpeed) || 1));
+    const targetRate = Math.max(0.25, Math.min(4, mapped.playbackRate * shuttleMult));
+    try {
+      if (Math.abs(v.playbackRate - targetRate) > 0.005) {
+        v.playbackRate = targetRate;
+      }
+    } catch {
+      // ignore
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [playbackSpeed]);
+
   const triggerAudioLayerPreview = useCallback(
     async (layer: EffectsLayer, startOffsetSec: number, endTime: number) => {
       const session = audioSessionTokenRef.current;
@@ -556,8 +578,13 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
         const audio = new Audio(srcUrl);
         audio.volume = Math.max(0, Math.min(1, layer.audioVolume ?? 0.9));
         const rate = normalizePlaybackRate(layer.playbackRate);
+        const shuttleMult = Math.max(
+          0.25,
+          Math.min(4, Number(renderStateRef.current.playbackSpeed) || 1)
+        );
+        const effectiveRate = Math.max(0.25, Math.min(4, rate * shuttleMult));
         try {
-          audio.playbackRate = rate;
+          audio.playbackRate = effectiveRate;
         } catch {
           // ignore playbackRate bounds
         }
@@ -629,6 +656,7 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
     duckingFloorRatio,
     playhead,
     isPlaying,
+    playbackSpeed,
     compareOriginal,
     livePatch,
     onPlayheadUpdate,
@@ -651,6 +679,7 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
     duckingFloorRatio,
     playhead,
     isPlaying,
+    playbackSpeed,
     compareOriginal,
     livePatch,
     onPlayheadUpdate,
@@ -679,9 +708,11 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
       const segIdx = Math.max(0, Math.min(st.segments.length - 1, activeSegIdxRef.current));
       const curSeg = st.segments[segIdx];
       const curSegRate = normalizePlaybackRate(curSeg.playbackRate);
+      const shuttleMult = Math.max(0.25, Math.min(4, Number(st.playbackSpeed) || 1));
+      const effectiveBaseRate = Math.max(0.25, Math.min(4, curSegRate * shuttleMult));
       try {
-        if (Math.abs(baseV.playbackRate - curSegRate) > 0.005) {
-          baseV.playbackRate = curSegRate;
+        if (Math.abs(baseV.playbackRate - effectiveBaseRate) > 0.005) {
+          baseV.playbackRate = effectiveBaseRate;
         }
       } catch {
         // ignore playbackRate error
@@ -690,13 +721,16 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
       for (let i = 0; i < segIdx; i++) segStartOnTL += segmentEffectiveDuration(st.segments[i]);
       const curSegEffDur = segmentEffectiveDuration(curSeg);
 
-      if (baseV.currentTime >= curSeg.end - Math.max(0.03, 0.03 * curSegRate) || baseV.ended) {
+      if (baseV.currentTime >= curSeg.end - Math.max(0.03, 0.03 * effectiveBaseRate) || baseV.ended) {
         if (segIdx + 1 < st.segments.length) {
           activeSegIdxRef.current = segIdx + 1;
           const nextSeg = st.segments[segIdx + 1];
           try {
             baseV.currentTime = nextSeg.start;
-            baseV.playbackRate = normalizePlaybackRate(nextSeg.playbackRate);
+            baseV.playbackRate = Math.max(
+              0.25,
+              Math.min(4, normalizePlaybackRate(nextSeg.playbackRate) * shuttleMult)
+            );
             if (baseV.paused || baseV.ended) {
               void baseV.play().catch(() => undefined);
             }
@@ -738,7 +772,10 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
             if (existingAudio) {
               existingAudio.end = rng.end;
               existingAudio.audio.volume = vol;
-              const rate = normalizePlaybackRate(aLayer.playbackRate);
+              const rate = Math.max(
+                0.25,
+                Math.min(4, normalizePlaybackRate(aLayer.playbackRate) * (Math.max(0.25, Math.min(4, Number(st.playbackSpeed) || 1))))
+              );
               try {
                 if (Math.abs(existingAudio.audio.playbackRate - rate) > 0.005) {
                   existingAudio.audio.playbackRate = rate;
@@ -963,14 +1000,16 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
                 Math.min(desiredLocalRaw, Math.max(0, actualOverlayDur - 0.02))
               );
 
+              const shuttleMult = Math.max(0.25, Math.min(4, Number(st.playbackSpeed) || 1));
+              const effectiveOverlayRate = Math.max(0.25, Math.min(4, rate * shuttleMult));
               try {
-                if (Math.abs(ovV.playbackRate - rate) > 0.005) {
-                  ovV.playbackRate = rate;
+                if (Math.abs(ovV.playbackRate - effectiveOverlayRate) > 0.005) {
+                  ovV.playbackRate = effectiveOverlayRate;
                 }
               } catch {
                 // ignore playbackRate error
               }
-              const tol = activelyPlaying ? Math.max(0.16, 0.16 * rate) : 0.05;
+              const tol = activelyPlaying ? Math.max(0.16, 0.16 * effectiveOverlayRate) : 0.05;
               const lastPausedTarget = lastOverlaySeekTargetRef.current.get(layer.id);
               const samePausedTarget =
                 !activelyPlaying &&
@@ -1021,7 +1060,47 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
               ctx.globalAlpha = Math.max(0, Math.min(1, drawLayer.opacity ?? 1));
               if (layer.blendMode === '黑底去黑（滤色）') {
                 ctx.globalCompositeOperation = 'screen';
-                ctx.drawImage(ovV, dx, dy, drawW, drawH);
+                const lumaT = Math.max(0, Math.min(0.35, layer.lumaThreshold ?? 0.06));
+                if (lumaT > 0.005) {
+                  if (!chromaScratchCanvasRef.current) {
+                    chromaScratchCanvasRef.current = document.createElement('canvas');
+                  }
+                  const sc = chromaScratchCanvasRef.current;
+                  const sw = Math.max(64, Math.min(320, Math.round(drawW)));
+                  const sh = Math.max(64, Math.min(560, Math.round(drawH)));
+                  if (sc.width !== sw || sc.height !== sh) {
+                    sc.width = sw;
+                    sc.height = sh;
+                  }
+                  const sctx = sc.getContext('2d', { willReadFrequently: true });
+                  if (sctx) {
+                    try {
+                      sctx.clearRect(0, 0, sw, sh);
+                      sctx.drawImage(ovV, 0, 0, sw, sh);
+                      const imgData = sctx.getImageData(0, 0, sw, sh);
+                      const data = imgData.data;
+                      const t255 = Math.round(lumaT * 255);
+                      const denom = Math.max(1, 255 - t255);
+                      const scale255 = 255 / denom;
+                      for (let i = 0; i < data.length; i += 4) {
+                        const r = data[i];
+                        const g = data[i + 1];
+                        const b = data[i + 2];
+                        data[i] = r <= t255 ? 0 : Math.min(255, Math.round((r - t255) * scale255));
+                        data[i + 1] = g <= t255 ? 0 : Math.min(255, Math.round((g - t255) * scale255));
+                        data[i + 2] = b <= t255 ? 0 : Math.min(255, Math.round((b - t255) * scale255));
+                      }
+                      sctx.putImageData(imgData, 0, 0);
+                      ctx.drawImage(sc, dx, dy, drawW, drawH);
+                    } catch {
+                      ctx.drawImage(ovV, dx, dy, drawW, drawH);
+                    }
+                  } else {
+                    ctx.drawImage(ovV, dx, dy, drawW, drawH);
+                  }
+                } else {
+                  ctx.drawImage(ovV, dx, dy, drawW, drawH);
+                }
               } else if (layer.blendMode === '绿幕抠像') {
                 if (!chromaScratchCanvasRef.current) {
                   chromaScratchCanvasRef.current = document.createElement('canvas');
@@ -1726,8 +1805,12 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
               activeSegIdxRef.current = mapped.segmentIndex;
               mappedSourceTime = mapped.sourceTime;
               try {
-                if (Math.abs(v.playbackRate - mapped.playbackRate) > 0.005) {
-                  v.playbackRate = mapped.playbackRate;
+                const effR = Math.max(
+                  0.25,
+                  Math.min(4, mapped.playbackRate * Math.max(0.25, Math.min(4, Number(st.playbackSpeed) || 1)))
+                );
+                if (Math.abs(v.playbackRate - effR) > 0.005) {
+                  v.playbackRate = effR;
                 }
               } catch {
                 // ignore

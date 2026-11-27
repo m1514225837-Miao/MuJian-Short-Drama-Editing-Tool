@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { CheckCircle2, Download, FolderOpen, Loader2, RefreshCw, ShieldCheck, Trash2, X, XCircle } from 'lucide-react';
 import {
   APPEARANCE_MODES,
+  EXPORT_CONCURRENCY_OPTIONS,
   EXPORT_RESOLUTIONS,
   GROQ_MODELS,
   MAGPIE_MODES,
@@ -12,6 +13,7 @@ import {
   type CacheCategoryKey,
   type ConnectionTestReport,
   type DisplaySettings,
+  type ExportConcurrencySetting,
   type SecretsAvailability,
   type StorageCacheSummary,
   type VoiceSettings
@@ -1351,6 +1353,48 @@ export const SettingsModal: React.FC = () => {
                     <option key={r} value={r}>{r}</option>
                   ))}
                 </select>
+              </div>
+
+              <div style={{ padding: 12, borderRadius: 8, background: 'var(--card)', border: '1px solid var(--border)' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
+                  <span style={{ fontSize: 12.5, fontWeight: 600 }}>批量导出并发路数（并行渲染池）</span>
+                  {snapshot.recommendedExportConcurrency && (
+                    <span
+                      className="dc-badge"
+                      style={{
+                        background: 'color-mix(in srgb, var(--accent) 16%, transparent)',
+                        color: 'var(--accent)',
+                        fontSize: 10.5
+                      }}
+                    >
+                      自动推荐 {snapshot.recommendedExportConcurrency.recommended} 路
+                    </span>
+                  )}
+                </div>
+                <select
+                  className="dc-select"
+                  style={{ width: '100%' }}
+                  value={String(displaySettings.exportConcurrency ?? 'auto')}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    const parsed: ExportConcurrencySetting =
+                      raw === 'auto' ? 'auto' : (Number(raw) as 1 | 2 | 3 | 4);
+                    setDisplaySettings({ ...displaySettings, exportConcurrency: parsed });
+                  }}
+                >
+                  {EXPORT_CONCURRENCY_OPTIONS.map((opt) => (
+                    <option key={String(opt.value)} value={String(opt.value)}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+                {snapshot.recommendedExportConcurrency && (
+                  <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginTop: 6, lineHeight: 1.5 }}>
+                    本机检测：{snapshot.recommendedExportConcurrency.encoderLabel} ·{' '}
+                    {snapshot.recommendedExportConcurrency.cpuCores} 核 CPU（
+                    {snapshot.recommendedExportConcurrency.reason}）。后台 AI 分析与导出已独立双通道并行，互相不阻塞。
+                  </div>
+                )}
               </div>
             </div>
           )}

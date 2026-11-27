@@ -4,7 +4,6 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { app, BrowserWindow, dialog, Menu, ipcMain, nativeTheme, protocol } from 'electron';
 import { toMediaURL } from '../shared/theme';
-import type { EffectsFrameStreamProvider } from './effects-export';
 import type {
   EffectsLayerPNGRenderer,
   EffectsSubtitlePNGRenderer
@@ -305,23 +304,11 @@ function registerMediaProtocol(): void {
 let mainWindow: BrowserWindow | null = null;
 let studio: StudioController | null = null;
 
-// Renderer OffscreenCanvas batch frame bridge
-interface PendingFrameSession {
-  onChunk: (rgba: Uint8Array) => Promise<void>;
-  resolve: (ok: boolean) => void;
-  touch: () => void;
-  settled: boolean;
-  chain: Promise<void>;
-}
-const activeFrameSessions = new Map<string, PendingFrameSession>();
+// Renderer OffscreenCanvas PNG bridge (Effects 2.0 text/banner/subtitle layers)
 const activeLayerPNGSessions = new Map<string, (png: Uint8Array | null) => void>();
 const activeSubtitlePNGSessions = new Map<string, (png: Uint8Array | null) => void>();
 
 function settleAllRenderSessions(): void {
-  for (const [id, sess] of Array.from(activeFrameSessions.entries())) {
-    activeFrameSessions.delete(id);
-    sess.resolve(false);
-  }
   for (const [id, resolver] of Array.from(activeLayerPNGSessions.entries())) {
     activeLayerPNGSessions.delete(id);
     resolver(null);
@@ -389,95 +376,6 @@ const rendererSubtitlePNGRenderer: EffectsSubtitlePNGRenderer = async (params) =
       });
     } catch {
       finish(null);
-    }
-  });
-};
-
-const rendererFrameStreamProvider: EffectsFrameStreamProvider = async (params) => {
-  if (!mainWindow || mainWindow.isDestroyed() || params.signal?.aborted) return false;
-  const requestId = crypto.randomUUID();
-  let customIconDataURL: string | null = null;
-  const iconPath = params.config.customIconPath.trim();
-  if (iconPath && fs.existsSync(iconPath)) {
-    try {
-      const st = fs.statSync(iconPath);
-      if (st.isFile() && st.size <= 10 * 1024 * 1024) {
-        const ext = path.extname(iconPath).slice(1).toLowerCase() || 'png';
-        const mime =
-          ext === 'jpg' || ext === 'jpeg'
-            ? 'image/jpeg'
-            : ext === 'svg'
-              ? 'image/svg+xml'
-              : `image/${ext}`;
-        customIconDataURL = `data:${mime};base64,${fs.readFileSync(iconPath).toString('base64')}`;
-      }
-    } catch {
-      customIconDataURL = null;
-    }
-  }
-
-  return await new Promise<boolean>((resolve) => {
-    const INACTIVITY_TIMEOUT_MS = 60_000;
-    let timeout: NodeJS.Timeout | null = null;
-    let settled = false;
-
-    const notifyCancel = () => {
-      try {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('effects:cancelFrameBatch', requestId);
-        }
-      } catch {
-        // ignore if window gone
-      }
-    };
-
-    const finish = (ok: boolean) => {
-      if (settled) return;
-      settled = true;
-      if (timeout) {
-        clearTimeout(timeout);
-        timeout = null;
-      }
-      params.signal?.removeEventListener('abort', onAbort);
-      const sess = activeFrameSessions.get(requestId);
-      if (sess) sess.settled = true;
-      activeFrameSessions.delete(requestId);
-      if (!ok) notifyCancel();
-      resolve(ok);
-    };
-
-    const resetTimer = () => {
-      if (settled) return;
-      if (timeout) clearTimeout(timeout);
-      timeout = setTimeout(() => finish(false), INACTIVITY_TIMEOUT_MS);
-    };
-
-    const onAbort = () => finish(false);
-    params.signal?.addEventListener('abort', onAbort, { once: true });
-
-    const session: PendingFrameSession = {
-      onChunk: params.onChunk,
-      resolve: finish,
-      touch: resetTimer,
-      settled: false,
-      chain: Promise.resolve()
-    };
-    activeFrameSessions.set(requestId, session);
-    resetTimer();
-
-    try {
-      mainWindow!.webContents.send('effects:renderFrameBatch', {
-        requestId,
-        width: params.width,
-        height: params.height,
-        fps: params.fps,
-        totalFrames: params.totalFrames,
-        config: params.config,
-        events: params.events,
-        customIconDataURL
-      });
-    } catch {
-      finish(false);
     }
   });
 };
@@ -580,6 +478,25 @@ function registerIPC(ctrl: StudioController): void {
   );
   ipcMain.handle('studio:getTimelineWaveform', (_, filePath: string, bucketCount?: number) =>
     ctrl.getTimelineWaveform(filePath, bucketCount)
+  );
+  ipcMain.handle(
+    'studio:getDetailedWaveform',
+    (_, filePath: string, audioStreamIndex?: number | null, samplesPerSecond?: number) =>
+      ctrl.getDetailedWaveform(filePath, audioStreamIndex, samplesPerSecond)
+  );
+  ipcMain.handle(
+    'studio:getVideoFilmstrip',
+    async (_, filePath: string, frameCount?: number) => {
+      const info = await ctrl.getVideoFilmstrip(filePath, frameCount);
+      if (!info) return null;
+      return {
+        spriteUrl: toMediaURL(info.spritePath),
+        frameCount: info.frameCount,
+        frameWidth: info.frameWidth,
+        frameHeight: info.frameHeight,
+        duration: info.duration
+      };
+    }
   );
   ipcMain.handle('studio:getLocalImageDimensions', (_, filePath: string) =>
     ctrl.getLocalImageDimensions(filePath)
@@ -814,16 +731,6 @@ function registerIPC(ctrl: StudioController): void {
   ipcMain.handle('studio:saveEffectsUserPreset', (_, name) => ctrl.saveEffectsUserPreset(name));
   ipcMain.handle('studio:applyEffectsUserPreset', (_, pid) => ctrl.applyEffectsUserPreset(pid));
   ipcMain.handle('studio:deleteEffectsUserPreset', (_, pid) => ctrl.deleteEffectsUserPreset(pid));
-  ipcMain.handle('studio:exportEffectsSingle', (_, dest) => ctrl.exportEffectsSingle(dest));
-  ipcMain.handle('studio:enqueueEffectsMultiVideoBatch', (_, ids) =>
-    ctrl.enqueueEffectsMultiVideoBatch(ids)
-  );
-  ipcMain.handle('studio:enqueueEffectsOverlayBatch', (_, bids, oids, strat, seed) =>
-    ctrl.enqueueEffectsOverlayBatch(bids, oids, strat, seed)
-  );
-  ipcMain.handle('studio:enqueueEffectsRegionFission', (_, iid, regions, conv) =>
-    ctrl.enqueueEffectsRegionFission(iid, regions, conv)
-  );
 
   ipcMain.handle('studio:addEffectsLayerFromMediaFile', (_, file, st, placement) =>
     ctrl.addEffectsLayerFromMediaFile(file, st, placement)
@@ -855,6 +762,12 @@ function registerIPC(ctrl: StudioController): void {
   );
   ipcMain.handle('studio:splitEffectsLayerAt', (_, lid, t) => ctrl.splitEffectsLayerAt(lid, t));
   ipcMain.handle('studio:deleteEffectsLayer', (_, lid) => ctrl.deleteEffectsLayer(lid));
+  ipcMain.handle('studio:batchUpdateEffectsLayers', (_, updates, vid, label) =>
+    ctrl.batchUpdateEffectsLayers(updates, vid, label)
+  );
+  ipcMain.handle('studio:batchDeleteEffectsLayers', (_, lids) =>
+    ctrl.batchDeleteEffectsLayers(lids)
+  );
   ipcMain.handle('studio:updateEffectsTrack', (_, tid, patch) =>
     ctrl.updateEffectsTrack(tid, patch)
   );
@@ -868,19 +781,26 @@ function registerIPC(ctrl: StudioController): void {
   ipcMain.handle('studio:splitEffectsVideoAt', (_, iid, t) =>
     ctrl.splitEffectsVideoAt(iid, t)
   );
-  ipcMain.handle('studio:deleteEffectsVideoSegment', (_, iid, idx) =>
-    ctrl.deleteEffectsVideoSegment(iid, idx)
+  ipcMain.handle('studio:deleteEffectsVideoSegment', (_, iid, idx, rippleSync) =>
+    ctrl.deleteEffectsVideoSegment(iid, idx, rippleSync)
   );
   ipcMain.handle('studio:toggleEffectsVideoSegmentMute', (_, iid, idx) =>
     ctrl.toggleEffectsVideoSegmentMute(iid, idx)
   );
-  ipcMain.handle('studio:trimEffectsVideoSegment', (_, iid, idx, s, e) =>
-    ctrl.trimEffectsVideoSegment(iid, idx, s, e)
+  ipcMain.handle('studio:trimEffectsVideoSegment', (_, iid, idx, s, e, rippleSync) =>
+    ctrl.trimEffectsVideoSegment(iid, idx, s, e, rippleSync)
   );
-  ipcMain.handle('studio:setEffectsVideoSegmentSpeed', (_, iid, idx, rate) =>
-    ctrl.setEffectsVideoSegmentSpeed(iid, idx, rate)
+  ipcMain.handle('studio:setEffectsVideoSegmentSpeed', (_, iid, idx, rate, rippleSync) =>
+    ctrl.setEffectsVideoSegmentSpeed(iid, idx, rate, rippleSync)
   );
   ipcMain.handle('studio:resetEffectsVideoCuts', (_, iid) => ctrl.resetEffectsVideoCuts(iid));
+  ipcMain.handle('studio:addEffectsMarker', (_, iid, opts) => ctrl.addEffectsMarker(iid, opts));
+  ipcMain.handle('studio:updateEffectsMarker', (_, iid, mid, patch) =>
+    ctrl.updateEffectsMarker(iid, mid, patch)
+  );
+  ipcMain.handle('studio:deleteEffectsMarker', (_, iid, mid) =>
+    ctrl.deleteEffectsMarker(iid, mid)
+  );
   ipcMain.handle('studio:updateEffectsSubtitleConfig', (_, patch) =>
     ctrl.updateEffectsSubtitleConfig(patch)
   );
@@ -938,6 +858,11 @@ function registerIPC(ctrl: StudioController): void {
   ipcMain.handle('studio:deleteEffectsMultiLayerTemplate', (_, tid) =>
     ctrl.deleteEffectsMultiLayerTemplate(tid)
   );
+  ipcMain.handle('studio:exportTemplateBundle', (_, opts) => ctrl.exportTemplateBundle(opts));
+  ipcMain.handle('studio:inspectTemplateBundle', (_, zipPath) =>
+    ctrl.inspectTemplateBundle(zipPath)
+  );
+  ipcMain.handle('studio:importTemplateBundle', (_, opts) => ctrl.importTemplateBundle(opts));
   ipcMain.handle('studio:refreshEffectsFonts', () => ctrl.refreshEffectsFonts());
   ipcMain.handle('studio:importEffectsFonts', (_, paths) => ctrl.importEffectsFonts(paths));
   ipcMain.handle('studio:renameEffectsFont', (_, fontId, newName) =>
@@ -1008,62 +933,6 @@ function registerIPC(ctrl: StudioController): void {
   ipcMain.handle('studio:removeWhisperModel', (_, m) => ctrl.removeWhisperModel(m));
   ipcMain.handle('studio:clearIssue', () => ctrl.clearIssue());
   ipcMain.handle('studio:setStatusMessage', (_, msg) => ctrl.setStatusMessage(msg));
-
-  ipcMain.handle(
-    'effects:pushFrameChunk',
-    async (
-      _,
-      requestId: string,
-      chunk: Uint8Array,
-      done: boolean,
-      failed?: boolean
-    ): Promise<{ ok: boolean; cancelled: boolean }> => {
-      const sess = activeFrameSessions.get(requestId);
-      if (!sess || sess.settled) {
-        return { ok: false, cancelled: true };
-      }
-      sess.touch();
-      if (failed) {
-        sess.resolve(false);
-        return { ok: false, cancelled: true };
-      }
-      let chunkOk = true;
-      sess.chain = sess.chain.then(async () => {
-        if (sess.settled) {
-          chunkOk = false;
-          return;
-        }
-        try {
-          if (chunk && chunk.byteLength > 0) {
-            await sess.onChunk(chunk);
-            sess.touch();
-          }
-          if (done) sess.resolve(true);
-        } catch {
-          chunkOk = false;
-          sess.resolve(false);
-        }
-      });
-      await sess.chain;
-      return { ok: chunkOk && (!sess.settled || done), cancelled: !chunkOk || (sess.settled && !done) };
-    }
-  );
-
-  ipcMain.on('effects:renderedFrameChunk', (_, requestId: string, chunk: Uint8Array, done: boolean) => {
-    const sess = activeFrameSessions.get(requestId);
-    if (!sess || sess.settled) return;
-    sess.touch();
-    sess.chain = sess.chain
-      .then(async () => {
-        if (sess.settled) return;
-        if (chunk && chunk.byteLength > 0) {
-          await sess.onChunk(chunk);
-          sess.touch();
-        }
-        if (done) sess.resolve(true);
-      })
-      .catch(() => sess.resolve(false));
-  });
 
   ipcMain.on('effects:renderedLayerPNG', (_, requestId: string, pngBytes: Uint8Array | null) => {
     const resolver = activeLayerPNGSessions.get(requestId);
@@ -1271,12 +1140,16 @@ if (!gotSingleInstanceLock) {
 
     registerMediaProtocol();
     studio = new StudioController({
-      frameStreamProvider: rendererFrameStreamProvider,
       layerPNGRenderer: rendererLayerPNGRenderer,
       subtitlePNGRenderer: rendererSubtitlePNGRenderer,
       onStateChanged: (snapshot) => {
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('studio:stateUpdated', snapshot);
+        }
+      },
+      onJobProgress: (progress) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('studio:jobProgress', progress);
         }
       }
     });

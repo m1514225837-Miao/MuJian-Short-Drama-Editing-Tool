@@ -8,6 +8,7 @@ import {
   FolderOpen,
   History,
   Languages,
+  Layers,
   Loader2,
   Maximize2,
   Minimize2,
@@ -75,6 +76,7 @@ function isSourceAnalyzed(src: Source): boolean {
 
 export const MontageWorkbench: React.FC = () => {
   const snapshot = useStudioStore((s) => s.snapshot);
+  const liveJobProgress = useStudioStore((s) => s.liveJobProgress);
   const systemPrefersDark = useStudioStore((s) => s.systemPrefersDark);
   const focusSourceID = useStudioStore((s) => s.focusSourceID);
   const setFocusSourceID = useStudioStore((s) => s.setFocusSourceID);
@@ -109,7 +111,26 @@ export const MontageWorkbench: React.FC = () => {
     : -1;
   const directingJob = directingJobIndex >= 0 ? taskQueue[directingJobIndex] : null;
   const isProjectDirecting = directingJob !== null;
-  const isDirectingRunning = directingJobIndex === 0;
+  const activePhasesByJobID =
+    liveJobProgress?.activePhasesByJobID ?? snapshot?.activePhasesByJobID ?? {};
+  const isDirectingRunning = Boolean(
+    directingJob &&
+      (directingJob.status === 'running' ||
+        directingJob.status === 'stopping' ||
+        Boolean(activePhasesByJobID[directingJob.id]))
+  );
+  const directingAheadAICount =
+    directingJobIndex > 0
+      ? taskQueue
+          .slice(0, directingJobIndex)
+          .filter((j) => (j.lane ?? 'ai') === 'ai').length
+      : 0;
+  const directingCurrentAIJob = taskQueue.find(
+    (j) => (j.lane ?? 'ai') === 'ai' && (j.status === 'running' || j.status === 'stopping')
+  );
+  const directingPhase =
+    (directingJob && activePhasesByJobID[directingJob.id]) ||
+    'AI 总编导正在编排方案…';
   const isProjectAnalyzing = project
     ? taskQueue.some((j) => j.projectID === project.id && j.payload.kind === 'analyze')
     : false;
@@ -155,6 +176,26 @@ export const MontageWorkbench: React.FC = () => {
   }, [project, montagePlayback.mode, montagePlayback.clipIndex, montagePlayback.sourceID, focusSource]);
 
   const [liveVideoSize, setLiveVideoSize] = useState<{ sourceID: string | null; w: number; h: number } | null>(null);
+  const [stitchPushMenu, setStitchPushMenu] = useState<{
+    x: number;
+    y: number;
+    title: string;
+    clips: Clip[];
+  } | null>(null);
+
+  useEffect(() => {
+    if (!stitchPushMenu) return;
+    const onDown = () => setStitchPushMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setStitchPushMenu(null);
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [stitchPushMenu]);
 
   const activeSourceKey = activeVideoSource?.id ?? null;
   useEffect(() => {
@@ -287,7 +328,10 @@ export const MontageWorkbench: React.FC = () => {
   const [lowerTab, setLowerTab] = useState<'highlights' | 'dialogue'>('highlights');
   const [libSearch, setLibSearch] = useState('');
   const [dialogueSearch, setDialogueSearch] = useState('');
-  const [checkedDialogues, setCheckedDialogues] = useState<Record<number, boolean>>({});
+  const [dialogueAllEpisodes, setDialogueAllEpisodes] = useState(false);
+  const [checkedDialogues, setCheckedDialogues] = useState<Record<string, boolean>>({});
+  const [customLangOpen, setCustomLangOpen] = useState(false);
+  const [customLangDraft, setCustomLangDraft] = useState('');
   const [highlightAllEpisodes, setHighlightAllEpisodes] = useState(false);
 
   // Center Theater inline I/O mark bar ([ / ] / Enter / Esc)
@@ -319,14 +363,22 @@ export const MontageWorkbench: React.FC = () => {
     setPendingRemoveSourceIDs(null);
     setVersionsOpen(false);
     setContextMenu(null);
+    setCheckedDialogues({});
+    setCustomLangOpen(false);
   }, [project?.id]);
 
-  // Reset source-bound selections/marks when switching focus episode
+  // Reset source-bound marks when switching focus episode
   useEffect(() => {
-    setCheckedDialogues({});
     setMarkIn(null);
     setMarkOut(null);
   }, [focusSource?.id]);
+
+  // Reset single-episode dialogue checkboxes when switching episode in single-episode mode
+  useEffect(() => {
+    if (!dialogueAllEpisodes) {
+      setCheckedDialogues({});
+    }
+  }, [focusSource?.id, dialogueAllEpisodes]);
 
   // Drive SequencePlayer seek whenever store playback triggers a new playToken
   useEffect(() => {
@@ -683,42 +735,99 @@ export const MontageWorkbench: React.FC = () => {
     });
   }
 
-  // Filtered dialogues
-  const filteredDialogues = (focusSource?.segments ?? []).map((seg, idx) => ({ seg, idx })).filter(({ seg }) => {
-    const q = dialogueSearch.trim().toLowerCase();
-    if (!q) return true;
-    const trans = (seg.translations[project.translationTarget] ?? '').toLowerCase();
-    return seg.text.toLowerCase().includes(q) || trans.includes(q);
-  });
+  // Filtered dialogues (supports both current episode and cross-episode full-drama search)
+  const dialogueSources = dialogueAllEpisodes
+    ? [...project.sources].sort((a, b) => a.episode - b.episode)
+    : focusSource
+      ? [focusSource]
+      : [];
+  const filteredDialogues: Array<{ source: Source; seg: Source['segments'][number]; idx: number; key: string }> = [];
+  const dialogueQueryLower = dialogueSearch.trim().toLowerCase();
+  for (const src of dialogueSources) {
+    for (let idx = 0; idx < src.segments.length; idx++) {
+      const seg = src.segments[idx];
+      if (dialogueQueryLower) {
+        const trans = (seg.translations[project.translationTarget] ?? '').toLowerCase();
+        if (
+          !seg.text.toLowerCase().includes(dialogueQueryLower) &&
+          !trans.includes(dialogueQueryLower)
+        ) {
+          continue;
+        }
+      }
+      filteredDialogues.push({ source: src, seg, idx, key: `${src.id}:${idx}` });
+    }
+  }
 
-  const selectedDialogueIndices = Object.entries(checkedDialogues)
+  const selectedDialogueEntries = Object.entries(checkedDialogues)
     .filter(([, checked]) => checked)
-    .map(([k]) => Number(k))
-    .filter((idx) => focusSource && idx >= 0 && idx < focusSource.segments.length)
-    .sort((a, b) => a - b);
+    .map(([k]) => {
+      const sep = k.lastIndexOf(':');
+      if (sep <= 0) return null;
+      const sid = k.slice(0, sep);
+      const idx = Number(k.slice(sep + 1));
+      const src = project.sources.find((s) => s.id === sid);
+      if (!src || !Number.isInteger(idx) || idx < 0 || idx >= src.segments.length) return null;
+      return { source: src, idx };
+    })
+    .filter((x): x is { source: Source; idx: number } => Boolean(x));
 
   const handleAppendSelectedDialogues = async () => {
-    if (!focusSource || selectedDialogueIndices.length === 0) return;
-    const first = focusSource.segments[selectedDialogueIndices[0]];
-    const last = focusSource.segments[selectedDialogueIndices[selectedDialogueIndices.length - 1]];
-    const mergedText = selectedDialogueIndices
-      .map((i) => focusSource.segments[i].text)
-      .join(' ')
-      .slice(0, 60);
-    const clip: Clip = {
-      id: crypto.randomUUID().toUpperCase(),
-      source: focusSource.id,
-      audio: focusSource.audio ?? null,
-      pick: {
-        start: first.start,
-        end: Math.max(first.start + 0.5, last.end),
-        kind: '台词合选',
-        reason: mergedText || '台词合并选段',
-        score: 85,
-        role: 'conflict'
+    if (selectedDialogueEntries.length === 0) return;
+    const bySource = new Map<string, { source: Source; indices: number[] }>();
+    for (const entry of selectedDialogueEntries) {
+      let grp = bySource.get(entry.source.id);
+      if (!grp) {
+        grp = { source: entry.source, indices: [] };
+        bySource.set(entry.source.id, grp);
       }
-    };
-    await runStudioAction(() => window.dramacut.appendClipsToTimeline([clip], '台词选段加入时间线'));
+      grp.indices.push(entry.idx);
+    }
+    const orderedGroups = Array.from(bySource.values()).sort(
+      (a, b) => a.source.episode - b.source.episode
+    );
+    const clipsToAppend: Clip[] = [];
+    for (const { source, indices } of orderedGroups) {
+      const sorted = Array.from(new Set(indices)).sort((a, b) => a - b);
+      // Split non-adjacent checked dialogue indices into separate clips so middle skipped lines aren't dragged in
+      const runs: number[][] = [];
+      for (const idx of sorted) {
+        const curRun = runs[runs.length - 1];
+        if (curRun && idx === curRun[curRun.length - 1] + 1) {
+          curRun.push(idx);
+        } else {
+          runs.push([idx]);
+        }
+      }
+      const maxDur = Math.max(0.5, Number(source.duration) || 0);
+      for (const run of runs) {
+        const first = source.segments[run[0]];
+        const last = source.segments[run[run.length - 1]];
+        const clampedStart = Math.max(0, Math.min(maxDur - 0.1, Number(first.start) || 0));
+        const clampedEnd = Math.min(maxDur, Math.max(clampedStart + 0.5, Number(last.end) || clampedStart + 0.5));
+        const finalStart = Math.max(0, Math.min(clampedStart, clampedEnd - 0.1));
+        const mergedText = run
+          .map((i) => source.segments[i].text)
+          .join(' ')
+          .slice(0, 60);
+        clipsToAppend.push({
+          id: crypto.randomUUID().toUpperCase(),
+          source: source.id,
+          audio: source.audio ?? null,
+          pick: {
+            start: Number(finalStart.toFixed(3)),
+            end: Number(clampedEnd.toFixed(3)),
+            kind: '台词合选',
+            reason: mergedText || '台词合并选段',
+            score: 85,
+            role: 'conflict'
+          }
+        });
+      }
+    }
+    await runStudioAction(() =>
+      window.dramacut.appendClipsToTimeline(clipsToAppend, '台词选段加入时间线')
+    );
     setCheckedDialogues({});
   };
 
@@ -1199,37 +1308,94 @@ export const MontageWorkbench: React.FC = () => {
           ) : (
             <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
               <div style={{ padding: 8, borderBottom: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 6 }}>
-                <div style={{ position: 'relative' }}>
-                  <Search size={12} style={{ position: 'absolute', left: 8, top: 8, color: 'var(--text-tertiary)' }} />
-                  <input
-                    className="dc-input"
-                    style={{ paddingLeft: 24 }}
-                    placeholder="搜索原声或译文台词…"
-                    value={dialogueSearch}
-                    onChange={(e) => setDialogueSearch(e.target.value)}
-                  />
+                <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                  <div style={{ position: 'relative', flex: 1, minWidth: 0 }}>
+                    <Search size={12} style={{ position: 'absolute', left: 8, top: 8, color: 'var(--text-tertiary)' }} />
+                    <input
+                      className="dc-input"
+                      style={{ paddingLeft: 24, width: '100%' }}
+                      placeholder={dialogueAllEpisodes ? '全剧跨集搜索原声或译文台词…' : '搜索本集原声或译文台词…'}
+                      value={dialogueSearch}
+                      onChange={(e) => setDialogueSearch(e.target.value)}
+                    />
+                  </div>
+                  <button
+                    className={`dc-btn dc-btn-xs ${!dialogueAllEpisodes ? 'dc-btn-primary' : ''}`}
+                    style={{ padding: '4px 6px', flexShrink: 0 }}
+                    onClick={() => setDialogueAllEpisodes(false)}
+                    title="仅搜索当前集台词"
+                  >
+                    本集
+                  </button>
+                  <button
+                    className={`dc-btn dc-btn-xs ${dialogueAllEpisodes ? 'dc-btn-primary' : ''}`}
+                    style={{ padding: '4px 6px', flexShrink: 0 }}
+                    onClick={() => setDialogueAllEpisodes(true)}
+                    title="跨全剧所有已转写剧集搜索台词"
+                  >
+                    全剧
+                  </button>
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 4, flexWrap: 'wrap' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                    <select
-                      className="dc-select"
-                      style={{ fontSize: 11, padding: '3px 6px' }}
-                      value={project.translationTarget}
-                      onChange={(e) =>
-                        void runStudioAction(() =>
-                          window.dramacut.updateProject({ translationTarget: e.target.value })
-                        )
+                    {(() => {
+                      const presetCodes = new Set<string>(TranslationTarget.presets.map((p) => p.code));
+                      const cachedExtraCodes = new Set<string>();
+                      for (const s of project.sources) {
+                        for (const seg of s.segments) {
+                          for (const code of Object.keys(seg.translations ?? {})) {
+                            const norm = TranslationTarget.normalizedCode(code);
+                            if (norm && norm !== '__custom__' && !presetCodes.has(norm)) {
+                              cachedExtraCodes.add(norm);
+                            }
+                          }
+                        }
                       }
-                    >
-                      {TranslationTarget.presets.map((p) => (
-                        <option key={p.code} value={p.code}>
-                          {p.label}
-                        </option>
-                      ))}
-                    </select>
+                      const curTarget =
+                        project.translationTarget && project.translationTarget !== '__custom__'
+                          ? project.translationTarget
+                          : 'en';
+                      if (!presetCodes.has(curTarget)) cachedExtraCodes.add(curTarget);
+                      const isPresetTarget = presetCodes.has(curTarget);
+                      return (
+                        <select
+                          className="dc-select"
+                          style={{ fontSize: 11, padding: '3px 6px' }}
+                          disabled={locked}
+                          value={curTarget}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            if (val === '__custom__') {
+                              setCustomLangDraft(
+                                isPresetTarget ? '' : TranslationTarget.displayLabel(curTarget)
+                              );
+                              setCustomLangOpen(true);
+                              return;
+                            }
+                            setCustomLangOpen(false);
+                            void runStudioAction(() =>
+                              window.dramacut.updateProject({ translationTarget: val })
+                            );
+                          }}
+                        >
+                          {TranslationTarget.presets.map((p) => (
+                            <option key={p.code} value={p.code}>
+                              {p.label}
+                            </option>
+                          ))}
+                          {Array.from(cachedExtraCodes).map((code) => (
+                            <option key={code} value={code}>
+                              自定义：{TranslationTarget.displayLabel(code)}
+                            </option>
+                          ))}
+                          <option value="__custom__">＋ 自定义语种…</option>
+                        </select>
+                      );
+                    })()}
                     <label style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 11 }}>
                       <input
                         type="checkbox"
+                        disabled={locked}
                         checked={project.showTranslation}
                         onChange={(e) =>
                           void runStudioAction(() =>
@@ -1274,53 +1440,128 @@ export const MontageWorkbench: React.FC = () => {
                     </button>
                   </div>
                 </div>
+                {customLangOpen && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                    <input
+                      className="dc-input"
+                      style={{ flex: 1, fontSize: 11, padding: '3px 7px' }}
+                      placeholder="输入目标语种（如：越南语 / 马来语 / 阿拉伯语 / vi）"
+                      value={customLangDraft}
+                      onChange={(e) => setCustomLangDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing) return;
+                        if (e.key === 'Enter' && customLangDraft.trim() && !locked) {
+                          const code = TranslationTarget.normalizedCode(customLangDraft);
+                          if (!code || code === '__custom__') return;
+                          setCustomLangOpen(false);
+                          void runStudioAction(() =>
+                            window.dramacut.updateProject({ translationTarget: code })
+                          );
+                        } else if (e.key === 'Escape') {
+                          setCustomLangOpen(false);
+                        }
+                      }}
+                    />
+                    <button
+                      className="dc-btn dc-btn-primary dc-btn-xs"
+                      disabled={locked || !customLangDraft.trim() || customLangDraft.trim() === '__custom__'}
+                      onClick={() => {
+                        const code = TranslationTarget.normalizedCode(customLangDraft);
+                        if (!code || code === '__custom__') return;
+                        setCustomLangOpen(false);
+                        void runStudioAction(() =>
+                          window.dramacut.updateProject({ translationTarget: code })
+                        );
+                      }}
+                    >
+                      确定
+                    </button>
+                    <button
+                      className="dc-btn dc-btn-xs"
+                      onClick={() => setCustomLangOpen(false)}
+                    >
+                      取消
+                    </button>
+                  </div>
+                )}
               </div>
 
               <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 6, display: 'flex', flexDirection: 'column', gap: 4 }}>
-                {filteredDialogues.map(({ seg, idx }) => {
-                  const checked = Boolean(checkedDialogues[idx]);
-                  const trans = project.showTranslation ? seg.translations[project.translationTarget] : '';
-                  return (
-                    <div
-                      key={`${seg.start}-${idx}`}
-                      onClick={() => {
-                        if (focusSource) playSourceRange(focusSource.id, seg.start, seg.end + 0.4, 'pick');
-                      }}
-                      style={{
-                        padding: '6px 8px',
-                        borderRadius: 6,
-                        background: checked
-                          ? 'color-mix(in srgb, var(--accent) 12%, transparent)'
-                          : 'var(--card)',
-                        border: '1px solid var(--border)',
-                        display: 'flex',
-                        alignItems: 'flex-start',
-                        gap: 6,
-                        cursor: 'pointer'
-                      }}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onClick={(ev) => ev.stopPropagation()}
-                        onChange={(ev) =>
-                          setCheckedDialogues((prev) => ({ ...prev, [idx]: ev.target.checked }))
-                        }
-                        style={{ marginTop: 3 }}
-                      />
-                      <div style={{ flex: 1, minWidth: 0 }}>
-                        <div className="mono" style={{ fontSize: 10, color: 'var(--text-tertiary)' }}>
-                          {clock(seg.start)} – {clock(seg.end)}
+                {filteredDialogues.length === 0 ? (
+                  <div style={{ padding: '20px 10px', textAlign: 'center', color: 'var(--text-tertiary)', fontSize: 11.5 }}>
+                    {dialogueSearch.trim()
+                      ? `未在${dialogueAllEpisodes ? '全剧' : '本集'}找到匹配「${dialogueSearch.trim()}」的台词`
+                      : '当前暂无已转写台词，请先运行分析'}
+                  </div>
+                ) : (
+                  filteredDialogues.map(({ source, seg, key }) => {
+                    const checked = Boolean(checkedDialogues[key]);
+                    const trans = project.showTranslation ? seg.translations[project.translationTarget] : '';
+                    return (
+                      <div
+                        key={key}
+                        onClick={() => {
+                          if (focusSource?.id !== source.id) {
+                            setFocusSourceID(source.id);
+                          }
+                          playSourceRange(
+                            source.id,
+                            Math.max(0, seg.start),
+                            Math.min(Math.max(0.5, source.duration), seg.end + 0.4),
+                            'pick'
+                          );
+                        }}
+                        style={{
+                          padding: '6px 8px',
+                          borderRadius: 6,
+                          background: checked
+                            ? 'color-mix(in srgb, var(--accent) 12%, transparent)'
+                            : 'var(--card)',
+                          border: '1px solid var(--border)',
+                          display: 'flex',
+                          alignItems: 'flex-start',
+                          gap: 6,
+                          cursor: 'pointer'
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onClick={(ev) => ev.stopPropagation()}
+                          onChange={(ev) =>
+                            setCheckedDialogues((prev) => ({ ...prev, [key]: ev.target.checked }))
+                          }
+                          style={{ marginTop: 3 }}
+                        />
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                            {dialogueAllEpisodes && (
+                              <span
+                                className="dc-badge mono"
+                                style={{
+                                  fontSize: 9.5,
+                                  padding: '0 4px',
+                                  background: 'color-mix(in srgb, var(--accent) 16%, transparent)',
+                                  color: 'var(--accent)'
+                                }}
+                              >
+                                EP{String(source.episode).padStart(2, '0')}
+                              </span>
+                            )}
+                            <span className="mono" style={{ fontSize: 10, color: 'var(--text-tertiary)' }}>
+                              {clock(seg.start)} – {clock(seg.end)}
+                            </span>
+                          </div>
+                          <div style={{ fontSize: 11.5 }}>{seg.text}</div>
+                          {trans && <div style={{ fontSize: 11, color: 'var(--accent)', marginTop: 2 }}>{trans}</div>}
                         </div>
-                        <div style={{ fontSize: 11.5 }}>{seg.text}</div>
-                        {trans && <div style={{ fontSize: 11, color: 'var(--accent)', marginTop: 2 }}>{trans}</div>}
                       </div>
-                    </div>
-                  );
-                })}
+                    );
+                  })
+                )}
               </div>
 
-              {selectedDialogueIndices.length > 0 && (
+              {selectedDialogueEntries.length > 0 && (
                 <div
                   style={{
                     padding: '8px 10px',
@@ -1331,7 +1572,7 @@ export const MontageWorkbench: React.FC = () => {
                     justifyContent: 'space-between'
                   }}
                 >
-                  <span style={{ fontSize: 11.5 }}>已选 {selectedDialogueIndices.length} 句台词</span>
+                  <span style={{ fontSize: 11.5 }}>已选 {selectedDialogueEntries.length} 句台词</span>
                   <button
                     className="dc-btn dc-btn-primary dc-btn-xs"
                     onClick={() => void handleAppendSelectedDialogues()}
@@ -1651,7 +1892,7 @@ export const MontageWorkbench: React.FC = () => {
                     isProjectDirecting
                       ? isDirectingRunning
                         ? 'AI 总编导正在编排方案，请稍候…'
-                        : `已加入后台队列，前方还有 ${directingJobIndex} 个任务`
+                        : `已加入后台队列，前方还有 ${directingAheadAICount} 个 AI 任务`
                       : '调用大模型理解高光剧情，按投流节奏智能编排方案'
                   }
                   onClick={() =>
@@ -1786,13 +2027,13 @@ export const MontageWorkbench: React.FC = () => {
                   <div style={{ minWidth: 0 }}>
                     <div className="truncate" style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-primary)' }}>
                       {isDirectingRunning
-                        ? snapshot.activeJobPhase || 'AI 总编导正在编排方案…'
-                        : `AI 编排排队中（前方 ${directingJobIndex} 个任务）`}
+                        ? directingPhase
+                        : `AI 编排排队中（前方 ${directingAheadAICount} 个 AI 任务）`}
                     </div>
                     <div className="truncate" style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 1 }}>
                       {isDirectingRunning
                         ? '正在调用大模型重组高光剧情顺序，请稍候'
-                        : `当前执行：${snapshot.taskQueue[0]?.title ?? '后台任务'}`}
+                        : `当前执行：${directingCurrentAIJob?.title ?? '后台 AI 任务'}`}
                     </div>
                   </div>
                 </div>
@@ -1907,9 +2148,33 @@ export const MontageWorkbench: React.FC = () => {
                           {badgeText}
                         </span>
                       )}
-                      <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                      <span style={{ fontSize: 11, color: 'var(--text-secondary)', flex: 1 }}>
                         {cand.subtitle} · {cand.clips.length}段 · {cand.score}分
                       </span>
+                      <button
+                        type="button"
+                        className="dc-btn dc-btn-xs"
+                        style={{ padding: '1px 6px', fontSize: 10 }}
+                        title="直接推送此候选方案到拼接台指定槽位"
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          setStitchPushMenu((prev) =>
+                            prev && prev.title === cand.title
+                              ? null
+                              : {
+                                  x: rect.left,
+                                  y: rect.bottom + 4,
+                                  title: cand.title,
+                                  clips: cand.clips
+                                }
+                          );
+                        }}
+                      >
+                        <Layers size={10} />
+                        送拼接 ▾
+                      </button>
                     </div>
                   </div>
                 );
@@ -2213,6 +2478,32 @@ export const MontageWorkbench: React.FC = () => {
             <button
               className="dc-btn"
               disabled={project.clips.length === 0}
+              title="将当前成片时间轴直接推入拼接台指定槽位（无需提前渲染）"
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                const activeCand = project.montageCandidates.find(
+                  (c) => c.id === project.activeCandidateID
+                );
+                const rect = e.currentTarget.getBoundingClientRect();
+                const menuTitle = activeCand?.title || `${project.name}_高光混剪`;
+                setStitchPushMenu((prev) =>
+                  prev && prev.title === menuTitle
+                    ? null
+                    : {
+                        x: rect.left,
+                        y: rect.top - 10,
+                        title: menuTitle,
+                        clips: project.clips
+                      }
+                );
+              }}
+            >
+              <Layers size={13} />
+              送拼接槽 ▾
+            </button>
+            <button
+              className="dc-btn"
+              disabled={project.clips.length === 0}
               title="保存混剪成片至 01_高光混剪 并送入特效台（同内容未改动时 0 秒复用）"
               onClick={async () => {
                 const snap = await runStudioAction(() => window.dramacut.sendMontageToEffects());
@@ -2225,6 +2516,88 @@ export const MontageWorkbench: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {/* Push-to-Stitch Slot Popover */}
+      {stitchPushMenu && (
+        <div
+          className="dc-context-menu"
+          style={{
+            left: Math.max(8, Math.min(stitchPushMenu.x, winSize.w - 264)),
+            top: Math.max(
+              8,
+              Math.min(
+                stitchPushMenu.y > winSize.h - 240
+                  ? stitchPushMenu.y - Math.min(260, 52 + project.stitch.slots.length * 32)
+                  : stitchPushMenu.y,
+                winSize.h - 220
+              )
+            ),
+            width: 248,
+            maxWidth: 'calc(100vw - 16px)',
+            maxHeight: 280,
+            overflowY: 'auto',
+            zIndex: 80
+          }}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <div className="truncate" style={{ padding: '4px 10px', fontSize: 10.5, color: 'var(--text-tertiary)', fontWeight: 600 }}>
+            推送「{stitchPushMenu.title}」到拼接槽位
+          </div>
+          <div className="dc-context-sep" />
+          {project.stitch.slots.length === 0 ? (
+            <div style={{ padding: '6px 10px', fontSize: 11.5, color: 'var(--text-tertiary)' }}>
+              当前项目暂无拼接槽位，请先到拼接台配置。
+            </div>
+          ) : (
+            project.stitch.slots.map((slot, idx) => (
+              <div
+                key={slot.id}
+                style={{ display: 'flex', alignItems: 'center', gap: 4, paddingRight: 4, minWidth: 0 }}
+              >
+                <button
+                  className="dc-context-item"
+                  style={{ flex: 1, minWidth: 0 }}
+                  onClick={async () => {
+                    const target = stitchPushMenu;
+                    setStitchPushMenu(null);
+                    await runStudioAction(() =>
+                      window.dramacut.addMontageCandidatesToStitchSlot(
+                        [{ title: target.title, clips: target.clips }],
+                        slot.id
+                      )
+                    );
+                  }}
+                >
+                  <span className="truncate" style={{ display: 'block', minWidth: 0 }}>
+                    {idx + 1}. {slot.name}{' '}
+                    <span style={{ fontSize: 10, color: 'var(--text-tertiary)' }}>
+                      ({slot.items.length})
+                    </span>
+                  </span>
+                </button>
+                <button
+                  className="dc-btn dc-btn-xs"
+                  style={{ padding: '2px 5px', fontSize: 10, flexShrink: 0 }}
+                  title="推入该槽位并跳转到拼接台"
+                  onClick={async () => {
+                    const target = stitchPushMenu;
+                    setStitchPushMenu(null);
+                    const snap = await runStudioAction(() =>
+                      window.dramacut.addMontageCandidatesToStitchSlot(
+                        [{ title: target.title, clips: target.clips }],
+                        slot.id
+                      )
+                    );
+                    if (snap && !snap.issue && !snap.locked) setActiveModule('stitch');
+                  }}
+                >
+                  跳转
+                </button>
+              </div>
+            ))
+          )}
+        </div>
+      )}
 
       {/* Source Context Menu */}
       {contextMenu && (

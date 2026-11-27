@@ -6,6 +6,7 @@ import { execFileSync } from 'node:child_process';
 import type {
   BailianRegion,
   DisplaySettings,
+  ExportConcurrencySetting,
   Library,
   MediaImportFileOperation,
   Project,
@@ -29,7 +30,7 @@ import {
   normalizeEffectsPoolMeta,
   normalizeEffectsSubtitleConfig
 } from '../shared/effects-v2';
-import { NarrativeRoleResolver } from '../shared/episode-parser';
+import { NarrativeRoleResolver, TranslationTarget } from '../shared/episode-parser';
 import { DEFAULT_PROJECT_NAME, inferExportRecordModule } from '../shared/export-naming';
 import {
   getDefaultExportFolderPath,
@@ -77,6 +78,8 @@ export function createDefaultProject(name = DEFAULT_PROJECT_NAME): Project {
       resolution: '1080×1920 高清竖屏',
       normalizeAudio: true,
       namingMode: '溯源全名',
+      dedupProfile: 'off',
+      dedupForceReencode: false,
       combinations: []
     },
     effects: {
@@ -192,6 +195,77 @@ export function writeFileAtomicSync(
     }
     try {
       if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore unlink error
+    }
+    throw err;
+  }
+}
+
+export async function writeFileAtomicAsync(
+  filePath: string,
+  content: string | Buffer,
+  options?: { mode?: number; shouldCommit?: () => boolean }
+): Promise<boolean> {
+  const dir = path.dirname(filePath);
+  const base = path.basename(filePath);
+  await fs.promises.mkdir(dir, { recursive: true });
+  const tmpPath = path.join(dir, `.${base}.${makeUUID()}.tmp`);
+  let fh: fs.promises.FileHandle | null = null;
+  try {
+    if (options?.shouldCommit && !options.shouldCommit()) {
+      return false;
+    }
+    fh = await fs.promises.open(tmpPath, 'wx', options?.mode ?? 0o644);
+    await fh.writeFile(content);
+    await fh.datasync();
+    await fh.close();
+    fh = null;
+
+    if (options?.shouldCommit && !options.shouldCommit()) {
+      try {
+        await fs.promises.unlink(tmpPath);
+      } catch {
+        // ignore cleanup
+      }
+      return false;
+    }
+
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      if (options?.shouldCommit && !options.shouldCommit()) {
+        try {
+          await fs.promises.unlink(tmpPath);
+        } catch {
+          // ignore cleanup
+        }
+        return false;
+      }
+      try {
+        await fs.promises.rename(tmpPath, filePath);
+        return true;
+      } catch (err) {
+        lastErr = err;
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if ((code === 'EPERM' || code === 'EBUSY') && attempt < 3) {
+          await new Promise((r) => setTimeout(r, 25 * (attempt + 1)));
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (lastErr) throw lastErr;
+    return false;
+  } catch (err) {
+    if (fh !== null) {
+      try {
+        await fh.close();
+      } catch {
+        // ignore close error
+      }
+    }
+    try {
+      await fs.promises.unlink(tmpPath);
     } catch {
       // ignore unlink error
     }
@@ -405,7 +479,11 @@ function hydrateProject(raw: Record<string, unknown>): Project {
       : [],
     focusStyle: (raw.focusStyle as Project['focusStyle']) ?? '均衡综合',
     customFocusPrompt: String(raw.customFocusPrompt ?? ''),
-    translationTarget: String(raw.translationTarget ?? 'zh'),
+    translationTarget: (() => {
+      const rawTarget = String(raw.translationTarget ?? 'zh').trim();
+      if (!rawTarget || rawTarget === '__custom__') return 'zh';
+      return TranslationTarget.normalizedCode(rawTarget);
+    })(),
     showTranslation: raw.showTranslation !== undefined ? Boolean(raw.showTranslation) : true,
     stitch: {
       ...def.stitch,
@@ -610,9 +688,7 @@ export function loadLibraryFromDisk(storageRoot = getStorageRoot()): {
   }
 }
 
-export function saveLibraryToDisk(library: Library, storageRoot = getStorageRoot()): void {
-  fs.mkdirSync(storageRoot, { recursive: true });
-  const filePath = path.join(storageRoot, 'library.json');
+export function serializeLibraryForDisk(library: Library): string {
   const serialized: Library = {
     ...library,
     projects: library.projects.map((p) => ({
@@ -652,6 +728,13 @@ export function saveLibraryToDisk(library: Library, storageRoot = getStorageRoot
     })),
     effectsPoolMeta: library.effectsPoolMeta ?? defaultEffectsPoolMeta()
   };
+  return JSON.stringify(serialized, null, 2);
+}
+
+export function saveLibraryToDisk(library: Library, storageRoot = getStorageRoot()): void {
+  fs.mkdirSync(storageRoot, { recursive: true });
+  const filePath = path.join(storageRoot, 'library.json');
+  const json = serializeLibraryForDisk(library);
 
   if (fs.existsSync(filePath)) {
     try {
@@ -660,7 +743,28 @@ export function saveLibraryToDisk(library: Library, storageRoot = getStorageRoot
       // non-fatal backup failure
     }
   }
-  writeFileAtomicSync(filePath, JSON.stringify(serialized, null, 2));
+  writeFileAtomicSync(filePath, json);
+}
+
+export async function saveLibraryJsonToDiskAsync(
+  json: string,
+  storageRoot = getStorageRoot(),
+  options?: { shouldCommit?: () => boolean }
+): Promise<boolean> {
+  if (options?.shouldCommit && !options.shouldCommit()) {
+    return false;
+  }
+  await fs.promises.mkdir(storageRoot, { recursive: true });
+  if (options?.shouldCommit && !options.shouldCommit()) {
+    return false;
+  }
+  const filePath = path.join(storageRoot, 'library.json');
+  try {
+    await fs.promises.copyFile(filePath, `${filePath}.bak`);
+  } catch {
+    // non-fatal backup failure (e.g. file does not exist yet)
+  }
+  return await writeFileAtomicAsync(filePath, json, { shouldCommit: options?.shouldCommit });
 }
 
 export function createTempWorkDir(prefix = 'dramacut-'): string {
@@ -710,13 +814,21 @@ export function defaultVoiceSettings(): VoiceSettings {
   };
 }
 
+export function normalizeExportConcurrencySetting(raw: unknown): ExportConcurrencySetting {
+  if (raw === 'auto') return 'auto';
+  const n = typeof raw === 'number' ? raw : Number(raw);
+  if (n === 1 || n === 2 || n === 3 || n === 4) return n;
+  return 'auto';
+}
+
 export function defaultDisplaySettings(): DisplaySettings {
   return {
     appearance: '黑夜模式',
     exportFolderPath: getDefaultExportFolderPath(),
     mediaLibraryFolderPath: getDefaultMediaLibraryFolderPath(),
     exportResolution: '沿用首段画幅',
-    includeProjectNameInExport: false
+    includeProjectNameInExport: false,
+    exportConcurrency: 'auto'
   };
 }
 
@@ -751,7 +863,8 @@ export function loadPreferences(storageRoot = getStorageRoot()): PersistedPrefer
           ? normalizeMediaLibraryRoot(d.mediaLibraryFolderPath)
           : defDisplay.mediaLibraryFolderPath,
         exportResolution: d?.exportResolution ?? defDisplay.exportResolution,
-        includeProjectNameInExport: Boolean(d?.includeProjectNameInExport ?? false)
+        includeProjectNameInExport: Boolean(d?.includeProjectNameInExport ?? false),
+        exportConcurrency: normalizeExportConcurrencySetting(d?.exportConcurrency)
       },
       mediaImportOperation: raw.mediaImportOperation ?? '复制（保留原件）'
     };

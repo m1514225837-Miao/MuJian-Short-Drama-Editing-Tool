@@ -10,6 +10,7 @@ import type {
   Clip,
   ConnectionTestReport,
   CutStyle,
+  DedupProfile,
   DisplaySettings,
   EffectsAnchorPreset,
   EffectsEvent,
@@ -20,7 +21,9 @@ import type {
   EffectsLayerScope,
   EffectsMaskStyle,
   EffectsMode,
+  EffectsOverlayBlendMode,
   EffectsOverlayVideoItem,
+  EffectsRegionFissionOptions,
   EffectsRegionPreset,
   EffectsSFXSlot,
   EffectsSlotSpan,
@@ -40,6 +43,7 @@ import type {
   ExportResolution,
   ImportConflictItem,
   ImportConflictSession,
+  JobProgressEvent,
   LastExportTarget,
   Library,
   LocalMediaFile,
@@ -68,6 +72,12 @@ import type {
   SubtitleCue,
   SubtitleDisplayMode,
   SubtitleWorkMode,
+  TaskLane,
+  TemplateBundleExportOptions,
+  TemplateBundleExportResult,
+  TemplateBundleImportOptions,
+  TemplateBundleImportResult,
+  TemplateBundleInspectReport,
   TimelineSnapshot,
   UnifiedMediaLibrarySnapshot,
   VoiceSettings,
@@ -119,18 +129,25 @@ import {
   stitchItemRawDuration
 } from '../shared/stitch-combiner';
 import {
-  EffectsBatchPairPlanner,
   EffectsScheduleEngine,
-  REGION_PRESET_SPECS,
-  adaptConfigToRegion,
   applyRegionDefaults,
   defaultEffectsOverlaySettings,
-  getOverlayEffectiveTrim,
-  parseSeedToBigInt
+  getOverlayEffectiveTrim
 } from '../shared/effects-schedule';
 import {
+  dedupProfileShortLabel,
+  normalizeDedupProfile
+} from '../shared/dedup-engine';
+import {
+  V2_REGION_SPECS,
+  adaptEffectsForRegion,
+  type RegionMediaPoolEntry
+} from '../shared/effects-regions';
+import {
+  applyMainTrackRippleSync,
   applySubtitleWorkModeToCues,
   cloneEffectsLayerForPaste,
+  computeSegmentTimelineSpan,
   createAudioSFXLayer,
   createDynamicBannerLayer,
   createMediaEffectLayer,
@@ -163,6 +180,7 @@ import {
   resetBuiltinTagsInEffectsPoolMeta,
   resolveAssetTags,
   resolveLayerTimeRange,
+  resolvePresetForTags,
   setVideoSegmentPlaybackRate,
   sortSubtitleCues,
   splitEffectsLayerAt,
@@ -187,12 +205,14 @@ import {
   loadLibraryFromDisk,
   loadPreferences,
   matchesFileHash,
-  saveLibraryToDisk,
+  normalizeExportConcurrencySetting,
   savePreferences
 } from './disk-and-secrets';
 import {
   ALLOWED_VIDEO_EXTENSIONS,
   ensureThumbnailCached,
+  getCachedHardwareEncoderName,
+  getPreferredHardwareVideoArgs,
   inspectEffectOverlay,
   inspectVideo,
   killAllActiveTools,
@@ -202,12 +222,9 @@ import {
   renderTimeline
 } from './media-engine';
 import {
-  EffectsFrameStreamProvider,
   copyCustomAssetToCache,
   detectActiveSoundSpans,
   ensureBuiltinSFXFile,
-  exportBuiltinTemplate,
-  exportVideoOverlay,
   getSFXCacheFolder,
   resolvePlayableOverlayProxy,
   resolvedSFXPath
@@ -239,10 +256,18 @@ import {
 } from './media-library-fs';
 import {
   disposeThumbnails,
+  getDetailedAudioWaveform as getDetailedAudioWaveformDisk,
   getMediaAssetThumbMeta as getMediaAssetThumbMetaDisk,
   getMediaAssetThumbMetaBatch as getMediaAssetThumbMetaBatchDisk,
-  getTimelineAudioWaveform as getTimelineAudioWaveformDisk
+  getTimelineAudioWaveform as getTimelineAudioWaveformDisk,
+  getVideoFilmstrip as getVideoFilmstripDisk,
+  type VideoFilmstripDiskInfo
 } from './media-thumbnails';
+import {
+  exportTemplateBundle as exportTemplateBundleDisk,
+  importTemplateBundle as importTemplateBundleDisk,
+  inspectTemplateBundle as inspectTemplateBundleDisk
+} from './template-bundle';
 import {
   AIService,
   BAILIAN_REGIONS,
@@ -256,12 +281,29 @@ import {
   validateMagpieSettings,
   validateOpenAISettings
 } from './ai-providers';
-import { AnalysisRunner, estimateSourceAnalysis } from './analysis-director';
+import {
+  AnalysisRunner,
+  estimateSourceAnalysis,
+  projectEffectiveFocusInstruction
+} from './analysis-director';
 import {
   clearStorageCache as clearStorageCacheDisk,
   inspectStorageCache,
   pruneStalePreviewCache
 } from './cache-manager';
+import {
+  DiskExistenceCache,
+  LibraryPersistenceScheduler
+} from './persistence-manager';
+import {
+  computeSoftwareThreadLimit,
+  resolveHardwareConcurrencyInfo,
+  runConcurrentPool
+} from './render-pool';
+import {
+  DualLaneQueueCoordinator,
+  jobLaneForPayload
+} from './task-queue-runner';
 import {
   getCrashLogsFolder,
   getDefaultExportFolderPath,
@@ -330,6 +372,9 @@ export class StudioController {
   readonly aiService: AIService;
   readonly whisperDownloader: WhisperDownloader;
   readonly watcher = new MediaLibraryWatcher();
+  readonly diskCache = new DiskExistenceCache({ ttlMs: 8000 });
+  readonly persistence: LibraryPersistenceScheduler;
+  readonly queueRunner: DualLaneQueueCoordinator;
 
   library: Library;
   locked: boolean;
@@ -341,12 +386,10 @@ export class StudioController {
   scanningMediaLibrary = false;
 
   taskQueue: QueuedJob[] = [];
-  activeJobPhase = '';
-  stopRequested = false;
-  private activeAbortController: AbortController | null = null;
-  private queueLoopRunning = false;
   private reconnectPromise: Promise<void> | null = null;
   private stateVersion = 0;
+  private disposed = false;
+  private whisperReadyCache = new Map<string, { size: number; ready: boolean }>();
 
   importingProjectID: string | null = null;
   importPhase = '';
@@ -365,7 +408,7 @@ export class StudioController {
   private effectsUndoStacks = new Map<string, EffectsSnapshot[]>();
   private effectsRedoStacks = new Map<string, EffectsSnapshot[]>();
   private onStateChanged?: (snapshot: StudioStateSnapshot) => void;
-  frameStreamProvider?: EffectsFrameStreamProvider | null;
+  private onJobProgress?: (evt: JobProgressEvent) => void;
   layerPNGRenderer?: EffectsLayerPNGRenderer | null;
   subtitlePNGRenderer?: EffectsSubtitlePNGRenderer | null;
 
@@ -374,25 +417,61 @@ export class StudioController {
     aiService?: AIService;
     analysisRunner?: AnalysisRunner;
     whisperDownloader?: WhisperDownloader;
-    frameStreamProvider?: EffectsFrameStreamProvider | null;
     layerPNGRenderer?: EffectsLayerPNGRenderer | null;
     subtitlePNGRenderer?: EffectsSubtitlePNGRenderer | null;
     onStateChanged?: (snapshot: StudioStateSnapshot) => void;
+    onJobProgress?: (evt: JobProgressEvent) => void;
+    persistDebounceMs?: number;
+    progressThrottleMs?: number;
   }) {
     this.storageRoot = options?.storageRoot ?? getStorageRoot();
     this.secrets = new SecretsStore(this.storageRoot);
     this.aiService = options?.aiService ?? new AIService();
     this.analysisRunner = options?.analysisRunner ?? new AnalysisRunner({ service: this.aiService });
     this.whisperDownloader = options?.whisperDownloader ?? new WhisperDownloader();
-    this.frameStreamProvider = options?.frameStreamProvider ?? null;
     this.layerPNGRenderer = options?.layerPNGRenderer ?? null;
     this.subtitlePNGRenderer = options?.subtitlePNGRenderer ?? null;
     this.onStateChanged = options?.onStateChanged;
+    this.onJobProgress = options?.onJobProgress;
 
     const loaded = loadLibraryFromDisk(this.storageRoot);
     this.library = loaded.library;
     this.locked = loaded.locked;
     this.issue = loaded.issue;
+
+    const defaultDebounce = process.env.VITEST ? 0 : 300;
+    this.persistence = new LibraryPersistenceScheduler({
+      storageRoot: this.storageRoot,
+      getLibrary: () => this.library,
+      isLocked: () => this.locked,
+      debounceMs: options?.persistDebounceMs ?? defaultDebounce,
+      onError: (err) => {
+        this.issue = err instanceof Error ? err.message : String(err);
+        if (!this.disposed) this.emitState();
+      }
+    });
+
+    this.queueRunner = new DualLaneQueueCoordinator({
+      getQueue: () => this.taskQueue,
+      onBeforeJob: async () => {
+        await this.reconnectIfNeeded();
+      },
+      executeJob: async (job, lane, signal, reportPhase) => {
+        await this.executeJob(job, lane, signal, reportPhase);
+      },
+      onJobError: (job, _lane, err, isCancel) => {
+        this.handleJobExecutionError(job, err, isCancel);
+      },
+      onStructureChanged: () => {
+        this.emitState();
+      },
+      onProgressEvent: (evt) => {
+        this.onJobProgress?.(evt);
+      },
+      getWhisperDownload: () => this.whisperDownload,
+      getImportPhase: () => this.importPhase,
+      progressThrottleMs: options?.progressThrottleMs ?? 200
+    });
 
     const prefs = loadPreferences(this.storageRoot);
     this.voiceSettings = prefs.voiceSettings;
@@ -422,11 +501,32 @@ export class StudioController {
     } catch {
       // non-fatal startup maintenance
     }
+
+    // Warm up hardware encoder probe asynchronously so Settings shows true GPU badge on first open
+    if (!process.env.VITEST) {
+      void getPreferredHardwareVideoArgs()
+        .then(() => {
+          if (!this.disposed) this.emitState();
+        })
+        .catch(() => {
+          // non-fatal probe warm-up
+        });
+    }
+  }
+
+  get activeJobPhase(): string {
+    return this.queueRunner.getCombinedActivePhase();
+  }
+
+  get stopRequested(): boolean {
+    return this.queueRunner.hasStopRequested;
   }
 
   dispose(): void {
+    this.disposed = true;
+    this.persistence.dispose();
     this.watcher.stop();
-    this.activeAbortController?.abort();
+    this.queueRunner.abortAll();
     this.whisperAbortController?.abort();
     killAllActiveTools();
     disposeThumbnails();
@@ -436,8 +536,13 @@ export class StudioController {
     this.onStateChanged = cb;
   }
 
+  setOnJobProgress(cb: (evt: JobProgressEvent) => void): void {
+    this.onJobProgress = cb;
+  }
+
   private startWatchingMediaLibrary(): void {
     this.watcher.start(this.displaySettings.mediaLibraryFolderPath, () => {
+      this.diskCache.clear();
       this.mediaLibrarySnapshot = scanUnifiedMediaLibrary(this.displaySettings.mediaLibraryFolderPath);
       this.effectsFontsSnapshot = scanEffectsFonts(this.displaySettings.mediaLibraryFolderPath);
       this.emitState();
@@ -472,13 +577,17 @@ export class StudioController {
     return !this.locked && this.importingProjectID == null && this.pendingImportConflict == null;
   }
 
-  private persist(): void {
+  private persist(immediate = false): void {
     if (this.locked) return;
-    try {
-      saveLibraryToDisk(this.library, this.storageRoot);
-    } catch (err) {
-      this.issue = err instanceof Error ? err.message : String(err);
+    if (immediate) {
+      this.persistence.flushSync(true);
+    } else {
+      this.persistence.schedule();
     }
+  }
+
+  flushPersistenceSync(): void {
+    this.persistence.flushSync();
   }
 
   private persistPrefs(): void {
@@ -509,6 +618,21 @@ export class StudioController {
     return this.emitState();
   }
 
+  private checkWhisperModelCached(modelPath: string): { ready: boolean; size: number | null } {
+    const size = this.diskCache.fileSize(modelPath);
+    if (size === null) {
+      this.whisperReadyCache.delete(modelPath);
+      return { ready: false, size: null };
+    }
+    const cached = this.whisperReadyCache.get(modelPath);
+    if (cached && cached.size === size) {
+      return { ready: cached.ready, size };
+    }
+    const ready = isWhisperModelReady(modelPath);
+    this.whisperReadyCache.set(modelPath, { size, ready });
+    return { ready, size };
+  }
+
   getSnapshot(): StudioStateSnapshot {
     const modelsDir = defaultWhisperModelsFolder(this.storageRoot);
     const readyModels: Record<string, boolean> = {};
@@ -516,35 +640,35 @@ export class StudioController {
     for (const m of WHISPER_MODELS) {
       if (m.id === 'custom') continue;
       const mp = path.join(modelsDir, m.id);
-      const ready = isWhisperModelReady(mp);
+      const { ready, size } = this.checkWhisperModelCached(mp);
       readyModels[m.id] = ready;
-      if (ready && fs.existsSync(mp)) {
-        modelSizes[m.id] = formatFileSizeStr(fs.statSync(mp).size);
+      if (ready && size !== null) {
+        modelSizes[m.id] = formatFileSizeStr(size);
       }
     }
     if (this.voiceSettings.whisper.customPath.trim()) {
       const cp = this.voiceSettings.whisper.customPath.trim();
-      const ready = isWhisperModelReady(cp);
+      const { ready, size } = this.checkWhisperModelCached(cp);
       readyModels.custom = ready;
-      if (ready && fs.existsSync(cp)) {
-        modelSizes.custom = formatFileSizeStr(fs.statSync(cp).size);
+      if (ready && size !== null) {
+        modelSizes.custom = formatFileSizeStr(size);
       }
     }
 
-    // Annotate disk existence flags & inferred module for renderer UX
+    // Annotate disk existence flags & inferred module using TTL cache (avoids sync syscall storm)
     const annotatedProjects = this.library.projects.map((p) => ({
       ...p,
       exports: p.exports.map((e) => ({
         ...e,
         module: inferExportRecordModule(e),
-        existsOnDisk: fs.existsSync(e.path)
+        existsOnDisk: this.diskCache.exists(e.path)
       })),
       effects: {
         ...p.effects,
-        items: p.effects.items.map((it) => ({ ...it, existsOnDisk: fs.existsSync(it.path) })),
+        items: p.effects.items.map((it) => ({ ...it, existsOnDisk: this.diskCache.exists(it.path) })),
         overlayItems: p.effects.overlayItems.map((ov) => ({
           ...ov,
-          existsOnDisk: fs.existsSync(ov.path)
+          existsOnDisk: this.diskCache.exists(ov.path)
         }))
       }
     }));
@@ -552,15 +676,11 @@ export class StudioController {
     const projectExportFoldersExist: Record<string, boolean> = {};
     for (const p of this.library.projects) {
       const dir = this.getProjectExportDir(p);
-      try {
-        projectExportFoldersExist[p.id] = fs.existsSync(dir) && fs.statSync(dir).isDirectory();
-      } catch {
-        projectExportFoldersExist[p.id] = false;
-      }
+      projectExportFoldersExist[p.id] = this.diskCache.isDirectory(dir);
     }
 
     const validLastExportTarget =
-      this.lastExportTarget && fs.existsSync(this.lastExportTarget.path)
+      this.lastExportTarget && this.diskCache.exists(this.lastExportTarget.path)
         ? this.lastExportTarget
         : null;
 
@@ -593,9 +713,14 @@ export class StudioController {
       effectsFontsSnapshot: this.effectsFontsSnapshot,
       mediaImportOperation: this.mediaImportOperation,
       scanningMediaLibrary: this.scanningMediaLibrary,
-      taskQueue: [...this.taskQueue],
-      activeJobPhase: this.activeJobPhase,
-      stopRequested: this.stopRequested,
+      taskQueue: this.queueRunner.getAnnotatedQueue(),
+      activeJobPhase: this.queueRunner.getCombinedActivePhase(),
+      activePhasesByJobID: this.queueRunner.getActivePhasesByJobID(),
+      stopRequested: this.queueRunner.hasStopRequested,
+      recommendedExportConcurrency: resolveHardwareConcurrencyInfo(
+        this.displaySettings.exportConcurrency,
+        getCachedHardwareEncoderName()
+      ),
       importingProjectID: this.importingProjectID,
       importPhase: this.importPhase,
       pendingImportConflict: this.pendingImportConflict,
@@ -610,7 +735,7 @@ export class StudioController {
       canRedoStitch,
       canUndoEffects,
       canRedoEffects,
-      resolvedCustomIconPath: iconPath && fs.existsSync(iconPath) ? iconPath : null,
+      resolvedCustomIconPath: iconPath && this.diskCache.exists(iconPath) ? iconPath : null,
       lastExportTarget: validLastExportTarget,
       projectExportFoldersExist
     };
@@ -640,7 +765,7 @@ export class StudioController {
         if (p.destination) reserved.add(normalizeReservedPathKey(p.destination));
       } else if (p.kind === 'exportBatch' || p.kind === 'exportStitchBatch') {
         if (p.folder) reserved.add(normalizeReservedPathKey(p.folder));
-      } else if (p.kind === 'exportEffectsBatch' || p.kind === 'exportEffectsV2Batch') {
+      } else if (p.kind === 'exportEffectsV2Batch') {
         if (p.folder) reserved.add(normalizeReservedPathKey(p.folder));
         for (const t of p.tasks) {
           if (t.destination) reserved.add(normalizeReservedPathKey(t.destination));
@@ -671,6 +796,7 @@ export class StudioController {
     isDirectory: boolean,
     module: ExportModuleKind
   ): void {
+    this.diskCache.invalidateWithAncestors(targetPath, 4);
     this.lastExportTarget = {
       path: targetPath,
       isDirectory,
@@ -1385,7 +1511,8 @@ export class StudioController {
     proj.updatedAt = Date.now();
     this.issue = '';
     this.message = `已将项目「${oldName}」重命名为「${clean}」${folderNotice}。`;
-    this.persist();
+    this.diskCache.clear();
+    this.persist(true);
     return this.emitState();
   }
 
@@ -1515,7 +1642,7 @@ export class StudioController {
       for (let i = 0; i < expanded.length; i++) {
         const filePath = expanded[i];
         this.importPhase = `正在读取片源 (${i + 1}/${expanded.length})：${pathBasename(filePath)}`;
-        this.emitState();
+        this.queueRunner.reportAuxiliaryProgress(this.importPhase);
         try {
           const info = await inspectVideo(filePath);
           const hash = computeFastHash(filePath);
@@ -1724,6 +1851,7 @@ export class StudioController {
     } finally {
       this.importingProjectID = null;
       this.importPhase = '';
+      this.queueRunner.reportAuxiliaryProgress('', true);
     }
     return this.emitState();
   }
@@ -2106,7 +2234,16 @@ export class StudioController {
     >
   ): StudioStateSnapshot {
     if (this.locked) return this.emitState();
-    Object.assign(this.project, patch);
+    const cleaned = { ...patch };
+    if (cleaned.translationTarget !== undefined) {
+      const raw = String(cleaned.translationTarget ?? '').trim();
+      if (!raw || raw === '__custom__') {
+        delete cleaned.translationTarget;
+      } else {
+        cleaned.translationTarget = TranslationTarget.normalizedCode(raw);
+      }
+    }
+    Object.assign(this.project, cleaned);
     this.project.updatedAt = Date.now();
     this.persist();
     return this.emitState();
@@ -2236,7 +2373,7 @@ export class StudioController {
   }
 
   // ==========================================================================
-  // Background Task Queue (All 8 Job Kinds)
+  // Background Task Queue (Dual-Lane: AI Network Lane + Local Render Lane)
   // ==========================================================================
 
   private enqueueJob(job: QueuedJob): StudioStateSnapshot {
@@ -2244,21 +2381,19 @@ export class StudioController {
       this.issue = '当前项目库处于只读保护状态，暂不可提交后台任务。';
       return this.emitState();
     }
+    job.lane = jobLaneForPayload(job.payload);
+    job.status = 'queued';
     this.taskQueue.push(job);
-    void this.startQueueIfNeeded();
+    this.queueRunner.startIfNeeded();
     return this.emitState();
   }
 
   cancelJob(jobID: string): StudioStateSnapshot {
-    const idx = this.taskQueue.findIndex((j) => j.id === jobID);
-    if (idx < 0) return this.emitState();
-    if (idx === 0) {
-      this.stopRequested = true;
-      this.activeAbortController?.abort(new DOMException('已取消', 'AbortError'));
-      this.message = `正在停止「${this.taskQueue[0].title}」…`;
-    } else {
-      const removed = this.taskQueue.splice(idx, 1)[0];
-      this.message = `已从队列移除：${removed.projectName} · ${removed.title}`;
+    const res = this.queueRunner.cancelJob(jobID);
+    if (res.kind === 'active' && res.job) {
+      this.message = `正在停止「${res.job.title}」…`;
+    } else if (res.kind === 'queued' && res.job) {
+      this.message = `已从队列移除：${res.job.projectName} · ${res.job.title}`;
     }
     return this.emitState();
   }
@@ -2274,6 +2409,7 @@ export class StudioController {
           this.displaySettings.exportFolderPath
         ]);
         if (changed) {
+          this.diskCache.clear();
           this.persist();
           this.emitState();
         }
@@ -2291,65 +2427,65 @@ export class StudioController {
     }
   }
 
-  private async startQueueIfNeeded(): Promise<void> {
-    if (this.queueLoopRunning) return;
-    this.queueLoopRunning = true;
-    try {
-      while (this.taskQueue.length > 0) {
-        const job = this.taskQueue[0];
-        this.stopRequested = false;
-        this.activeJobPhase = job.title;
-        this.activeAbortController = new AbortController();
-        this.emitState();
-
-        try {
-          await this.reconnectIfNeeded();
-          await this.executeJob(job, this.activeAbortController.signal);
-        } catch (err) {
-          const isCancel =
-            (err as Error)?.name === 'AbortError' || this.activeAbortController.signal.aborted;
-          const msg = err instanceof Error ? err.message : String(err);
-          if (isCancel) {
-            this.message = `已取消任务：${job.projectName} · ${job.title}`;
-          } else {
-            const p = this.projectByID(job.projectID);
-            if (p) {
-              p.lastError = msg;
-              p.lastFailedStage =
-                job.payload.kind === 'analyze'
-                  ? '素材分析'
-                  : job.payload.kind === 'directMontage'
-                    ? 'AI 编排'
-                    : job.payload.kind === 'translate'
-                      ? '台词翻译'
-                      : job.payload.kind === 'transcribeEffectsSubtitles'
-                        ? '字幕识别'
-                        : job.payload.kind === 'exportStitchBatch'
-                          ? '拼接导出'
-                          : job.payload.kind === 'exportEffectsBatch' ||
-                              job.payload.kind === 'exportEffectsV2Batch'
-                            ? '特效渲染'
-                            : '导出成片';
-              p.updatedAt = Date.now();
-              this.persist();
-            }
-            if (job.projectID === this.project.id) {
-              this.issue = msg;
-            } else {
-              this.message = `后台任务「${job.projectName}」失败：${msg}`;
-            }
-          }
-        }
-
-        this.taskQueue.shift();
-        this.activeJobPhase = '';
-        this.activeAbortController = null;
-        this.stopRequested = false;
-        this.emitState();
-      }
-    } finally {
-      this.queueLoopRunning = false;
+  private handleJobExecutionError(job: QueuedJob, err: unknown, isCancel: boolean): void {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (isCancel) {
+      this.message = `已取消任务：${job.projectName} · ${job.title}`;
+      return;
     }
+    const p = this.projectByID(job.projectID);
+    if (p) {
+      p.lastError = msg;
+      p.lastFailedStage =
+        job.payload.kind === 'analyze'
+          ? '素材分析'
+          : job.payload.kind === 'directMontage'
+            ? 'AI 编排'
+            : job.payload.kind === 'translate'
+              ? '台词翻译'
+              : job.payload.kind === 'transcribeEffectsSubtitles'
+                ? '字幕识别'
+                : job.payload.kind === 'exportStitchBatch'
+                  ? '拼接导出'
+                  : job.payload.kind === 'exportEffectsV2Batch'
+                    ? '特效渲染'
+                    : '导出成片';
+      p.updatedAt = Date.now();
+      this.persist();
+    }
+    if (job.projectID === this.project.id) {
+      this.issue = msg;
+    } else {
+      this.message = `后台任务「${job.projectName}」失败：${msg}`;
+    }
+  }
+
+  private clearProjectLaneError(proj: Project, lane: TaskLane): void {
+    const aiStages = new Set(['素材分析', 'AI 编排', '台词翻译', '字幕识别']);
+    const renderStages = new Set(['拼接导出', '特效渲染', '导出成片']);
+    if (
+      !proj.lastFailedStage ||
+      (lane === 'ai' && aiStages.has(proj.lastFailedStage)) ||
+      (lane === 'render' && renderStages.has(proj.lastFailedStage))
+    ) {
+      proj.lastError = null;
+      proj.lastFailedStage = null;
+    }
+  }
+
+  private async resolveEffectiveExportConcurrency(): Promise<{
+    effective: number;
+    swThreadLimit: number | undefined;
+  }> {
+    await getPreferredHardwareVideoArgs();
+    const info = resolveHardwareConcurrencyInfo(
+      this.displaySettings.exportConcurrency,
+      getCachedHardwareEncoderName()
+    );
+    return {
+      effective: info.effective,
+      swThreadLimit: computeSoftwareThreadLimit(info.effective)
+    };
   }
 
   private resolveCredentials(): {
@@ -2372,7 +2508,12 @@ export class StudioController {
     return { voiceKey, gptKey, vs };
   }
 
-  private async executeJob(job: QueuedJob, signal: AbortSignal): Promise<void> {
+  private async executeJob(
+    job: QueuedJob,
+    _lane: TaskLane,
+    signal: AbortSignal,
+    reportPhase: (phase: string) => void
+  ): Promise<void> {
     const proj = this.projectByID(job.projectID);
     if (!proj) return;
     const p = job.payload;
@@ -2381,79 +2522,124 @@ export class StudioController {
       const { voiceKey, gptKey, vs } = this.resolveCredentials();
       const groqRate =
         GROQ_MODELS.find((m) => m.id === vs.groqModel)?.hourlyPriceUSD ?? 0.04;
-      const focusInst = [
-        proj.focusStyle === '均衡综合' ? '' : `【${proj.focusStyle}】`,
-        proj.customFocusPrompt.trim()
-      ]
-        .filter(Boolean)
-        .join(' ');
-      let spent = 0;
-
-      for (const sid of p.sourceIDs) {
-        if (signal.aborted) throw new DOMException('已取消', 'AbortError');
-        const idx = proj.sources.findIndex((s) => s.id === sid);
-        if (idx < 0) continue;
-        let src = proj.sources[idx];
-        if (p.includeAnalyzed && src.highlights != null) {
-          src.analysisRevision += 1;
-          if (!p.keepTranscript) {
-            src.segments = [];
-            src.languages = [];
-            src.through = 0;
-            src.bailianTask = null;
-          }
-          src.proposed = null;
-          src.visualThrough = 0;
-          src.reviewed = [];
-          src.highlights = null;
-          src.error = null;
-          this.persist();
-        }
-        let prevCost = src.aiCost + src.voiceCost;
-        const allow = async (next: number) => {
-          if (signal.aborted) throw new DOMException('已取消', 'AbortError');
-          if (spent + next > proj.budget) {
-            throw new Error(`预计超出当前项目预算（$${proj.budget.toFixed(2)}），已暂停分析。`);
-          }
-        };
-        const save = (changed: Source, status: string) => {
-          const curIdx = proj.sources.findIndex((s) => s.id === changed.id);
-          if (curIdx >= 0) proj.sources[curIdx] = changed;
-          const newCost = changed.aiCost + changed.voiceCost;
-          spent += Math.max(0, newCost - prevCost);
-          prevCost = newCost;
-          this.activeJobPhase = `第 ${changed.episode} 集 · ${status}`;
-          this.persist();
-          this.emitState();
-        };
-
-        const finished = await this.analysisRunner.runSource({
-          original: src,
-          voiceKey,
-          gptKey,
-          groqModel: vs.groqModel,
-          groqRatePerHour: groqRate,
-          bailian: vs.provider === '阿里云百炼' ? vs.workspace : null,
-          bailianVision: vs.vision === '阿里云百炼' ? vs.workspace : null,
-          magpieVision: vs.vision === 'Magpie' ? vs.magpie : null,
-          openAIVision: vs.openAI,
-          localWhisper: vs.provider === '本机 Whisper' ? vs.whisper : null,
-          whisperModelsFolder: defaultWhisperModelsFolder(this.storageRoot),
-          focusInstruction: focusInst,
-          signal,
-          save,
-          allow
-        });
-        const fIdx = proj.sources.findIndex((s) => s.id === finished.id);
-        if (fIdx >= 0) proj.sources[fIdx] = finished;
+      const focusInst = projectEffectiveFocusInstruction(proj);
+      const targetSources = p.sourceIDs
+        .map((sid) => proj.sources.find((s) => s.id === sid))
+        .filter((s): s is Source => Boolean(s));
+      const isLocalWhisper = vs.provider === '本机 Whisper';
+      if (vs.vision !== 'Magpie' && !gptKey.trim()) {
+        throw new Error(`请先在「接口设置」中填写 ${vs.vision} API Key 后再分析。`);
       }
+      const needsCloudVoice =
+        !isLocalWhisper &&
+        targetSources.some(
+          (s) =>
+            s.audio != null &&
+            ((p.includeAnalyzed && !p.keepTranscript) || s.through < s.duration - 0.001)
+        );
+      if (needsCloudVoice && !voiceKey.trim()) {
+        throw new Error(`请先在「接口设置」中填写 ${vs.provider} 语音转写 API Key 后再分析。`);
+      }
+
+      let spent = 0;
+      const perEpisodeReserve = new Map<string, number>();
+      const totalReservedExcluding = (excludeSid: string): number => {
+        let sum = 0;
+        for (const [k, v] of perEpisodeReserve.entries()) {
+          if (k !== excludeSid) sum += v;
+        }
+        return sum;
+      };
+
+      const episodeConcurrency = isLocalWhisper ? 1 : Math.min(3, Math.max(1, p.sourceIDs.length));
+      let completedEpisodes = 0;
+      const totalEpisodes = p.sourceIDs.length;
+
+      await runConcurrentPool(
+        p.sourceIDs,
+        episodeConcurrency,
+        async (sid, _idx, controls) => {
+          const runSignal = controls.signal;
+          if (runSignal.aborted) throw new DOMException('已取消', 'AbortError');
+          const idx = proj.sources.findIndex((s) => s.id === sid);
+          if (idx < 0) return;
+          const origSrc = proj.sources[idx];
+          const workSrc = structuredClone(origSrc);
+          if (p.includeAnalyzed && workSrc.highlights != null) {
+            workSrc.analysisRevision += 1;
+            if (!p.keepTranscript) {
+              workSrc.segments = [];
+              workSrc.languages = [];
+              workSrc.through = 0;
+              workSrc.bailianTask = null;
+            }
+            workSrc.proposed = null;
+            workSrc.visualThrough = 0;
+            workSrc.reviewed = [];
+            workSrc.highlights = null;
+            workSrc.error = null;
+          }
+          let prevCost = origSrc.aiCost + origSrc.voiceCost;
+          const allow = async (next: number) => {
+            if (runSignal.aborted) throw new DOMException('已取消', 'AbortError');
+            const othersReserved = totalReservedExcluding(sid);
+            const curEpisodeReserved = perEpisodeReserve.get(sid) ?? 0;
+            if (spent + othersReserved + curEpisodeReserved + next > proj.budget) {
+              throw new Error(`预计超出当前项目预算（$${proj.budget.toFixed(2)}），已暂停分析。`);
+            }
+            perEpisodeReserve.set(sid, curEpisodeReserved + next);
+          };
+          const save = (changed: Source, status: string) => {
+            const curIdx = proj.sources.findIndex((s) => s.id === changed.id);
+            if (curIdx >= 0) proj.sources[curIdx] = changed;
+            const newCost = changed.aiCost + changed.voiceCost;
+            spent += Math.max(0, newCost - prevCost);
+            prevCost = newCost;
+            perEpisodeReserve.delete(sid);
+            const concHint = episodeConcurrency > 1 ? ` · ${episodeConcurrency}集并行` : '';
+            reportPhase(
+              `(${completedEpisodes}/${totalEpisodes}${concHint}) 第 ${changed.episode} 集 · ${status}`
+            );
+            this.persist();
+          };
+
+          try {
+            const finished = await this.analysisRunner.runSource({
+              original: workSrc,
+              voiceKey,
+              gptKey,
+              groqModel: vs.groqModel,
+              groqRatePerHour: groqRate,
+              bailian: vs.provider === '阿里云百炼' ? vs.workspace : null,
+              bailianVision: vs.vision === '阿里云百炼' ? vs.workspace : null,
+              magpieVision: vs.vision === 'Magpie' ? vs.magpie : null,
+              openAIVision: vs.openAI,
+              localWhisper: isLocalWhisper ? vs.whisper : null,
+              whisperModelsFolder: defaultWhisperModelsFolder(this.storageRoot),
+              focusInstruction: focusInst,
+              signal: runSignal,
+              save,
+              allow
+            });
+            const fIdx = proj.sources.findIndex((s) => s.id === finished.id);
+            if (fIdx >= 0) proj.sources[fIdx] = finished;
+            completedEpisodes += 1;
+            const concHint = episodeConcurrency > 1 ? ` · ${episodeConcurrency}集并行` : '';
+            reportPhase(`(${completedEpisodes}/${totalEpisodes}${concHint}) 第 ${finished.episode} 集分析完成`);
+            this.persist();
+            this.emitState();
+          } finally {
+            perEpisodeReserve.delete(sid);
+          }
+        },
+        { signal }
+      );
 
       // Generate cross-episode / single-episode candidates (AI Director with local fallback)
       const candAllowed = new Set(p.candidateSourceIDs);
       let aiCandidates: MontageCandidate[] | null = null;
       try {
-        this.activeJobPhase = 'AI 总编导正在串联混剪候选方案…';
-        this.emitState();
+        reportPhase('AI 总编导正在串联混剪候选方案…');
         const dirRes = await this.analysisRunner.directMontage({
           project: proj,
           allowedSourceIDs: candAllowed,
@@ -2495,8 +2681,7 @@ export class StudioController {
         } else {
           assembleProjectCandidates(target, candAllowed);
         }
-        target.lastError = null;
-        target.lastFailedStage = null;
+        this.clearProjectLaneError(target, 'ai');
       });
       return;
     }
@@ -2505,39 +2690,76 @@ export class StudioController {
       const { gptKey, vs } = this.resolveCredentials();
       let spent = 0;
       let totalCount = 0;
-      for (const sid of p.sourceIDs) {
-        if (signal.aborted) throw new DOMException('已取消', 'AbortError');
-        const idx = proj.sources.findIndex((s) => s.id === sid);
-        if (idx < 0) continue;
-        const src = proj.sources[idx];
-        let prevCost = src.aiCost;
-        const res = await this.analysisRunner.translateSegments({
-          original: src,
-          targetCode: p.targetCode,
-          targetLabel: p.targetLabel,
-          gptKey,
-          bailianVision: vs.vision === '阿里云百炼' ? vs.workspace : null,
-          magpieVision: vs.vision === 'Magpie' ? vs.magpie : null,
-          openAIVision: vs.openAI,
-          signal,
-          allow: async (next) => {
-            if (spent + next > proj.budget) {
-              throw new Error('预计超出当前项目预算，已暂停翻译。');
-            }
-          },
-          save: (changed, status) => {
-            const ci = proj.sources.findIndex((s) => s.id === changed.id);
-            if (ci >= 0) proj.sources[ci] = changed;
-            spent += Math.max(0, changed.aiCost - prevCost);
-            prevCost = changed.aiCost;
-            this.activeJobPhase = `第 ${changed.episode} 集 · ${status}`;
+      let completedEpisodes = 0;
+      const totalEpisodes = p.sourceIDs.length;
+      const perEpisodeReserve = new Map<string, number>();
+      const totalReservedExcluding = (excludeSid: string): number => {
+        let sum = 0;
+        for (const [k, v] of perEpisodeReserve.entries()) {
+          if (k !== excludeSid) sum += v;
+        }
+        return sum;
+      };
+      const translateConcurrency = Math.min(3, Math.max(1, p.sourceIDs.length));
+
+      await runConcurrentPool(
+        p.sourceIDs,
+        translateConcurrency,
+        async (sid, _idx, controls) => {
+          const runSignal = controls.signal;
+          if (runSignal.aborted) throw new DOMException('已取消', 'AbortError');
+          const idx = proj.sources.findIndex((s) => s.id === sid);
+          if (idx < 0) return;
+          const src = proj.sources[idx];
+          let prevCost = src.aiCost;
+          const concHint = translateConcurrency > 1 ? ` · ${translateConcurrency}集并行` : '';
+          try {
+            const res = await this.analysisRunner.translateSegments({
+              original: src,
+              targetCode: p.targetCode,
+              targetLabel: p.targetLabel,
+              gptKey,
+              bailianVision: vs.vision === '阿里云百炼' ? vs.workspace : null,
+              magpieVision: vs.vision === 'Magpie' ? vs.magpie : null,
+              openAIVision: vs.openAI,
+              signal: runSignal,
+              allow: async (next) => {
+                if (runSignal.aborted) throw new DOMException('已取消', 'AbortError');
+                const othersReserved = totalReservedExcluding(sid);
+                const curEpisodeReserved = perEpisodeReserve.get(sid) ?? 0;
+                if (spent + othersReserved + curEpisodeReserved + next > proj.budget) {
+                  throw new Error('预计超出当前项目预算，已暂停翻译。');
+                }
+                perEpisodeReserve.set(sid, curEpisodeReserved + next);
+              },
+              save: (changed, status) => {
+                const ci = proj.sources.findIndex((s) => s.id === changed.id);
+                if (ci >= 0) proj.sources[ci] = changed;
+                spent += Math.max(0, changed.aiCost - prevCost);
+                prevCost = changed.aiCost;
+                perEpisodeReserve.delete(sid);
+                reportPhase(
+                  `(${completedEpisodes}/${totalEpisodes}${concHint}) 第 ${changed.episode} 集 · ${status}`
+                );
+                this.persist();
+              }
+            });
+            const ci = proj.sources.findIndex((s) => s.id === res.source.id);
+            if (ci >= 0) proj.sources[ci] = res.source;
+            totalCount += res.translatedCount;
+            completedEpisodes += 1;
+            reportPhase(
+              `(${completedEpisodes}/${totalEpisodes}${concHint}) 第 ${res.source.episode} 集翻译完成`
+            );
             this.persist();
             this.emitState();
+          } finally {
+            perEpisodeReserve.delete(sid);
           }
-        });
-        proj.sources[idx] = res.source;
-        totalCount += res.translatedCount;
-      }
+        },
+        { signal }
+      );
+      this.clearProjectLaneError(proj, 'ai');
       this.persist();
       this.message = `已完成 ${p.targetLabel} 翻译（新增 ${totalCount} 句，已持久缓存）。`;
       return;
@@ -2545,8 +2767,7 @@ export class StudioController {
 
     if (p.kind === 'directMontage') {
       const { gptKey, vs } = this.resolveCredentials();
-      this.activeJobPhase = 'AI 总编导正在编排方案…';
-      this.emitState();
+      reportPhase('AI 总编导正在编排方案…');
       const allowed = new Set(p.sourceIDs);
       const res = await this.analysisRunner.directMontage({
         project: proj,
@@ -2577,6 +2798,7 @@ export class StudioController {
         target.lastCandidateSourceIDs = activeAnalyzedSources(target, allowed).map((s) => s.id);
         const chosen = target.montageCandidates[0];
         if (chosen) applyCandidateToProject(target, chosen);
+        this.clearProjectLaneError(target, 'ai');
       });
       return;
     }
@@ -2590,17 +2812,17 @@ export class StudioController {
         resolution: p.resolution,
         signal,
         onProgress: (_, label) => {
-          this.activeJobPhase = label;
-          this.emitState();
+          reportPhase(label);
         }
       });
+      this.diskCache.invalidate(p.destination);
+      this.diskCache.invalidate(path.dirname(p.destination));
       const rec = await this.buildExportRecord(p.destination, p.styleLabel, p.clips.length, {
         module: 'montage',
         contentSignature: p.contentSignature
       });
       proj.exports.unshift(rec);
-      proj.lastError = null;
-      proj.lastFailedStage = null;
+      this.clearProjectLaneError(proj, 'render');
       this.setLastExportTarget(p.destination, false, 'montage');
 
       if (p.kind === 'renderAndSendToEffects') {
@@ -2630,10 +2852,10 @@ export class StudioController {
 
     if (p.kind === 'exportBatch') {
       fs.mkdirSync(p.folder, { recursive: true });
+      const { effective: concurrency, swThreadLimit } =
+        await this.resolveEffectiveExportConcurrency();
       const reserved = new Set<string>();
-      for (let i = 0; i < p.candidates.length; i++) {
-        if (signal.aborted) throw new DOMException('已取消', 'AbortError');
-        const cand = p.candidates[i];
+      const planned = p.candidates.map((cand, i) => {
         const stem = buildMontageExportStem({
           projectName: p.projectBaseName,
           clips: cand.clips,
@@ -2645,33 +2867,66 @@ export class StudioController {
           includeProjectName: Boolean(p.includeProjectName)
         });
         const dest = uniqueExportPath(p.folder, stem, 'mp4', reserved);
-        this.activeJobPhase = `批量导出 (${i + 1}/${p.candidates.length})：${cand.title}`;
-        this.emitState();
-        await renderTimeline({
-          clips: cand.clips,
-          sources: p.sourcesSnapshot,
-          destination: dest,
-          resolution: p.resolution,
-          signal
-        });
-        const contentSignature = this.computeMontageSignature(
-          cand.clips,
-          p.sourcesSnapshot,
-          p.resolution
-        );
-        const rec = await this.buildExportRecord(dest, cand.style, cand.clips.length, {
-          module: 'montage',
-          contentSignature
-        });
-        proj.exports.unshift(rec);
-        proj.updatedAt = Date.now();
-        this.persist();
-        this.emitState();
+        return { cand, dest };
+      });
+
+      let doneCount = 0;
+      const poolRes = await runConcurrentPool(
+        planned,
+        concurrency,
+        async ({ cand, dest }, _idx, controls) => {
+          const runSignal = controls.signal;
+          if (runSignal.aborted) throw new DOMException('已取消', 'AbortError');
+          const curConcHint = () =>
+            controls.getConcurrencyLimit() > 1 ? ` · ${controls.getConcurrencyLimit()}路并行` : '';
+          reportPhase(`批量导出 (${doneCount}/${planned.length}${curConcHint()})：${cand.title}`);
+          await renderTimeline({
+            clips: cand.clips,
+            sources: p.sourcesSnapshot,
+            destination: dest,
+            resolution: p.resolution,
+            softwareThreadLimit: swThreadLimit,
+            onConcurrencyThrottle: () => controls.throttleTo(1),
+            signal: runSignal
+          });
+          this.diskCache.invalidate(dest);
+          const contentSignature = this.computeMontageSignature(
+            cand.clips,
+            p.sourcesSnapshot,
+            p.resolution
+          );
+          const rec = await this.buildExportRecord(dest, cand.style, cand.clips.length, {
+            module: 'montage',
+            contentSignature
+          });
+          proj.exports.unshift(rec);
+          doneCount += 1;
+          proj.updatedAt = Date.now();
+          this.persist();
+          reportPhase(`批量导出 (${doneCount}/${planned.length}${curConcHint()})：${cand.title}`);
+        },
+        { signal, continueOnError: planned.length > 1 }
+      );
+
+      this.diskCache.invalidate(p.folder);
+      if (doneCount === 0 && poolRes.errors.length > 0) {
+        throw poolRes.errors[0].error;
       }
       this.setLastExportTarget(p.folder, true, 'montage');
       proj.updatedAt = Date.now();
+      if (poolRes.errors.length > 0) {
+        const failedTitles = poolRes.errors
+          .slice(0, 3)
+          .map((e) => e.item.cand.title)
+          .join('、');
+        proj.lastError = `混剪批量导出部分失败（成功 ${doneCount} 条，失败 ${poolRes.errors.length} 条：${failedTitles}）`;
+        proj.lastFailedStage = '导出成片';
+        this.message = proj.lastError;
+      } else {
+        this.clearProjectLaneError(proj, 'render');
+        this.message = `混剪批量导出完成（${doneCount} 条），已保存至 ${path.basename(p.folder)}。`;
+      }
       this.persist();
-      this.message = `混剪批量导出完成（${p.candidates.length} 条），已保存至 ${path.basename(p.folder)}。`;
       return;
     }
 
@@ -2732,161 +2987,152 @@ export class StudioController {
         throw new Error('所选拼接组合均缺少有效视频文件，无法导出。');
       }
 
+      const { effective: concurrency } = await this.resolveEffectiveExportConcurrency();
       await renderStitchBatch({
         tasks: tasks.map((t) => ({ destination: t.destination, slices: t.slices })),
         resolution: p.resolution,
         aspectFit: p.aspectFit,
         normalizeAudio: p.normalizeAudio,
+        concurrency,
+        dedupProfile: p.dedupProfile ?? 'off',
+        dedupForceReencode: Boolean(p.dedupForceReencode),
         signal,
         onProgress: (phase) => {
-          this.activeJobPhase = phase;
-          this.emitState();
+          reportPhase(phase);
         },
         onTaskComplete: async (idx) => {
           const t = tasks[idx];
           if (!t) return;
-          const label = `拼接 #${String(t.comboIndex).padStart(2, '0')}`;
+          this.diskCache.invalidate(t.destination);
+          const dedupLabel =
+            p.dedupProfile && p.dedupProfile !== 'off'
+              ? ` · ${dedupProfileShortLabel(p.dedupProfile)}`
+              : '';
+          const label = `拼接 #${String(t.comboIndex).padStart(2, '0')}${dedupLabel}`;
           const rec = await this.buildExportRecord(t.destination, label, t.segCount, {
             module: 'stitch',
-            contentSignature: t.contentSignature
+            contentSignature: p.dedupProfile && p.dedupProfile !== 'off' ? undefined : t.contentSignature
           });
           proj.exports.unshift(rec);
           proj.updatedAt = Date.now();
           this.persist();
-          this.emitState();
         }
       });
 
+      this.diskCache.invalidate(p.folder);
       this.setLastExportTarget(p.folder, true, 'stitch');
+      this.clearProjectLaneError(proj, 'render');
       proj.updatedAt = Date.now();
       this.persist();
-      this.message = `拼接批量导出完成（${tasks.length} 条），已保存至 ${path.basename(p.folder)}。`;
-      return;
-    }
-
-    if (p.kind === 'exportEffectsBatch') {
-      fs.mkdirSync(p.folder, { recursive: true });
-      for (let i = 0; i < p.tasks.length; i++) {
-        if (signal.aborted) throw new DOMException('已取消', 'AbortError');
-        const t = p.tasks[i];
-        this.activeJobPhase = `(${i + 1}/${p.tasks.length}) ${t.title}`;
-        this.emitState();
-        if (t.overlayItem && t.overlaySettings) {
-          await exportVideoOverlay({
-            videoItem: t.item,
-            overlayItem: t.overlayItem,
-            overlaySettings: t.overlaySettings,
-            config: t.config,
-            destination: t.destination,
-            signal,
-            onProgress: (_, label) => {
-              this.activeJobPhase = `(${i + 1}/${p.tasks.length}) ${label}`;
-              this.emitState();
-            }
-          });
-        } else {
-          await exportBuiltinTemplate({
-            videoItem: t.item,
-            config: t.config,
-            events: t.events,
-            destination: t.destination,
-            frameStreamProvider: this.frameStreamProvider,
-            signal,
-            onProgress: (_, label) => {
-              this.activeJobPhase = `(${i + 1}/${p.tasks.length}) ${label}`;
-              this.emitState();
-            }
-          });
-        }
-        const rec = await this.buildExportRecord(
-          t.destination,
-          t.styleLabel,
-          t.overlayItem ? 1 : t.events.filter((e) => e.enabled).length,
-          { module: 'effects' }
-        );
-        proj.exports.unshift(rec);
-        proj.updatedAt = Date.now();
-        this.persist();
-        this.emitState();
-      }
-      if (p.tasks.length === 1) {
-        this.setLastExportTarget(p.tasks[0].destination, false, 'effects');
-      } else {
-        this.setLastExportTarget(p.folder, true, 'effects');
-      }
-      proj.updatedAt = Date.now();
-      this.persist();
-      this.message = `已完成${p.summaryLabel}（${p.tasks.length} 条）。`;
+      const dedupDoneHint =
+        p.dedupProfile && p.dedupProfile !== 'off'
+          ? `（${dedupProfileShortLabel(p.dedupProfile)}）`
+          : '';
+      this.message = `拼接批量导出完成（${tasks.length} 条）${dedupDoneHint}，已保存至 ${path.basename(p.folder)}。`;
       return;
     }
 
     if (p.kind === 'exportEffectsV2Batch') {
       fs.mkdirSync(p.folder, { recursive: true });
+      const { effective: concurrency, swThreadLimit } = await this.resolveEffectiveExportConcurrency();
       let pushedAny = false;
-      for (let i = 0; i < p.tasks.length; i++) {
-        if (signal.aborted) throw new DOMException('已取消', 'AbortError');
-        const t = p.tasks[i];
-        this.activeJobPhase = `(${i + 1}/${p.tasks.length}) ${t.title}`;
-        this.emitState();
-        await exportEffectsV2MultiLayer({
-          videoItem: t.item,
-          layers: t.layers,
-          subtitleConfig: t.subtitleConfig ?? null,
-          originalVolume: t.originalVolume,
-          smartDucking: t.smartDucking,
-          duckingFloorRatio: t.duckingFloorRatio,
-          aspectFit: t.aspectFit,
-          resolution: t.resolution,
-          destination: t.destination,
-          layerPNGRenderer: this.layerPNGRenderer,
-          subtitlePNGRenderer: this.subtitlePNGRenderer,
-          signal,
-          onProgress: (_, label) => {
-            this.activeJobPhase = `(${i + 1}/${p.tasks.length}) ${label}`;
-            this.emitState();
+      let doneCount = 0;
+      const totalCount = p.tasks.length;
+
+      const poolRes = await runConcurrentPool(
+        p.tasks,
+        concurrency,
+        async (t, _idx, controls) => {
+          const runSignal = controls.signal;
+          if (runSignal.aborted) throw new DOMException('已取消', 'AbortError');
+          const curConcHint = () =>
+            controls.getConcurrencyLimit() > 1 ? ` · ${controls.getConcurrencyLimit()}路并行` : '';
+          fs.mkdirSync(path.dirname(t.destination), { recursive: true });
+          reportPhase(`(${doneCount}/${totalCount}${curConcHint()}) ${t.title}`);
+          await exportEffectsV2MultiLayer({
+            videoItem: t.item,
+            layers: t.layers,
+            subtitleConfig: t.subtitleConfig ?? null,
+            originalVolume: t.originalVolume,
+            smartDucking: t.smartDucking,
+            duckingFloorRatio: t.duckingFloorRatio,
+            aspectFit: t.aspectFit,
+            resolution: t.resolution,
+            destination: t.destination,
+            layerPNGRenderer: this.layerPNGRenderer,
+            subtitlePNGRenderer: this.subtitlePNGRenderer,
+            dedupProfile: t.dedupProfile ?? 'off',
+            dedupSeed: t.dedupSeed,
+            softwareThreadLimit: swThreadLimit,
+            onConcurrencyThrottle: () => controls.throttleTo(1),
+            signal: runSignal,
+            onProgress: (_, label) => {
+              reportPhase(`(${doneCount}/${totalCount}${curConcHint()}) ${label}`);
+            }
+          });
+          this.diskCache.invalidate(t.destination);
+          const visibleLayerCount = t.layers.filter(
+            (l) => isLayerVisibleOnVideo(l, t.item) && getEffectiveLayerForVideo(l, t.item).visible
+          ).length;
+          const rec = await this.buildExportRecord(t.destination, t.styleLabel, visibleLayerCount, {
+            module: 'effects',
+            contentSignature: t.contentSignature
+          });
+          proj.exports.unshift(rec);
+          if (p.autoSendToStitchSlotID) {
+            const ok = await this.pushExportedPathToStitchSlot(
+              proj,
+              p.autoSendToStitchSlotID,
+              t.destination,
+              '特效台成品'
+            );
+            if (ok) pushedAny = true;
           }
-        });
-        const visibleLayerCount = t.layers.filter(
-          (l) => isLayerVisibleOnVideo(l, t.item) && getEffectiveLayerForVideo(l, t.item).visible
-        ).length;
-        const rec = await this.buildExportRecord(t.destination, t.styleLabel, visibleLayerCount, {
-          module: 'effects',
-          contentSignature: t.contentSignature
-        });
-        proj.exports.unshift(rec);
-        if (p.autoSendToStitchSlotID) {
-          const ok = await this.pushExportedPathToStitchSlot(
-            proj,
-            p.autoSendToStitchSlotID,
-            t.destination,
-            '特效台成品'
-          );
-          if (ok) {
-            pushedAny = true;
-            this.applyRegenerateStitch(proj);
-          }
-        }
-        proj.updatedAt = Date.now();
-        this.persist();
-        this.emitState();
+          doneCount += 1;
+          proj.updatedAt = Date.now();
+          this.persist();
+          reportPhase(`(${doneCount}/${totalCount}${curConcHint()}) ${t.title}`);
+        },
+        { signal, continueOnError: totalCount > 1 }
+      );
+
+      this.diskCache.invalidate(p.folder);
+      if (p.autoSendToStitchSlotID && pushedAny) {
+        this.applyRegenerateStitch(proj);
+      }
+
+      if (doneCount === 0 && poolRes.errors.length > 0) {
+        throw poolRes.errors[0].error;
       }
 
       const isSingleDirect =
-        p.tasks.length === 1 &&
+        totalCount === 1 &&
         path.resolve(p.folder) === path.resolve(this.getModuleExportDir('effects', proj));
-      if (p.tasks.length === 1 && (isSingleDirect || p.summaryLabel === '多层特效成片导出')) {
+      if (totalCount === 1 && (isSingleDirect || p.summaryLabel === '多层特效成片导出')) {
         this.setLastExportTarget(p.tasks[0].destination, false, 'effects');
       } else {
         this.setLastExportTarget(p.folder, true, 'effects');
       }
 
       proj.updatedAt = Date.now();
-      this.persist();
       const stitchHint = p.autoSendToStitchSlotID && pushedAny ? '并已送入拼接台槽位' : '';
-      this.message =
-        p.tasks.length === 1 && p.summaryLabel === '多层特效成片导出'
-          ? `已导出特效成片：${pathBasename(p.tasks[0].destination)}${stitchHint ? `（${stitchHint}）` : ''}`
-          : `已完成${p.summaryLabel}（${p.tasks.length} 条），保存至 ${path.basename(p.folder)}${stitchHint ? `，${stitchHint}` : ''}。`;
+      if (poolRes.errors.length > 0) {
+        const failedNames = poolRes.errors
+          .slice(0, 3)
+          .map((e) => e.item.title)
+          .join('、');
+        const suffix = poolRes.errors.length > 3 ? ' 等' : '';
+        proj.lastError = `特效批量导出部分失败（成功 ${doneCount} 条，失败 ${poolRes.errors.length} 条：${failedNames}${suffix}）`;
+        proj.lastFailedStage = '特效渲染';
+        this.message = `${proj.lastError}，成功条目已保存至 ${path.basename(p.folder)}。`;
+      } else {
+        this.clearProjectLaneError(proj, 'render');
+        this.message =
+          totalCount === 1 && p.summaryLabel === '多层特效成片导出'
+            ? `已导出特效成片：${pathBasename(p.tasks[0].destination)}${stitchHint ? `（${stitchHint}）` : ''}`
+            : `已完成${p.summaryLabel}（${doneCount} 条），保存至 ${path.basename(p.folder)}${stitchHint ? `，${stitchHint}` : ''}。`;
+      }
+      this.persist();
       return;
     }
 
@@ -2911,8 +3157,7 @@ export class StudioController {
         whisperModelsFolder: defaultWhisperModelsFolder(this.storageRoot),
         signal,
         onProgress: (label) => {
-          this.activeJobPhase = `${itemName} · ${label}`;
-          this.emitState();
+          reportPhase(`${itemName} · ${label}`);
         }
       });
 
@@ -2942,8 +3187,7 @@ export class StudioController {
           workMode: p.workMode
         };
       });
-      liveProj.lastError = null;
-      liveProj.lastFailedStage = null;
+      this.clearProjectLaneError(liveProj, 'ai');
       liveProj.updatedAt = Date.now();
       this.persist();
       this.message = resultMsg;
@@ -2957,6 +3201,7 @@ export class StudioController {
     clipCount: number,
     meta?: { module?: ExportModuleKind; contentSignature?: string }
   ): Promise<ExportRecord> {
+    this.diskCache.invalidateWithAncestors(destPath, 4);
     const stat = fs.statSync(destPath);
     let duration = 0;
     let width = 1080;
@@ -3138,10 +3383,12 @@ export class StudioController {
       return this.emitState();
     }
     this.issue = '';
-    this.message =
-      this.taskQueue.length > 0
-        ? 'AI 编排已加入队列，等待前序任务完成后自动执行。'
-        : '已启动 AI 总编导方案编排…';
+    const hasPendingAI = this.taskQueue.some(
+      (j) => (j.lane ?? jobLaneForPayload(j.payload)) === 'ai'
+    );
+    this.message = hasPendingAI
+      ? 'AI 编排已加入队列，等待前序 AI 任务完成后自动执行。'
+      : '已启动 AI 总编导方案编排…';
     return this.enqueueJob({
       id: makeUUID(),
       projectID: proj.id,
@@ -3734,6 +3981,9 @@ export class StudioController {
         this.applyRegenerateStitch(target);
       });
       if (changed) {
+        if (newItems.length === files.length) {
+          this.issue = '';
+        }
         this.message = `已从素材库送入 ${newItems.length} 条到「${slotName}」。`;
       }
     }
@@ -3799,13 +4049,21 @@ export class StudioController {
     const srcByID = new Map(proj.sources.map((s) => [s.id, s]));
 
     const newItems: StitchItem[] = [];
+    let skippedOfflineCount = 0;
     for (const cand of candidates) {
       if (cand.clips.length === 0) continue;
+      const validClips: Clip[] = [];
       const refsMap = new Map<string, Source>();
       for (const c of cand.clips) {
         const s = srcByID.get(c.source);
-        if (s) refsMap.set(s.id, s);
+        if (!s || !fs.existsSync(s.path)) {
+          skippedOfflineCount += 1;
+          continue;
+        }
+        refsMap.set(s.id, s);
+        validClips.push(c);
       }
+      if (validClips.length === 0) continue;
       const sourceRefs = Array.from(refsMap.values()).map((s) => ({
         id: s.id,
         path: s.path,
@@ -3817,7 +4075,7 @@ export class StudioController {
       }));
       const rawDur = Math.max(
         0.1,
-        cand.clips.reduce((acc, c) => acc + Math.max(0.1, clipLength(c)), 0)
+        validClips.reduce((acc, c) => acc + Math.max(0.1, clipLength(c)), 0)
       );
       newItems.push({
         id: makeUUID(),
@@ -3825,7 +4083,7 @@ export class StudioController {
         sourceBadge: '混剪台直连',
         payload: {
           kind: 'montage',
-          clips: structuredClone(cand.clips),
+          clips: structuredClone(validClips),
           sourceRefs,
           candidateTitle: cand.title
         },
@@ -3836,10 +4094,13 @@ export class StudioController {
       });
     }
     if (newItems.length > 0) {
+      this.issue = '';
+      const skipNote =
+        skippedOfflineCount > 0 ? `（已自动跳过 ${skippedOfflineCount} 段离线/失效源片段）` : '';
       this.recordStitchMutation(
         proj.id,
         '导入混剪方案',
-        `已直连载入 ${newItems.length} 套混剪方案到「${slot.name}」。`,
+        `已直连载入 ${newItems.length} 套混剪方案到「${slot.name}」${skipNote}。`,
         (target) => {
           const targetSlot = target.stitch.slots.find((s) => s.id === slotID);
           if (!targetSlot) return;
@@ -3847,6 +4108,8 @@ export class StudioController {
           this.applyRegenerateStitch(target);
         }
       );
+    } else if (skippedOfflineCount > 0) {
+      this.issue = '所选混剪方案关联的原视频文件已离线或被移除，请先重连素材后再送入拼接台。';
     }
     return this.emitState();
   }
@@ -3951,12 +4214,17 @@ export class StudioController {
       resolution: ExportResolution;
       normalizeAudio: boolean;
       namingMode: StitchNamingMode;
+      dedupProfile: DedupProfile;
+      dedupForceReencode: boolean;
     }>,
     regenerate = false
   ): StudioStateSnapshot {
     const proj = this.project;
     this.recordStitchMutation(proj.id, '调整拼接设置', '', (target) => {
       Object.assign(target.stitch, patch);
+      if (patch.dedupProfile !== undefined) {
+        target.stitch.dedupProfile = normalizeDedupProfile(patch.dedupProfile);
+      }
       if (patch.randomCount !== undefined) {
         target.stitch.randomCount = Math.max(1, Math.min(300, Math.round(patch.randomCount)));
       }
@@ -4173,7 +4441,9 @@ export class StudioController {
         resolution: proj.stitch.resolution,
         aspectFit: proj.stitch.aspectFit,
         normalizeAudio: proj.stitch.normalizeAudio,
-        includeProjectName: this.includeProjectNameInExport
+        includeProjectName: this.includeProjectNameInExport,
+        dedupProfile: normalizeDedupProfile(proj.stitch.dedupProfile),
+        dedupForceReencode: Boolean(proj.stitch.dedupForceReencode)
       }
     });
   }
@@ -4686,276 +4956,6 @@ export class StudioController {
     return this.emitState();
   }
 
-  exportEffectsSingle(customDestination?: string | null): StudioStateSnapshot {
-    if (this.locked) return this.emitState();
-    const proj = this.project;
-    const eff = proj.effects;
-    const item = eff.items.find((i) => i.id === eff.selectedItemID);
-    if (!item) return this.emitState();
-
-    const reserved = this.collectReservedExportPaths();
-    const folder = this.getModuleExportDir('effects', proj);
-    if (eff.mode === '特效视频叠加') {
-      const overlay = eff.overlayItems.find((o) => o.id === eff.selectedOverlayItemID);
-      if (!overlay) return this.emitState();
-      const dest =
-        customDestination?.trim() ||
-        (() => {
-          fs.mkdirSync(folder, { recursive: true });
-          const stem = buildEffectsExportStem({
-            projectName: proj.name,
-            baseVideoName: item.name,
-            effectTag: `叠加_${overlay.name}`,
-            durationSeconds: item.duration,
-            includeProjectName: this.includeProjectNameInExport
-          });
-          return uniqueExportPath(folder, stem, 'mp4', reserved);
-        })();
-      return this.enqueueJob({
-        id: makeUUID(),
-        projectID: proj.id,
-        projectName: proj.name,
-        title: `导出叠加成片：${pathBasename(dest)}`,
-        payload: {
-          kind: 'exportEffectsBatch',
-          tasks: [
-            {
-              title: pathStem(dest),
-              item: structuredClone(item),
-              overlayItem: structuredClone(overlay),
-              overlaySettings: structuredClone(eff.overlaySettings),
-              config: structuredClone(eff.config),
-              events: [],
-              destination: dest,
-              styleLabel: `叠加 · ${eff.overlaySettings.blendMode}`
-            }
-          ],
-          folder: path.dirname(dest),
-          summaryLabel: '特效视频叠加导出'
-        }
-      });
-    }
-
-    const events = this.getEffectsEvents(item);
-    const shortTag = REGION_PRESET_SPECS[eff.config.regionPreset].shortTag;
-    const dest =
-      customDestination?.trim() ||
-      (() => {
-        fs.mkdirSync(folder, { recursive: true });
-        const stem = buildEffectsExportStem({
-          projectName: proj.name,
-          baseVideoName: item.name,
-          effectTag: shortTag,
-          durationSeconds: item.duration,
-          includeProjectName: this.includeProjectNameInExport
-        });
-        return uniqueExportPath(folder, stem, 'mp4', reserved);
-      })();
-    return this.enqueueJob({
-      id: makeUUID(),
-      projectID: proj.id,
-      projectName: proj.name,
-      title: `导出特效成片：${pathBasename(dest)}`,
-      payload: {
-        kind: 'exportEffectsBatch',
-        tasks: [
-          {
-            title: pathStem(dest),
-            item: structuredClone(item),
-            config: structuredClone(eff.config),
-            events: structuredClone(events),
-            destination: dest,
-            styleLabel: `特效 · ${shortTag}`
-          }
-        ],
-        folder: path.dirname(dest),
-        summaryLabel: '内置模板特效导出'
-      }
-    });
-  }
-
-  enqueueEffectsMultiVideoBatch(itemIDs: string[]): StudioStateSnapshot {
-    if (this.locked) return this.emitState();
-    const proj = this.project;
-    const eff = proj.effects;
-    const items = eff.items.filter((i) => itemIDs.includes(i.id) && fs.existsSync(i.path));
-    if (items.length === 0) return this.emitState();
-    const shortTag = REGION_PRESET_SPECS[eff.config.regionPreset].shortTag;
-    const reserved = this.collectReservedExportPaths();
-    const moduleDir = this.getModuleExportDir('effects', proj);
-    fs.mkdirSync(moduleDir, { recursive: true });
-    const batchFolder = uniqueSubfolderPath(
-      moduleDir,
-      buildEffectsBatchFolderName({
-        templateNames: [shortTag],
-        outputCount: items.length,
-        fallbackLabel: shortTag
-      }),
-      reserved
-    );
-    fs.mkdirSync(batchFolder, { recursive: true });
-    const tasks = items.map((item, idx) => {
-      const stem = buildEffectsExportStem({
-        projectName: proj.name,
-        baseVideoName: item.name,
-        effectTag: shortTag,
-        durationSeconds: item.duration,
-        batchIndex: idx + 1,
-        includeProjectName: this.includeProjectNameInExport
-      });
-      const dest = uniqueExportPath(batchFolder, stem, 'mp4', reserved);
-      return {
-        title: pathStem(dest),
-        item: structuredClone(item),
-        config: structuredClone(eff.config),
-        events: structuredClone(
-          item.customEvents ?? EffectsScheduleEngine.generateEvents(item.duration, eff.config)
-        ),
-        destination: dest,
-        styleLabel: `特效批量 · ${shortTag}`
-      };
-    });
-    return this.enqueueJob({
-      id: makeUUID(),
-      projectID: proj.id,
-      projectName: proj.name,
-      title: `多视频批量套特效（${tasks.length} 条）`,
-      payload: {
-        kind: 'exportEffectsBatch',
-        tasks,
-        folder: batchFolder,
-        summaryLabel: '多视频批量套特效'
-      }
-    });
-  }
-
-  enqueueEffectsOverlayBatch(
-    baseIDs: string[],
-    overlayIDs: string[],
-    strategy: EffectsVideoOverlaySettings['batchStrategy'],
-    shuffleSeed: string
-  ): StudioStateSnapshot {
-    if (this.locked) return this.emitState();
-    const proj = this.project;
-    const eff = proj.effects;
-    const baseItems = eff.items.filter((i) => baseIDs.includes(i.id) && fs.existsSync(i.path));
-    const overlayItems = eff.overlayItems.filter(
-      (o) => overlayIDs.includes(o.id) && fs.existsSync(o.path)
-    );
-    const pairs = EffectsBatchPairPlanner.pair({
-      baseItems,
-      overlayItems,
-      strategy,
-      seed: parseSeedToBigInt(shuffleSeed)
-    });
-    if (pairs.length === 0) return this.emitState();
-
-    const reserved = this.collectReservedExportPaths();
-    const moduleDir = this.getModuleExportDir('effects', proj);
-    fs.mkdirSync(moduleDir, { recursive: true });
-    const batchFolder = uniqueSubfolderPath(
-      moduleDir,
-      buildEffectsBatchFolderName({
-        outputCount: pairs.length,
-        fallbackLabel: `叠加_${strategy}`
-      }),
-      reserved
-    );
-    fs.mkdirSync(batchFolder, { recursive: true });
-    const tasks = pairs.map(({ base, overlay }, idx) => {
-      const stem = buildEffectsExportStem({
-        projectName: proj.name,
-        baseVideoName: base.name,
-        effectTag: `叠加_${overlay.name}`,
-        durationSeconds: base.duration,
-        batchIndex: idx + 1,
-        includeProjectName: this.includeProjectNameInExport
-      });
-      const dest = uniqueExportPath(batchFolder, stem, 'mp4', reserved);
-      return {
-        title: pathStem(dest),
-        item: structuredClone(base),
-        overlayItem: structuredClone(overlay),
-        overlaySettings: structuredClone(eff.overlaySettings),
-        config: structuredClone(eff.config),
-        events: [],
-        destination: dest,
-        styleLabel: `叠加 · ${strategy}`
-      };
-    });
-
-    return this.enqueueJob({
-      id: makeUUID(),
-      projectID: proj.id,
-      projectName: proj.name,
-      title: `批量特效叠加（${tasks.length} 条）`,
-      payload: {
-        kind: 'exportEffectsBatch',
-        tasks,
-        folder: batchFolder,
-        summaryLabel: '批量特效视频叠加'
-      }
-    });
-  }
-
-  enqueueEffectsRegionFission(
-    itemID: string,
-    regions: EffectsRegionPreset[],
-    convertAmounts: boolean
-  ): StudioStateSnapshot {
-    if (this.locked) return this.emitState();
-    const proj = this.project;
-    const eff = proj.effects;
-    const item = eff.items.find((i) => i.id === itemID);
-    if (!item || regions.length === 0) return this.emitState();
-    const reserved = this.collectReservedExportPaths();
-    const moduleDir = this.getModuleExportDir('effects', proj);
-    fs.mkdirSync(moduleDir, { recursive: true });
-    const batchFolder = uniqueSubfolderPath(
-      moduleDir,
-      buildEffectsBatchFolderName({
-        outputCount: regions.length,
-        fallbackLabel: '多地区裂变'
-      }),
-      reserved
-    );
-    fs.mkdirSync(batchFolder, { recursive: true });
-    const tasks = regions.map((region, idx) => {
-      const cfg = adaptConfigToRegion(eff.config, region, convertAmounts);
-      const events = EffectsScheduleEngine.generateEvents(item.duration, cfg);
-      const tag = REGION_PRESET_SPECS[region].shortTag;
-      const stem = buildEffectsExportStem({
-        projectName: proj.name,
-        baseVideoName: item.name,
-        effectTag: tag,
-        durationSeconds: item.duration,
-        batchIndex: idx + 1,
-        includeProjectName: this.includeProjectNameInExport
-      });
-      const dest = uniqueExportPath(batchFolder, stem, 'mp4', reserved);
-      return {
-        title: pathStem(dest),
-        item: structuredClone(item),
-        config: cfg,
-        events,
-        destination: dest,
-        styleLabel: `地区裂变 · ${tag}`
-      };
-    });
-    return this.enqueueJob({
-      id: makeUUID(),
-      projectID: proj.id,
-      projectName: proj.name,
-      title: `多地区裂变（${regions.length} 国）`,
-      payload: {
-        kind: 'exportEffectsBatch',
-        tasks,
-        folder: batchFolder,
-        summaryLabel: '多地区裂变导出'
-      }
-    });
-  }
-
   // ==========================================================================
   // Effects Studio 2.0 Operations (Multi-Layer, Tags, Mask, Timeline Cuts)
   // ==========================================================================
@@ -5299,6 +5299,7 @@ export class StudioController {
       'bannerAmountText',
       'bannerSubText',
       'bannerTimeLabel',
+      'bannerAccentColor',
       'chromaSimilarity',
       'chromaBlend',
       'lumaThreshold',
@@ -5662,6 +5663,102 @@ export class StudioController {
     return this.emitState();
   }
 
+  batchUpdateEffectsLayers(
+    updates: Array<{ layerID: string; patch: EffectsLayerOverride }>,
+    videoItemID?: string | null,
+    actionLabel?: string
+  ): StudioStateSnapshot {
+    const proj = this.project;
+    if (!Array.isArray(updates) || updates.length === 0) return this.emitState();
+    const validUpdates = updates.filter(
+      (u) => u && u.layerID && u.patch && Object.keys(u.patch).length > 0
+    );
+    if (validUpdates.length === 0) return this.emitState();
+
+    const label = (actionLabel ?? '').trim() || `批量调整 ${validUpdates.length} 个图层`;
+    this.recordEffectsMutation(
+      proj.id,
+      label,
+      `已${label}（可用 ${this.undoShortcutLabel()} 撤销）。`,
+      (target) => {
+        const eff = target.effects;
+        const vid =
+          videoItemID != null
+            ? eff.items.find((i) => i.id === videoItemID) ?? null
+            : null;
+        const useVideoOverride = Boolean(vid && eff.items.length > 1);
+
+        for (const { layerID, patch } of validUpdates) {
+          const layer = eff.layers.find((l) => l.id === layerID);
+          if (!layer) continue;
+          const patchKeys = Object.keys(patch) as Array<keyof EffectsLayerOverride>;
+          const onlyVisibility = patchKeys.length === 1 && patchKeys[0] === 'visible';
+          if (layer.locked && !onlyVisibility) continue;
+
+          if (useVideoOverride && vid && layer.scope === 'template') {
+            if (!vid.layerOverrides) vid.layerOverrides = {};
+            vid.layerOverrides[layerID] = {
+              ...(vid.layerOverrides[layerID] ?? {}),
+              ...patch
+            };
+          } else {
+            Object.assign(layer, patch);
+            const activeVid =
+              vid ?? eff.items.find((i) => i.id === eff.selectedItemID) ?? null;
+            if (activeVid?.layerOverrides?.[layerID]) {
+              for (const k of patchKeys) {
+                delete activeVid.layerOverrides[layerID][k];
+              }
+              if (Object.keys(activeVid.layerOverrides[layerID]).length === 0) {
+                delete activeVid.layerOverrides[layerID];
+              }
+              if (Object.keys(activeVid.layerOverrides).length === 0) {
+                activeVid.layerOverrides = null;
+              }
+            }
+          }
+        }
+      }
+    );
+    return this.emitState();
+  }
+
+  batchDeleteEffectsLayers(layerIDs: string[]): StudioStateSnapshot {
+    const proj = this.project;
+    const uniqueIDs = Array.from(new Set(layerIDs.filter(Boolean)));
+    if (uniqueIDs.length === 0) return this.emitState();
+    const victims = proj.effects.layers.filter(
+      (l) => uniqueIDs.includes(l.id) && !l.locked
+    );
+    if (victims.length === 0) {
+      this.message = '所选图层均已锁定，请先解锁后再删除。';
+      return this.emitState();
+    }
+    const victimSet = new Set(victims.map((v) => v.id));
+    this.recordEffectsMutation(
+      proj.id,
+      `批量删除 ${victims.length} 个图层`,
+      `已批量删除 ${victims.length} 个图层（可用 ${this.undoShortcutLabel()} 撤销）。`,
+      (target) => {
+        const eff = target.effects;
+        eff.layers = eff.layers.filter((l) => !victimSet.has(l.id));
+        for (const item of eff.items) {
+          if (!item.layerOverrides) continue;
+          for (const id of victimSet) {
+            delete item.layerOverrides[id];
+          }
+          if (Object.keys(item.layerOverrides).length === 0) {
+            item.layerOverrides = null;
+          }
+        }
+        if (eff.selectedLayerID && victimSet.has(eff.selectedLayerID)) {
+          eff.selectedLayerID = eff.layers[eff.layers.length - 1]?.id ?? null;
+        }
+      }
+    );
+    return this.emitState();
+  }
+
   updateEffectsTrack(
     trackID: string,
     patch: { visible?: boolean; locked?: boolean }
@@ -5850,7 +5947,11 @@ export class StudioController {
     return this.emitState();
   }
 
-  deleteEffectsVideoSegment(itemID: string, segmentIndex: number): StudioStateSnapshot {
+  deleteEffectsVideoSegment(
+    itemID: string,
+    segmentIndex: number,
+    rippleSync = false
+  ): StudioStateSnapshot {
     const proj = this.project;
     const item = proj.effects.items.find((i) => i.id === itemID);
     if (!item) return this.emitState();
@@ -5860,15 +5961,39 @@ export class StudioController {
       this.message = '主视频轨至少保留 1 个片段；可先分割后再删多余段。';
       return this.emitState();
     }
+    const deletedSpan = computeSegmentTimelineSpan(segs, segmentIndex);
+    let rippleSummary = '';
     this.recordEffectsMutation(
       proj.id,
-      '删除主轨片段',
-      `已删除所选主轨片段（可用 ${this.undoShortcutLabel()} 撤销）。`,
+      rippleSync ? '波纹删除主轨片段' : '删除主轨片段',
+      '',
       (target) => {
         const it = target.effects.items.find((i) => i.id === itemID);
-        if (it) it.segments = res.segments;
+        if (!it) return;
+        const beforeVideo = {
+          duration: it.duration,
+          segments: segs,
+          slotSpans: it.slotSpans ? structuredClone(it.slotSpans) : null
+        };
+        if (rippleSync && deletedSpan) {
+          const r = applyMainTrackRippleSync({
+            item: it,
+            layers: target.effects.layers,
+            totalVideoCount: target.effects.items.length,
+            pivotTime: deletedSpan.end,
+            deltaSeconds: -deletedSpan.duration,
+            deletedWindow: { start: deletedSpan.start, end: deletedSpan.end },
+            beforeVideo
+          });
+          const touched = r.shiftedLayerCount + r.shiftedCueCount + r.removedCueCount + r.shiftedMarkerCount + r.removedMarkerCount;
+          if (touched > 0) {
+            rippleSummary = `，已波纹联动 ${r.shiftedLayerCount} 个特效层与 ${r.shiftedCueCount + r.removedCueCount} 条字幕`;
+          }
+        }
+        it.segments = res.segments;
       }
     );
+    this.message = `已删除所选主轨片段${rippleSummary}（可用 ${this.undoShortcutLabel()} 撤销）。`;
     return this.emitState();
   }
 
@@ -5899,21 +6024,57 @@ export class StudioController {
     itemID: string,
     segmentIndex: number,
     start: number,
-    end: number
+    end: number,
+    rippleSync = false
   ): StudioStateSnapshot {
     const proj = this.project;
     if (!proj.effects.items.some((i) => i.id === itemID)) return this.emitState();
     this.recordEffectsMutation(
       proj.id,
-      '裁剪主视频片段',
+      rippleSync ? '波纹裁剪主视频片段' : '裁剪主视频片段',
       '',
       (target) => {
         const it = target.effects.items.find((i) => i.id === itemID);
         if (!it) return;
-        const segs = getEffectiveVideoSegments(it);
-        it.segments = trimVideoSegment(segs, segmentIndex, start, end, it.duration);
+        const beforeSegs = getEffectiveVideoSegments(it);
+        const afterSegs = trimVideoSegment(beforeSegs, segmentIndex, start, end, it.duration);
+        if (rippleSync) {
+          const oldSpan = computeSegmentTimelineSpan(beforeSegs, segmentIndex);
+          const newSpan = computeSegmentTimelineSpan(afterSegs, segmentIndex);
+          if (oldSpan && newSpan) {
+            const delta = Number((newSpan.duration - oldSpan.duration).toFixed(3));
+            const oldSeg = beforeSegs[segmentIndex];
+            const newSeg = afterSegs[segmentIndex];
+            const isLeftOnlyTrim =
+              Math.abs(newSeg.start - oldSeg.start) > 0.005 &&
+              Math.abs(newSeg.end - oldSeg.end) <= 0.005;
+            const pivotTime = isLeftOnlyTrim ? oldSpan.start + 0.01 : oldSpan.end;
+            const deletedWindow =
+              delta < -0.005
+                ? isLeftOnlyTrim
+                  ? { start: oldSpan.start, end: Number((oldSpan.start - delta).toFixed(3)) }
+                  : { start: newSpan.end, end: oldSpan.end }
+                : null;
+            if (Math.abs(delta) >= 0.005) {
+              applyMainTrackRippleSync({
+                item: it,
+                layers: target.effects.layers,
+                totalVideoCount: target.effects.items.length,
+                pivotTime,
+                deltaSeconds: delta,
+                deletedWindow,
+                beforeVideo: {
+                  duration: it.duration,
+                  segments: beforeSegs,
+                  slotSpans: it.slotSpans ? structuredClone(it.slotSpans) : null
+                }
+              });
+            }
+          }
+        }
+        it.segments = afterSegs;
       },
-      `trimSeg:${itemID}:${segmentIndex}`
+      `trimSeg:${itemID}:${segmentIndex}:${rippleSync ? 'r' : 'f'}`
     );
     return this.emitState();
   }
@@ -5921,22 +6082,52 @@ export class StudioController {
   setEffectsVideoSegmentSpeed(
     itemID: string,
     segmentIndex: number,
-    playbackRate: number
+    playbackRate: number,
+    rippleSync = false
   ): StudioStateSnapshot {
     const proj = this.project;
     if (!proj.effects.items.some((i) => i.id === itemID)) return this.emitState();
     const rate = normalizePlaybackRate(playbackRate);
     this.recordEffectsMutation(
       proj.id,
-      '调整主视频片段倍速',
-      `已将主视频第 ${segmentIndex + 1} 段倍速设为 ${rate}x（可用 ${this.undoShortcutLabel()} 撤销）。`,
+      rippleSync ? '波纹调整主视频片段倍速' : '调整主视频片段倍速',
+      `已将主视频第 ${segmentIndex + 1} 段倍速设为 ${rate}x${rippleSync ? '（已波纹联动后续轨道）' : ''}（可用 ${this.undoShortcutLabel()} 撤销）。`,
       (target) => {
         const it = target.effects.items.find((i) => i.id === itemID);
         if (!it) return;
-        const segs = getEffectiveVideoSegments(it);
-        it.segments = setVideoSegmentPlaybackRate(segs, segmentIndex, rate);
+        const beforeSegs = getEffectiveVideoSegments(it);
+        const afterSegs = setVideoSegmentPlaybackRate(beforeSegs, segmentIndex, rate);
+        if (rippleSync) {
+          const oldSpan = computeSegmentTimelineSpan(beforeSegs, segmentIndex);
+          const newSpan = computeSegmentTimelineSpan(afterSegs, segmentIndex);
+          if (oldSpan && newSpan) {
+            const delta = Number((newSpan.duration - oldSpan.duration).toFixed(3));
+            const oldRate = normalizePlaybackRate(beforeSegs[segmentIndex]?.playbackRate);
+            const scale = oldSpan.duration > 0.005 ? newSpan.duration / oldSpan.duration : oldRate / rate;
+            if (Math.abs(delta) >= 0.005) {
+              applyMainTrackRippleSync({
+                item: it,
+                layers: target.effects.layers,
+                totalVideoCount: target.effects.items.length,
+                pivotTime: oldSpan.end,
+                deltaSeconds: delta,
+                rescaledWindow: {
+                  start: oldSpan.start,
+                  end: oldSpan.end,
+                  scale
+                },
+                beforeVideo: {
+                  duration: it.duration,
+                  segments: beforeSegs,
+                  slotSpans: it.slotSpans ? structuredClone(it.slotSpans) : null
+                }
+              });
+            }
+          }
+        }
+        it.segments = afterSegs;
       },
-      `segSpeed:${itemID}:${segmentIndex}`
+      `segSpeed:${itemID}:${segmentIndex}:${rippleSync ? 'r' : 'f'}`
     );
     return this.emitState();
   }
@@ -5952,6 +6143,85 @@ export class StudioController {
       (target) => {
         const it = target.effects.items.find((i) => i.id === itemID);
         if (it) it.segments = null;
+      }
+    );
+    return this.emitState();
+  }
+
+  // Timeline Markers CRUD (M key beat / punchline markers)
+  addEffectsMarker(
+    itemID: string,
+    options: { time: number; label?: string; color?: string }
+  ): StudioStateSnapshot {
+    const proj = this.project;
+    const item = proj.effects.items.find((i) => i.id === itemID);
+    if (!item) return this.emitState();
+    const maxDur = getEffectiveVideoDuration(item);
+    const cleanTime = Math.max(0, Math.min(maxDur, Number((Number(options.time) || 0).toFixed(3))));
+    const label = (options.label ?? '').trim() || '标记点';
+    const color = (options.color ?? '').trim() || '#F59E0B';
+    this.recordEffectsMutation(
+      proj.id,
+      `添加标记点「${label}」`,
+      `已在 ${cleanTime.toFixed(2)}s 添加时间轴标记点「${label}」。`,
+      (target) => {
+        const it = target.effects.items.find((i) => i.id === itemID);
+        if (!it) return;
+        const next = [...(it.markers ?? [])];
+        next.push({ id: makeUUID(), time: cleanTime, label, color });
+        next.sort((a, b) => a.time - b.time);
+        it.markers = next;
+      }
+    );
+    return this.emitState();
+  }
+
+  updateEffectsMarker(
+    itemID: string,
+    markerID: string,
+    patch: { time?: number; label?: string; color?: string }
+  ): StudioStateSnapshot {
+    const proj = this.project;
+    const item = proj.effects.items.find((i) => i.id === itemID);
+    if (!item || !item.markers?.some((m) => m.id === markerID)) return this.emitState();
+    const maxDur = getEffectiveVideoDuration(item);
+    this.recordEffectsMutation(
+      proj.id,
+      '更新标记点',
+      '',
+      (target) => {
+        const it = target.effects.items.find((i) => i.id === itemID);
+        if (!it || !it.markers) return;
+        const m = it.markers.find((x) => x.id === markerID);
+        if (!m) return;
+        if (patch.time !== undefined && Number.isFinite(patch.time)) {
+          m.time = Math.max(0, Math.min(maxDur, Number(patch.time.toFixed(3))));
+        }
+        if (patch.label !== undefined) {
+          m.label = patch.label.trim() || '标记点';
+        }
+        if (patch.color !== undefined && patch.color.trim()) {
+          m.color = patch.color.trim();
+        }
+        it.markers.sort((a, b) => a.time - b.time);
+      },
+      `marker:${itemID}:${markerID}`
+    );
+    return this.emitState();
+  }
+
+  deleteEffectsMarker(itemID: string, markerID: string): StudioStateSnapshot {
+    const proj = this.project;
+    const item = proj.effects.items.find((i) => i.id === itemID);
+    if (!item || !item.markers?.some((m) => m.id === markerID)) return this.emitState();
+    this.recordEffectsMutation(
+      proj.id,
+      '删除标记点',
+      `已删除时间轴标记点（可用 ${this.undoShortcutLabel()} 撤销）。`,
+      (target) => {
+        const it = target.effects.items.find((i) => i.id === itemID);
+        if (!it || !it.markers) return;
+        it.markers = it.markers.filter((m) => m.id !== markerID);
       }
     );
     return this.emitState();
@@ -6692,33 +6962,37 @@ export class StudioController {
     const projectID = proj.id;
     const combo = proj.stitch.combinations.find((c) => c.id === comboID);
     if (!combo || combo.segments.length === 0) return this.emitState();
-
-    const slices: StitchResolvedSlice[] = [];
-    const slotSpans: EffectsSlotSpan[] = [];
-    let cursor = 0;
-    for (const seg of combo.segments) {
-      const segSlices = resolveStitchItemSlices(seg.item, proj.sources);
-      if (segSlices.length === 0) continue;
-      const segDur = segSlices.reduce((sum, s) => sum + s.duration, 0);
-      slotSpans.push({
-        id: seg.slotID,
-        name: seg.slotName,
-        start: Number(cursor.toFixed(3)),
-        end: Number((cursor + segDur).toFixed(3))
-      });
-      cursor += segDur;
-      slices.push(...segSlices);
-    }
-    if (slices.length === 0) return this.emitState();
-
-    const contentSignature = this.computeStitchSignature({
-      slices,
-      resolution: proj.stitch.resolution,
-      aspectFit: proj.stitch.aspectFit,
-      normalizeAudio: proj.stitch.normalizeAudio
-    });
+    this.issue = '';
 
     try {
+      const slices: StitchResolvedSlice[] = [];
+      const slotSpans: EffectsSlotSpan[] = [];
+      let cursor = 0;
+      for (const seg of combo.segments) {
+        const segSlices = resolveStitchItemSlices(seg.item, proj.sources, (fp) => fs.existsSync(fp));
+        if (segSlices.length === 0) continue;
+        const segDur = segSlices.reduce((sum, s) => sum + s.duration, 0);
+        slotSpans.push({
+          id: seg.slotID,
+          name: seg.slotName,
+          start: Number(cursor.toFixed(3)),
+          end: Number((cursor + segDur).toFixed(3))
+        });
+        cursor += segDur;
+        slices.push(...segSlices);
+      }
+      if (slices.length === 0) {
+        this.issue = '该拼接组合关联的视频源文件已离线或不存在，无法送入特效台。';
+        return this.emitState();
+      }
+
+      const contentSignature = this.computeStitchSignature({
+        slices,
+        resolution: proj.stitch.resolution,
+        aspectFit: proj.stitch.aspectFit,
+        normalizeAudio: proj.stitch.normalizeAudio
+      });
+
       // Smart reuse if this exact stitch combination is already exported on disk
       const reusable = this.findReusableExport(proj, contentSignature);
       if (reusable) {
@@ -6783,6 +7057,7 @@ export class StudioController {
   async exportEffectsV2Single(options?: {
     customDestination?: string | null;
     autoSendToStitchSlotID?: string | null;
+    dedupProfile?: DedupProfile;
   }): Promise<StudioStateSnapshot> {
     if (this.locked) return this.emitState();
     const proj = this.project;
@@ -6791,6 +7066,7 @@ export class StudioController {
     const item = eff.items.find((i) => i.id === eff.selectedItemID);
     if (!item) return this.emitState();
 
+    const dedupProfile = normalizeDedupProfile(options?.dedupProfile);
     const subtitleConfig = normalizeEffectsSubtitleConfig(eff.subtitleConfig);
     const contentSignature = this.computeEffectsV2Signature({
       item,
@@ -6803,8 +7079,12 @@ export class StudioController {
       resolution: eff.resolution
     });
 
-    // Smart reuse when sending to Stitch slot without an explicit custom save path
-    if (options?.autoSendToStitchSlotID && !options?.customDestination?.trim()) {
+    // Smart reuse when sending to Stitch slot without an explicit custom save path (disabled when dedup is active)
+    if (
+      dedupProfile === 'off' &&
+      options?.autoSendToStitchSlotID &&
+      !options?.customDestination?.trim()
+    ) {
       const reusable = this.findReusableExport(proj, contentSignature);
       if (reusable) {
         const pushed = await this.pushExportedPathToStitchSlot(
@@ -6843,6 +7123,7 @@ export class StudioController {
       (l) => isLayerVisibleOnVideo(l, item) && getEffectiveLayerForVideo(l, item).visible
     ).length;
 
+    const dedupSuffix = dedupProfile !== 'off' ? ` · ${dedupProfileShortLabel(dedupProfile)}` : '';
     return this.enqueueJob({
       id: makeUUID(),
       projectID: proj.id,
@@ -6862,10 +7143,13 @@ export class StudioController {
             aspectFit: eff.aspectFit,
             resolution: eff.resolution,
             destination: dest,
-            styleLabel: eff.activeTemplateName
-              ? `多层特效 · ${eff.activeTemplateName}`
-              : `多层特效 (${visibleLayerCount}层)`,
-            contentSignature
+            styleLabel:
+              (eff.activeTemplateName
+                ? `多层特效 · ${eff.activeTemplateName}`
+                : `多层特效 (${visibleLayerCount}层)`) + dedupSuffix,
+            contentSignature: dedupProfile === 'off' ? contentSignature : undefined,
+            dedupProfile,
+            dedupSeed: dedupProfile !== 'off' ? `${makeUUID()}|single|${item.id}` : undefined
           }
         ],
         folder: path.dirname(dest),
@@ -6875,6 +7159,68 @@ export class StudioController {
     });
   }
 
+  private inferOverlayBlendMode(
+    fileName: string,
+    hasAlpha: boolean,
+    tags: string[]
+  ): EffectsOverlayBlendMode {
+    if (hasAlpha) return '透明通道直叠';
+    const hay = `${fileName} ${tags.join(' ')}`.toLowerCase();
+    if (hay.includes('绿幕') || hay.includes('green') || hay.includes('chroma')) {
+      return '绿幕抠像';
+    }
+    if (hay.includes('黑底') || hay.includes('black') || hay.includes('screen')) {
+      return '黑底去黑（滤色）';
+    }
+    const preset = resolvePresetForTags(
+      tags,
+      this.library.effectsPoolMeta?.tagPresets,
+      this.library.effectsPoolMeta?.tagCatalog
+    );
+    return preset.blendMode;
+  }
+
+  private async hydrateSwappedMediaLayerMeta(layer: EffectsLayer, chosen: LocalMediaFile): Promise<void> {
+    if (!fs.existsSync(chosen.path)) return;
+    const tags = this.resolveTagsForMediaFile(chosen);
+    layer.mediaPath = chosen.path;
+    layer.name = pathStem(chosen.fileName);
+    layer.mediaKind = chosen.kind === 'image' ? 'image' : 'video';
+    layer.mediaTrimStart = 0;
+    layer.mediaTrimEnd = null;
+    if (chosen.kind === 'video') {
+      try {
+        const info = await inspectEffectOverlay(chosen.path);
+        layer.mediaWidth = info.width;
+        layer.mediaHeight = info.height;
+        layer.mediaDuration = info.duration;
+        layer.mediaHasAlpha = info.hasAlpha;
+        layer.mediaCodecName = info.codecName;
+        layer.mediaAudioTrack = info.audioTrackOrdinal;
+        layer.blendMode = this.inferOverlayBlendMode(chosen.fileName, info.hasAlpha, tags);
+      } catch {
+        layer.mediaAudioTrack = null;
+        layer.mediaDuration = undefined;
+        layer.mediaCodecName = undefined;
+        layer.mediaHasAlpha = false;
+        layer.blendMode = this.inferOverlayBlendMode(chosen.fileName, false, tags);
+      }
+    } else {
+      const dims = (await this.getLocalImageDimensions(chosen.path)) ?? {
+        width: 540,
+        height: 540
+      };
+      const ext = chosen.fileExtension.toLowerCase();
+      layer.mediaWidth = dims.width;
+      layer.mediaHeight = dims.height;
+      layer.mediaDuration = undefined;
+      layer.mediaHasAlpha = ext === 'png' || ext === 'webp';
+      layer.mediaAudioTrack = null;
+      layer.mediaCodecName = undefined;
+      layer.blendMode = this.inferOverlayBlendMode(chosen.fileName, Boolean(layer.mediaHasAlpha), tags);
+    }
+  }
+
   async enqueueEffectsV2Batch(options: {
     itemIDs: string[];
     autoSendToStitchSlotID?: string | null;
@@ -6882,6 +7228,8 @@ export class StudioController {
     tagRotationByLayerID?: Record<string, string>;
     customParentDir?: string | null;
     batchName?: string | null;
+    dedupProfile?: DedupProfile;
+    regionFission?: EffectsRegionFissionOptions | null;
   }): Promise<StudioStateSnapshot> {
     if (this.locked) return this.emitState();
     const proj = this.project;
@@ -6889,6 +7237,18 @@ export class StudioController {
     const eff = proj.effects;
     const items = eff.items.filter((i) => options.itemIDs.includes(i.id) && fs.existsSync(i.path));
     if (items.length === 0) return this.emitState();
+
+    const dedupProfile = normalizeDedupProfile(options.dedupProfile);
+    const fissionRegions =
+      options.regionFission?.regions && options.regionFission.regions.length > 0
+        ? Array.from(new Set(options.regionFission.regions))
+        : [];
+    const hasRegionFission = fissionRegions.length > 0;
+    const createRegionSubfolders =
+      hasRegionFission &&
+      fissionRegions.length > 1 &&
+      options.regionFission?.createRegionSubfolders !== false;
+    const runSalt = makeUUID();
 
     // Build template sets: either multiple selected templates (fission) or current workspace layers
     const selectedTemplates =
@@ -6938,7 +7298,14 @@ export class StudioController {
             }
           ];
 
-    // Pre-index library files per rotation tag (both explicit map & template layer randomPoolTag)
+    // Pre-index library media files with resolved tags (for both standard rotation and region intersection)
+    const mediaPoolEntries: RegionMediaPoolEntry[] = this.mediaLibrarySnapshot.effects.files
+      .filter((f) => f.kind === 'video' || f.kind === 'image')
+      .map((file) => ({
+        file,
+        tags: this.resolveTagsForMediaFile(file)
+      }));
+
     const tagPoolCandidates = new Map<string, LocalMediaFile[]>();
     const rotMap = options.tagRotationByLayerID ?? {};
     const requestedTags = new Set<string>(Object.values(rotMap).filter(Boolean));
@@ -6951,24 +7318,28 @@ export class StudioController {
     }
     for (const tag of requestedTags) {
       if (!tag || tagPoolCandidates.has(tag)) continue;
-      const matched = this.mediaLibrarySnapshot.effects.files.filter(
-        (f) => (f.kind === 'video' || f.kind === 'image') && this.resolveTagsForMediaFile(f).includes(tag)
+      tagPoolCandidates.set(
+        tag,
+        mediaPoolEntries.filter((e) => e.tags.includes(tag)).map((e) => e.file)
       );
-      tagPoolCandidates.set(tag, matched);
     }
 
-    const totalPlanned = templateSets.length * items.length;
+    const regionSlots: Array<EffectsRegionPreset | null> = hasRegionFission
+      ? fissionRegions
+      : [null];
+    const totalPlanned = regionSlots.length * templateSets.length * items.length;
     const reserved = this.collectReservedExportPaths();
     const parentDir = options.customParentDir?.trim() || this.getModuleExportDir('effects', proj);
     const defaultBatchName = buildEffectsBatchFolderName({
-      templateNames:
-        selectedTemplates.length > 0
+      templateNames: hasRegionFission
+        ? [`多地区裂变_${fissionRegions.length}国`]
+        : selectedTemplates.length > 0
           ? selectedTemplates.map((t) => t.name)
           : eff.activeTemplateName
             ? [eff.activeTemplateName]
             : [],
       outputCount: totalPlanned,
-      fallbackLabel: '多层特效'
+      fallbackLabel: hasRegionFission ? `多地区裂变_${fissionRegions.length}国` : '多层特效'
     });
     const batchFolder = uniqueSubfolderPath(
       parentDir,
@@ -6989,6 +7360,9 @@ export class StudioController {
       destination: string;
       styleLabel: string;
       contentSignature?: string;
+      dedupProfile?: DedupProfile;
+      dedupSeed?: string;
+      regionTag?: string;
     }> = [];
 
     let pairIdx = 0;
@@ -6998,107 +7372,181 @@ export class StudioController {
       options.customParentDir?.trim() || options.batchName?.trim()
     );
 
-    for (const tplSet of templateSets) {
-      for (const item of items) {
-        const layersClone = structuredClone(tplSet.layers);
-        // Optional per-layer tag pool rotation
-        for (const layer of layersClone) {
-          const rotTag = rotMap[layer.id] || layer.randomPoolTag || '';
-          if (!rotTag || layer.kind !== 'media') continue;
-          const pool = tagPoolCandidates.get(rotTag) ?? [];
-          if (pool.length === 0) continue;
-          const chosen = pool[pairIdx % pool.length];
-          if (chosen && fs.existsSync(chosen.path)) {
-            layer.mediaPath = chosen.path;
-            layer.name = pathStem(chosen.fileName);
-            layer.mediaKind = chosen.kind === 'image' ? 'image' : 'video';
-            layer.mediaTrimStart = 0;
-            layer.mediaTrimEnd = null;
-            if (chosen.kind === 'video') {
-              try {
-                const info = await inspectEffectOverlay(chosen.path);
-                layer.mediaWidth = info.width;
-                layer.mediaHeight = info.height;
-                layer.mediaDuration = info.duration;
-                layer.mediaHasAlpha = info.hasAlpha;
-                layer.mediaCodecName = info.codecName;
-                layer.mediaAudioTrack = info.audioTrackOrdinal;
-              } catch {
-                // fallback
+    for (const targetRegion of regionSlots) {
+      const regionSpec = targetRegion ? V2_REGION_SPECS[targetRegion] : null;
+      for (const tplSet of templateSets) {
+        for (const item of items) {
+          let layersClone = structuredClone(tplSet.layers);
+          let itemForTask = structuredClone(item);
+          let subCfgForTask = structuredClone(tplSet.subtitleConfig);
+          const regionSwappedLayerIDs = new Set<string>();
+
+          const stripOverrideKeys = (
+            layerID: string,
+            keys: Array<keyof EffectsLayerOverride>
+          ) => {
+            const ov = itemForTask.layerOverrides?.[layerID];
+            if (!ov) return;
+            for (const k of keys) delete ov[k];
+            if (Object.keys(ov).length === 0) {
+              delete itemForTask.layerOverrides![layerID];
+            }
+            if (itemForTask.layerOverrides && Object.keys(itemForTask.layerOverrides).length === 0) {
+              itemForTask.layerOverrides = null;
+            }
+          };
+
+          // 1. Optional V2 Multi-Region Automatic Adaptation
+          if (targetRegion && regionSpec) {
+            // Merge per-video text/banner overrides BEFORE region adaptation so conversion uses
+            // the video's actual customized values instead of stale base template values
+            const origTextsByID = new Map<string, string | undefined>();
+            for (const layer of layersClone) {
+              const ov = itemForTask.layerOverrides?.[layer.id];
+              if (ov) {
+                if (layer.kind === 'dynamicBanner') {
+                  if (ov.bannerWalletStyle !== undefined) layer.bannerWalletStyle = ov.bannerWalletStyle;
+                  if (ov.bannerAppName !== undefined) layer.bannerAppName = ov.bannerAppName;
+                  if (ov.bannerAmountText !== undefined) layer.bannerAmountText = ov.bannerAmountText;
+                  if (ov.bannerSubText !== undefined) layer.bannerSubText = ov.bannerSubText;
+                  if (ov.bannerTimeLabel !== undefined) layer.bannerTimeLabel = ov.bannerTimeLabel;
+                } else if (layer.kind === 'text' && ov.text !== undefined) {
+                  layer.text = ov.text;
+                }
               }
-            } else {
-              const dims = (await this.getLocalImageDimensions(chosen.path)) ?? {
-                width: 540,
-                height: 540
-              };
-              const ext = chosen.fileExtension.toLowerCase();
-              layer.mediaWidth = dims.width;
-              layer.mediaHeight = dims.height;
-              layer.mediaHasAlpha = ext === 'png' || ext === 'webp';
-              layer.mediaAudioTrack = null;
-              layer.mediaCodecName = undefined;
+              origTextsByID.set(layer.id, layer.text);
+            }
+
+            const adapted = adaptEffectsForRegion({
+              layers: layersClone,
+              item: itemForTask,
+              subtitleConfig: subCfgForTask,
+              targetRegion,
+              mediaPool: mediaPoolEntries,
+              rotTagByLayerID: rotMap,
+              pairIndex: pairIdx,
+              options: options.regionFission ?? undefined
+            });
+            layersClone = adapted.layers;
+            subCfgForTask = adapted.subtitleConfig;
+            if (adapted.subtitleCues) {
+              itemForTask.subtitleCues = adapted.subtitleCues;
+            }
+            const convertBanner = options.regionFission?.convertBannerCurrency !== false;
+            const localizeDisclaimer = options.regionFission?.localizeDisclaimerText !== false;
+            for (const layer of layersClone) {
+              if (layer.kind === 'dynamicBanner' && convertBanner) {
+                stripOverrideKeys(layer.id, [
+                  'bannerWalletStyle',
+                  'bannerAppName',
+                  'bannerAmountText',
+                  'bannerSubText',
+                  'bannerTimeLabel'
+                ]);
+              } else if (
+                layer.kind === 'text' &&
+                localizeDisclaimer &&
+                layer.text !== origTextsByID.get(layer.id)
+              ) {
+                stripOverrideKeys(layer.id, ['text']);
+              }
+            }
+            for (const sw of adapted.swappedMediaLayers) {
+              regionSwappedLayerIDs.add(sw.layerID);
+              const layerObj = layersClone.find((l) => l.id === sw.layerID);
+              if (layerObj) {
+                await this.hydrateSwappedMediaLayerMeta(layerObj, sw.targetFile);
+                stripOverrideKeys(layerObj.id, ['mediaTrimStart', 'mediaTrimEnd', 'blendMode']);
+              }
             }
           }
-        }
 
-        const contentSignature = this.computeEffectsV2Signature({
-          item,
-          layers: layersClone,
-          subtitleConfig: tplSet.subtitleConfig,
-          originalVolume: tplSet.originalVolume,
-          smartDucking: tplSet.smartDucking,
-          duckingFloorRatio: tplSet.duckingFloorRatio,
-          aspectFit: tplSet.aspectFit,
-          resolution: tplSet.resolution
-        });
-
-        // When auto-sending to Stitch without an explicit custom export folder, reuse identical on-disk exports
-        if (options.autoSendToStitchSlotID && !hasCustomDirOrBatch) {
-          const reusable = this.findReusableExport(proj, contentSignature);
-          if (reusable) {
-            const pushed = await this.pushExportedPathToStitchSlot(
-              proj,
-              options.autoSendToStitchSlotID,
-              reusable.path,
-              '特效台成品'
-            );
-            if (pushed) {
-              reusedCount += 1;
-              lastReusedPath = reusable.path;
-              pairIdx++;
-              continue;
+          // 2. Standard per-layer tag pool rotation (for layers not already swapped by region intersection)
+          for (const layer of layersClone) {
+            if (regionSwappedLayerIDs.has(layer.id)) continue;
+            const rotTag = rotMap[layer.id] || layer.randomPoolTag || '';
+            if (!rotTag || layer.kind !== 'media') continue;
+            const pool = tagPoolCandidates.get(rotTag) ?? [];
+            if (pool.length === 0) continue;
+            const chosen = pool[pairIdx % pool.length];
+            if (chosen && fs.existsSync(chosen.path)) {
+              await this.hydrateSwappedMediaLayerMeta(layer, chosen);
+              stripOverrideKeys(layer.id, ['mediaTrimStart', 'mediaTrimEnd', 'blendMode']);
             }
           }
-        }
 
-        if (tasks.length === 0) {
-          fs.mkdirSync(batchFolder, { recursive: true });
-        }
+          const contentSignature = this.computeEffectsV2Signature({
+            item: itemForTask,
+            layers: layersClone,
+            subtitleConfig: subCfgForTask,
+            originalVolume: tplSet.originalVolume,
+            smartDucking: tplSet.smartDucking,
+            duckingFloorRatio: tplSet.duckingFloorRatio,
+            aspectFit: tplSet.aspectFit,
+            resolution: tplSet.resolution
+          });
 
-        const stem = buildEffectsExportStem({
-          projectName: proj.name,
-          baseVideoName: item.name,
-          templateName: tplSet.templateLabel,
-          durationSeconds: getEffectiveVideoDuration(item),
-          batchIndex: tasks.length + 1,
-          includeProjectName: this.includeProjectNameInExport
-        });
-        const dest = uniqueExportPath(batchFolder, stem, 'mp4', reserved);
-        tasks.push({
-          title: pathStem(dest),
-          item: structuredClone(item),
-          layers: layersClone,
-          subtitleConfig: structuredClone(tplSet.subtitleConfig),
-          originalVolume: tplSet.originalVolume,
-          smartDucking: tplSet.smartDucking,
-          duckingFloorRatio: tplSet.duckingFloorRatio,
-          aspectFit: tplSet.aspectFit,
-          resolution: tplSet.resolution,
-          destination: dest,
-          styleLabel: `多层特效批量 · ${tplSet.name}`,
-          contentSignature
-        });
-        pairIdx++;
+          // Reuse identical on-disk exports only when dedup is OFF and no explicit custom destination
+          if (dedupProfile === 'off' && options.autoSendToStitchSlotID && !hasCustomDirOrBatch) {
+            const reusable = this.findReusableExport(proj, contentSignature);
+            if (reusable) {
+              const pushed = await this.pushExportedPathToStitchSlot(
+                proj,
+                options.autoSendToStitchSlotID,
+                reusable.path,
+                '特效台成品'
+              );
+              if (pushed) {
+                reusedCount += 1;
+                lastReusedPath = reusable.path;
+                pairIdx++;
+                continue;
+              }
+            }
+          }
+
+          const targetDir =
+            createRegionSubfolders && regionSpec
+              ? path.join(batchFolder, sanitizeNameSegment(regionSpec.folderTag, 24, regionSpec.shortTag))
+              : batchFolder;
+
+          const stem = buildEffectsExportStem({
+            projectName: proj.name,
+            baseVideoName: itemForTask.name,
+            templateName: tplSet.templateLabel,
+            effectTag: regionSpec?.shortTag ?? null,
+            durationSeconds: getEffectiveVideoDuration(itemForTask),
+            batchIndex: tasks.length + 1,
+            includeProjectName: this.includeProjectNameInExport
+          });
+          const dest = uniqueExportPath(targetDir, stem, 'mp4', reserved);
+          const styleParts = [
+            hasRegionFission && regionSpec ? `地区裂变 · ${regionSpec.shortTag}` : `多层特效批量 · ${tplSet.name}`,
+            dedupProfile !== 'off' ? dedupProfileShortLabel(dedupProfile) : ''
+          ].filter(Boolean);
+
+          tasks.push({
+            title: pathStem(dest),
+            item: itemForTask,
+            layers: layersClone,
+            subtitleConfig: subCfgForTask,
+            originalVolume: tplSet.originalVolume,
+            smartDucking: tplSet.smartDucking,
+            duckingFloorRatio: tplSet.duckingFloorRatio,
+            aspectFit: tplSet.aspectFit,
+            resolution: tplSet.resolution,
+            destination: dest,
+            styleLabel: styleParts.join(' · '),
+            contentSignature: dedupProfile === 'off' ? contentSignature : undefined,
+            dedupProfile,
+            dedupSeed:
+              dedupProfile !== 'off'
+                ? `${runSalt}|${pairIdx}|${itemForTask.id}|${regionSpec?.shortTag ?? 'base'}`
+                : undefined,
+            regionTag: regionSpec?.shortTag
+          });
+          pairIdx++;
+        }
       }
     }
 
@@ -7119,16 +7567,20 @@ export class StudioController {
       return this.emitState();
     }
 
+    const summaryBase = hasRegionFission
+      ? `多地区裂变批量导出（${fissionRegions.length} 国）`
+      : '多层特效批量导出';
+    const dedupHint = dedupProfile !== 'off' ? ` · ${dedupProfileShortLabel(dedupProfile)}` : '';
     return this.enqueueJob({
       id: makeUUID(),
       projectID: liveProj.id,
       projectName: liveProj.name,
-      title: `多层特效批量套用（${tasks.length} 条${reusedCount > 0 ? `，已复用 ${reusedCount} 条` : ''}）`,
+      title: `${summaryBase}（${tasks.length} 条${reusedCount > 0 ? `，已复用 ${reusedCount} 条` : ''}${dedupHint}）`,
       payload: {
         kind: 'exportEffectsV2Batch',
         tasks,
         folder: batchFolder,
-        summaryLabel: '多层特效批量导出',
+        summaryLabel: summaryBase,
         autoSendToStitchSlotID: options.autoSendToStitchSlotID ?? null
       }
     });
@@ -7140,6 +7592,7 @@ export class StudioController {
 
   refreshMediaLibrary(ensureIfExists = false): StudioStateSnapshot {
     this.scanningMediaLibrary = true;
+    this.diskCache.clear();
     try {
       const root = this.displaySettings.mediaLibraryFolderPath;
       if (
@@ -7356,9 +7809,15 @@ export class StudioController {
       includeProjectNameInExport:
         next.includeProjectNameInExport !== undefined
           ? Boolean(next.includeProjectNameInExport)
-          : Boolean(this.displaySettings.includeProjectNameInExport)
+          : Boolean(this.displaySettings.includeProjectNameInExport),
+      exportConcurrency: normalizeExportConcurrencySetting(
+        next.exportConcurrency !== undefined
+          ? next.exportConcurrency
+          : this.displaySettings.exportConcurrency
+      )
     };
     this.displaySettings = cleaned;
+    this.diskCache.clear();
     this.persistPrefs();
 
     const el = getElectronModule();
@@ -7466,6 +7925,10 @@ export class StudioController {
     this.secrets.set('OpenAI', params.openAIKey);
     this.secrets.set('Magpie', params.magpieKey);
     this.voiceSettings = draft;
+    if (draft.whisper.customPath) {
+      this.diskCache.invalidate(draft.whisper.customPath);
+      this.whisperReadyCache.delete(draft.whisper.customPath);
+    }
     this.persistPrefs();
     this.message = '接口设置已保存。';
     return this.emitState();
@@ -7530,12 +7993,16 @@ export class StudioController {
         signal: ctrl.signal,
         onProgress: (written, expected, source) => {
           this.whisperDownload = { model, written, expected, source };
-          this.emitState();
+          this.queueRunner.reportAuxiliaryProgress(`正在下载 ${model}`);
         }
       })
       .then(() => {
         this.whisperDownload = null;
         this.whisperAbortController = null;
+        const mp = path.join(defaultWhisperModelsFolder(this.storageRoot), model);
+        this.diskCache.invalidate(mp);
+        this.whisperReadyCache.delete(mp);
+        this.queueRunner.reportAuxiliaryProgress('', true);
         this.message = `本机 Whisper 模型下载完成（${meta?.shortName ?? model}）。`;
         this.emitState();
       })
@@ -7543,6 +8010,7 @@ export class StudioController {
         const cancelled = (err as Error)?.name === 'AbortError' || ctrl.signal.aborted;
         this.whisperDownload = null;
         this.whisperAbortController = null;
+        this.queueRunner.reportAuxiliaryProgress('', true);
         if (cancelled) {
           this.message = '已取消 Whisper 模型下载。';
         } else {
@@ -7566,6 +8034,8 @@ export class StudioController {
     }
     const mp = path.join(defaultWhisperModelsFolder(this.storageRoot), model);
     fs.rmSync(mp, { force: true });
+    this.diskCache.invalidate(mp);
+    this.whisperReadyCache.delete(mp);
     this.message = '已删除本机 Whisper 模型文件。';
     return this.emitState();
   }
@@ -7596,6 +8066,85 @@ export class StudioController {
 
   async getTimelineWaveform(filePath: string, bucketCount = 120): Promise<number[]> {
     return await getTimelineAudioWaveformDisk(filePath, bucketCount, this.storageRoot);
+  }
+
+  async getDetailedWaveform(
+    filePath: string,
+    audioStreamIndex: number | null | undefined = null,
+    samplesPerSecond = 20
+  ): Promise<{ peaks: number[]; samplesPerSecond: number; duration: number } | null> {
+    return await getDetailedAudioWaveformDisk(
+      filePath,
+      audioStreamIndex,
+      samplesPerSecond,
+      this.storageRoot
+    );
+  }
+
+  async getVideoFilmstrip(
+    filePath: string,
+    frameCount = 16
+  ): Promise<VideoFilmstripDiskInfo | null> {
+    return await getVideoFilmstripDisk(filePath, frameCount, this.storageRoot);
+  }
+
+  // ==========================================================================
+  // Portable Team Template Bundle (.dramacut-tpl.zip)
+  // ==========================================================================
+
+  exportTemplateBundle(options: TemplateBundleExportOptions): {
+    snapshot: StudioStateSnapshot;
+    result: TemplateBundleExportResult;
+  } {
+    const result = exportTemplateBundleDisk({
+      library: this.library,
+      mediaLibraryRoot: this.displaySettings.mediaLibraryFolderPath,
+      options
+    });
+    const totalTemplates =
+      result.effectsTemplateCount + result.stitchTemplateCount + result.textStylePresetCount;
+    const missingHint =
+      result.missingAssetPaths.length + result.missingFontIds.length > 0
+        ? `（注意：${result.missingAssetPaths.length} 个离线素材、${result.missingFontIds.length} 个缺失字体未打入包内）`
+        : '';
+    this.message = `已导出团队模板包「${path.basename(result.zipPath)}」：含 ${totalTemplates} 个模板/样式、${result.bundledAssetCount} 个素材、${result.bundledFontCount} 个字体（${formatFileSize(result.fileSizeBytes)}）${missingHint}。`;
+    this.issue = '';
+    return { snapshot: this.emitState(), result };
+  }
+
+  inspectTemplateBundle(zipPath: string): TemplateBundleInspectReport {
+    return inspectTemplateBundleDisk(zipPath);
+  }
+
+  importTemplateBundle(options: TemplateBundleImportOptions): {
+    snapshot: StudioStateSnapshot;
+    result: TemplateBundleImportResult;
+  } {
+    if (this.locked) {
+      throw new Error('当前正有任务锁定中，暂无法导入团队模板包。');
+    }
+    const result = importTemplateBundleDisk({
+      library: this.library,
+      mediaLibraryRoot: this.displaySettings.mediaLibraryFolderPath,
+      options
+    });
+    this.persistEffectsPoolMeta();
+    this.diskCache.clear();
+    this.refreshMediaLibrary(false);
+    this.refreshEffectsFonts();
+
+    const importedTotal =
+      result.importedEffectsTemplates +
+      result.importedStitchTemplates +
+      result.importedTextStylePresets;
+    const skippedTotal =
+      result.skippedEffectsTemplates +
+      result.skippedStitchTemplates +
+      result.skippedTextStylePresets;
+    const skipHint = skippedTotal > 0 ? `，跳过同名 ${skippedTotal} 项` : '';
+    this.message = `已导入团队模板包「${result.bundleName}」：导入 ${importedTotal} 项模板/样式${skipHint}，新增 ${result.importedAssets} 个素材（复用 ${result.reusedAssets} 个）、新增 ${result.importedFonts} 个字体（复用 ${result.reusedFonts} 个）。`;
+    this.issue = '';
+    return { snapshot: this.emitState(), result };
   }
 
   async getLocalImageDimensions(
@@ -7705,6 +8254,7 @@ export class StudioController {
       storageRoot: this.storageRoot,
       categories
     });
+    this.diskCache.clear();
     if (res.deletedFiles > 0) {
       const skippedHint = res.skippedFiles > 0 ? `，跳过 ${res.skippedFiles} 个占用中的文件` : '';
       this.message = `已清理缓存 ${formatFileSize(res.freedBytes)}（删除 ${res.deletedFiles} 个文件${skippedHint}）`;
@@ -7751,9 +8301,10 @@ export class StudioController {
     if (!el?.dialog) return null;
     const baseDir = folderPath || this.displaySettings.exportFolderPath;
     fs.mkdirSync(baseDir, { recursive: true });
-    const ext = path.extname(defaultFilename) || '.mp4';
-    const extClean = ext.replace(/^\./, '').toLowerCase() || 'mp4';
-    const rawStem = defaultFilename.endsWith(ext)
+    const isTplZip = defaultFilename.toLowerCase().endsWith('.dramacut-tpl.zip');
+    const ext = isTplZip ? '.dramacut-tpl.zip' : path.extname(defaultFilename) || '.mp4';
+    const extClean = isTplZip ? 'zip' : ext.replace(/^\./, '').toLowerCase() || 'mp4';
+    const rawStem = defaultFilename.toLowerCase().endsWith(ext.toLowerCase())
       ? defaultFilename.slice(0, -ext.length)
       : defaultFilename;
     const finalName = `${sanitizeNameSegment(rawStem, 96, '成片')}${ext}`;
@@ -7761,7 +8312,8 @@ export class StudioController {
       srt: [{ name: 'SRT 字幕文件', extensions: ['srt'] }],
       mp4: [{ name: 'MP4 视频', extensions: ['mp4'] }],
       mov: [{ name: 'MOV 视频', extensions: ['mov'] }],
-      json: [{ name: 'JSON 文件', extensions: ['json'] }]
+      json: [{ name: 'JSON 文件', extensions: ['json'] }],
+      zip: [{ name: '幕剪团队模板包 (.dramacut-tpl.zip)', extensions: ['zip'] }]
     };
     const filters = filterMap[extClean] ?? [
       { name: `${extClean.toUpperCase()} 文件`, extensions: [extClean] }
@@ -7827,6 +8379,7 @@ export class StudioController {
         throw new Error('目标目录不存在。');
       }
       fs.mkdirSync(resolved, { recursive: true });
+      this.diskCache.invalidateWithAncestors(resolved, 2);
     }
     if (!fs.statSync(resolved).isDirectory()) {
       throw new Error('仅支持在文件管理器中直接打开文件夹。');

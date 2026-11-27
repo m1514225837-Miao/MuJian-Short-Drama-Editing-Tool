@@ -342,6 +342,49 @@ export interface SharedStitchPresetItem {
   createdAt: number; // unix ms
 }
 
+export type DedupProfile = 'off' | 'light' | 'medium' | 'strong';
+
+export const DEDUP_PROFILES: Array<{
+  id: DedupProfile;
+  label: string;
+  shortLabel: string;
+  description: string;
+}> = [
+  {
+    id: 'off',
+    label: '关闭去重（原画原声直出）',
+    shortLabel: '关闭',
+    description: '默认档位，仅剥离基础元数据，适合样片核验或无去重需求场景'
+  },
+  {
+    id: 'light',
+    label: '轻度去重（日常爆量推荐）',
+    shortLabel: '轻度',
+    description: '随机微缩放裁剪 + 极微色彩/增益/底噪，人眼几乎无感、画质零劣化'
+  },
+  {
+    id: 'medium',
+    label: '中度去重（高光复用二轮起量）',
+    shortLabel: '中度',
+    description: '叠加 ±1.5% 音画同步微变速、极微变调与锐化，打破视觉/声纹指纹'
+  },
+  {
+    id: 'strong',
+    label: '强力去重（高敏户抗严审）',
+    shortLabel: '强力',
+    description: '叠加隐形微动帧噪点 + 微边框 + EQ 微调，拼接自动切每条独立重编码'
+  }
+];
+
+export interface EffectsRegionFissionOptions {
+  regions: EffectsRegionPreset[];
+  convertBannerCurrency?: boolean;
+  matchRegionMediaTags?: boolean;
+  switchSubtitleLanguage?: boolean;
+  localizeDisclaimerText?: boolean;
+  createRegionSubfolders?: boolean;
+}
+
 export interface StitchWorkspaceState {
   activeTemplateID?: string | null;
   activeTemplateName?: string | null;
@@ -353,6 +396,8 @@ export interface StitchWorkspaceState {
   resolution: ExportResolution;
   normalizeAudio: boolean;
   namingMode: StitchNamingMode;
+  dedupProfile?: DedupProfile;
+  dedupForceReencode?: boolean;
   combinations: StitchCombination[];
 }
 
@@ -764,6 +809,7 @@ export type EffectsLayerOverrideKey =
   | 'bannerSubText'
   | 'bannerWalletStyle'
   | 'bannerTimeLabel'
+  | 'bannerAccentColor'
   | 'maskStyle'
   | 'maskIntensity'
   | 'maskColor'
@@ -916,6 +962,7 @@ export interface SubtitleCue {
   end: number; // timeline seconds
   text: string;
   translation?: string;
+  translations?: Record<string, string>; // multi-language cache carried from montage for region fission
   originalText?: string; // ASR/SRT snapshot for diff & restore
   enabled: boolean; // false = untouched in patchSelected mode
   coverOriginal: boolean; // draw blur/mosaic/solid cover mask during [start, end]
@@ -978,6 +1025,21 @@ export interface EffectsMultiLayerTemplate {
   createdAt: number; // unix ms
 }
 
+export interface EffectsTimelineMarker {
+  id: string;
+  time: number; // timeline seconds
+  label: string;
+  color?: string;
+}
+
+export interface VideoFilmstripInfo {
+  spriteUrl: string;
+  frameCount: number;
+  frameWidth: number;
+  frameHeight: number;
+  duration: number;
+}
+
 export interface EffectsVideoItem {
   id: string;
   name: string;
@@ -994,6 +1056,7 @@ export interface EffectsVideoItem {
   slotSpans?: EffectsSlotSpan[] | null;
   layerOverrides?: Record<string, EffectsLayerOverride> | null;
   subtitleCues?: SubtitleCue[] | null;
+  markers?: EffectsTimelineMarker[] | null;
 }
 
 export interface EffectsOverlayVideoItem {
@@ -1229,21 +1292,8 @@ export type QueuedJobKind =
       aspectFit: StitchAspectFitMode;
       normalizeAudio: boolean;
       includeProjectName?: boolean;
-    }
-  | {
-      kind: 'exportEffectsBatch';
-      tasks: Array<{
-        title: string;
-        item: EffectsVideoItem;
-        overlayItem?: EffectsOverlayVideoItem | null;
-        overlaySettings?: EffectsVideoOverlaySettings | null;
-        config: EffectsTemplateConfig;
-        events: EffectsEvent[];
-        destination: string;
-        styleLabel: string;
-      }>;
-      folder: string;
-      summaryLabel: string;
+      dedupProfile?: DedupProfile;
+      dedupForceReencode?: boolean;
     }
   | {
       kind: 'exportEffectsV2Batch';
@@ -1260,6 +1310,9 @@ export type QueuedJobKind =
         destination: string;
         styleLabel: string;
         contentSignature?: string;
+        dedupProfile?: DedupProfile;
+        dedupSeed?: string;
+        regionTag?: string;
       }>;
       folder: string;
       summaryLabel: string;
@@ -1280,12 +1333,46 @@ export type QueuedJobKind =
       contentSignature?: string;
     };
 
+export type TaskLane = 'ai' | 'render';
+
 export interface QueuedJob {
   id: string;
   projectID: string;
   projectName: string;
   title: string;
   payload: QueuedJobKind;
+  lane?: TaskLane;
+  status?: 'running' | 'stopping' | 'queued';
+}
+
+export interface JobProgressEvent {
+  jobID?: string;
+  lane?: TaskLane;
+  phase: string;
+  activeJobPhase: string;
+  activePhasesByJobID: Record<string, string>;
+  whisperDownload?: WhisperDownloadProgress | null;
+  importPhase?: string;
+}
+
+export type ExportConcurrencySetting = 'auto' | 1 | 2 | 3 | 4;
+export const EXPORT_CONCURRENCY_OPTIONS: Array<{
+  value: ExportConcurrencySetting;
+  label: string;
+}> = [
+  { value: 'auto', label: '自动推荐（按本机芯片与显卡自适应）' },
+  { value: 1, label: '1 路（省电静音 / 低配办公本）' },
+  { value: 2, label: '2 路（均衡 · Win 独显 / 轻薄本推荐）' },
+  { value: 3, label: '3 路（高速 · Mac M 系列推荐）' },
+  { value: 4, label: '4 路（极限满载 · 高配工作站）' }
+];
+
+export interface HardwareConcurrencyInfo {
+  effective: number;
+  recommended: number;
+  encoderLabel: string;
+  cpuCores: number;
+  reason: string;
 }
 
 // ============================================================================
@@ -1387,6 +1474,7 @@ export interface DisplaySettings {
   mediaLibraryFolderPath: string;
   exportResolution: ExportResolution;
   includeProjectNameInExport?: boolean;
+  exportConcurrency?: ExportConcurrencySetting;
 }
 
 export interface ConnectionTestReport {
@@ -1494,6 +1582,101 @@ export interface CacheCleanupResult {
   summary: StorageCacheSummary;
 }
 
+// ============================================================================
+// Portable Team Template Bundle (.dramacut-tpl.zip)
+// ============================================================================
+
+export type TemplateBundleConflictPolicy = 'rename' | 'overwrite' | 'skip';
+
+export interface TemplateBundleAssetEntry {
+  id: string;
+  archivePath: string; // POSIX relative inside zip, e.g. "assets/<sha12>_<name>"
+  originalFileName: string;
+  sha256: string;
+  sizeBytes: number;
+  kind: MediaAssetKind;
+  relFolderHint?: string;
+  tags?: string[];
+  verified?: boolean;
+}
+
+export interface TemplateBundleFontEntry {
+  archivePath: string; // POSIX relative inside zip, e.g. "fonts/<sha12>_<name>"
+  originalFontId: string;
+  fileName: string;
+  displayName?: string;
+  customName?: string;
+  sha256: string;
+  sizeBytes: number;
+}
+
+export interface TemplateBundleManifest {
+  schemaVersion: 1;
+  appName: 'DramaCut Studio';
+  bundleName: string;
+  createdAt: number;
+  sourcePlatform: string;
+  effectsTemplates: EffectsMultiLayerTemplate[];
+  stitchTemplates: CustomStitchTemplate[];
+  textStylePresets: EffectsTextStylePreset[];
+  tagCatalog?: EffectsTagDef[];
+  tagPresets?: Record<string, EffectsTagDefaultPreset>;
+  assets: TemplateBundleAssetEntry[];
+  fonts: TemplateBundleFontEntry[];
+}
+
+export interface TemplateBundleInspectReport {
+  zipPath: string;
+  bundleName: string;
+  createdAt: number;
+  sourcePlatform: string;
+  effectsTemplateNames: string[];
+  stitchTemplateNames: string[];
+  textStylePresetNames: string[];
+  assetCount: number;
+  fontCount: number;
+  totalAssetBytes: number;
+}
+
+export interface TemplateBundleExportOptions {
+  destinationPath: string;
+  bundleName?: string;
+  effectsTemplateIDs?: string[];
+  stitchTemplateIDs?: string[];
+  textStylePresetIDs?: string[];
+}
+
+export interface TemplateBundleExportResult {
+  zipPath: string;
+  effectsTemplateCount: number;
+  stitchTemplateCount: number;
+  textStylePresetCount: number;
+  bundledAssetCount: number;
+  bundledFontCount: number;
+  missingAssetPaths: string[];
+  missingFontIds: string[];
+  fileSizeBytes: number;
+}
+
+export interface TemplateBundleImportOptions {
+  zipPath: string;
+  conflictPolicy: TemplateBundleConflictPolicy;
+}
+
+export interface TemplateBundleImportResult {
+  bundleName: string;
+  importedEffectsTemplates: number;
+  skippedEffectsTemplates: number;
+  importedStitchTemplates: number;
+  skippedStitchTemplates: number;
+  importedTextStylePresets: number;
+  skippedTextStylePresets: number;
+  importedAssets: number;
+  reusedAssets: number;
+  importedFonts: number;
+  reusedFonts: number;
+}
+
 export interface StudioStateSnapshot {
   stateVersion?: number;
   platform: NodeJS.Platform;
@@ -1511,7 +1694,9 @@ export interface StudioStateSnapshot {
   scanningMediaLibrary: boolean;
   taskQueue: QueuedJob[];
   activeJobPhase: string;
+  activePhasesByJobID?: Record<string, string>;
   stopRequested: boolean;
+  recommendedExportConcurrency?: HardwareConcurrencyInfo;
   importingProjectID?: string | null;
   importPhase: string;
   pendingImportConflict?: ImportConflictSession | null;

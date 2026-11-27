@@ -4,6 +4,7 @@ import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
 import type {
   Clip,
+  DedupProfile,
   ExportResolution,
   Source,
   StitchAspectFitMode,
@@ -11,11 +12,27 @@ import type {
   Track
 } from '../shared/types';
 import { resolveExportDimensions } from '../shared/types';
+import {
+  applyDedupQualityJitter,
+  buildDedupAudioFilter,
+  buildDedupBaseVideoFilter,
+  computeDedupTrimWindow,
+  dedupProfileShortLabel,
+  generateDedupRecipe,
+  normalizeDedupProfile,
+  resolveStitchVariantCount,
+  type DedupRecipe
+} from '../shared/dedup-engine';
 import { clipLength } from '../shared/montage-engine';
 import { roundedSliceKey } from '../shared/stitch-combiner';
 import { pathBasename } from '../shared/theme';
 import { createTempWorkDir, matchesFileHash, thumbnailPath } from './disk-and-secrets';
 import { getStorageRoot, resolveBinaryPath } from './paths';
+import {
+  computeSoftwareThreadLimit,
+  isNVENCConcurrencyError,
+  runConcurrentPool
+} from './render-pool';
 
 export const ALLOWED_VIDEO_EXTENSIONS = new Set(['mp4', 'mov', 'm4v', 'webm']);
 const ALPHA_PIXEL_MARKERS = ['argb', 'rgba', 'abgr', 'bgra', 'yuva', 'gbrap', 'ayuv', 'pal8'];
@@ -758,9 +775,16 @@ export async function computeSilenceChunkLength(
 // ============================================================================
 
 let cachedHardwareEncoder: string[] | null | undefined;
+let cachedHardwareEncoderName: string | null | undefined;
+let hwProbeInFlight: Promise<string[] | null> | null = null;
 
 export function invalidateHardwareEncoderCache(): void {
   cachedHardwareEncoder = null;
+  cachedHardwareEncoderName = null;
+}
+
+export function getCachedHardwareEncoderName(): string | null {
+  return cachedHardwareEncoderName ?? null;
 }
 
 async function smokeTestVideoEncoder(videoArgs: string[]): Promise<boolean> {
@@ -797,15 +821,19 @@ export async function getPreferredHardwareVideoArgs(): Promise<string[] | null> 
   if (cachedHardwareEncoder !== undefined) return cachedHardwareEncoder;
   if (process.env.DRAMACUT_DISABLE_HW_ENCODE === '1') {
     cachedHardwareEncoder = null;
+    cachedHardwareEncoderName = null;
     return null;
   }
+  if (hwProbeInFlight) return await hwProbeInFlight;
 
-  let availableEncoders = '';
+  hwProbeInFlight = (async (): Promise<string[] | null> => {
+    let availableEncoders = '';
   try {
     const res = await runTool('ffmpeg', ['-hide_banner', '-encoders'], { timeoutMs: 5000 });
     availableEncoders = res.stdout.toString('utf8');
   } catch {
     cachedHardwareEncoder = null;
+    cachedHardwareEncoderName = null;
     return null;
   }
 
@@ -892,15 +920,22 @@ export async function getPreferredHardwareVideoArgs(): Promise<string[] | null> 
     if (!availableEncoders.includes(cand.name)) continue;
     if (await smokeTestVideoEncoder(cand.args)) {
       cachedHardwareEncoder = cand.args;
+      cachedHardwareEncoderName = cand.name;
       return cachedHardwareEncoder;
     }
   }
 
   cachedHardwareEncoder = null;
+  cachedHardwareEncoderName = null;
   return null;
+  })().finally(() => {
+    hwProbeInFlight = null;
+  });
+
+  return await hwProbeInFlight;
 }
 
-export function softwareVideoArgs(withHighProfile = true): string[] {
+export function softwareVideoArgs(withHighProfile = true, threadLimit?: number): string[] {
   return [
     '-c:v',
     'libx264',
@@ -908,6 +943,7 @@ export function softwareVideoArgs(withHighProfile = true): string[] {
     'veryfast',
     '-crf',
     '20',
+    ...(threadLimit && threadLimit >= 1 ? ['-threads', String(Math.round(threadLimit))] : []),
     ...(withHighProfile ? ['-profile:v', 'high'] : []),
     '-video_track_timescale',
     '30000'
@@ -924,9 +960,20 @@ export async function renderTimeline(params: {
   destination: string;
   resolution: ExportResolution;
   signal?: AbortSignal;
+  softwareThreadLimit?: number;
+  onConcurrencyThrottle?: () => void;
   onProgress?: (fraction: number, label: string) => void;
 }): Promise<void> {
-  const { clips, sources, destination, resolution, signal, onProgress } = params;
+  const {
+    clips,
+    sources,
+    destination,
+    resolution,
+    signal,
+    softwareThreadLimit,
+    onConcurrencyThrottle,
+    onProgress
+  } = params;
   if (clips.length === 0) throw new Error('当前时间线没有片段可导出。');
 
   const sourceMap = new Map(sources.map((s) => [s.id, s]));
@@ -979,7 +1026,7 @@ export async function renderTimeline(params: {
     }
 
     const encodeAll = async (useHardware: boolean) => {
-      const videoArgs = useHardware && hwArgs ? hwArgs : softwareVideoArgs(false);
+      const videoArgs = useHardware && hwArgs ? hwArgs : softwareVideoArgs(false, softwareThreadLimit);
       for (let i = 0; i < clips.length; i++) {
         if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
         const clip = clips[i];
@@ -1068,11 +1115,17 @@ export async function renderTimeline(params: {
     } catch (err) {
       if ((err as Error)?.name === 'AbortError' || signal?.aborted) throw err;
       if (hwArgs) {
+        const nvencConcurrency = isNVENCConcurrencyError(err);
+        if (nvencConcurrency) {
+          onConcurrencyThrottle?.();
+        }
         for (const f of fs.readdirSync(tempDir)) {
           if (f.endsWith('.mp4')) fs.rmSync(path.join(tempDir, f), { force: true });
         }
         await encodeAll(false);
-        invalidateHardwareEncoderCache();
+        if (!nvencConcurrency) {
+          invalidateHardwareEncoderCache();
+        }
       } else {
         throw err;
       }
@@ -1173,14 +1226,37 @@ export async function renderStitchBatch(params: {
   resolution: ExportResolution;
   aspectFit: StitchAspectFitMode;
   normalizeAudio: boolean;
+  concurrency?: number;
+  dedupProfile?: DedupProfile;
+  dedupForceReencode?: boolean;
+  dedupRunSalt?: string;
   signal?: AbortSignal;
   onProgress?: (phase: string) => void;
   onTaskComplete?: (index: number, destination: string) => void | Promise<void>;
 }): Promise<void> {
-  const { tasks, resolution, aspectFit, normalizeAudio, signal, onProgress, onTaskComplete } = params;
+  const {
+    tasks,
+    resolution,
+    aspectFit,
+    normalizeAudio,
+    concurrency = 1,
+    dedupProfile: rawDedupProfile = 'off',
+    dedupForceReencode = false,
+    dedupRunSalt,
+    signal,
+    onProgress,
+    onTaskComplete
+  } = params;
   if (tasks.length === 0) return;
+  const workerLimit = Math.max(1, Math.min(4, Math.floor(concurrency || 1)));
+  const dedupProfile = normalizeDedupProfile(rawDedupProfile);
+  const runSalt = dedupRunSalt || crypto.randomUUID();
+  const useFullComboReencode =
+    dedupProfile !== 'off' && (dedupProfile === 'strong' || dedupForceReencode);
+  const useFastVariants = dedupProfile !== 'off' && !useFullComboReencode;
 
   const uniqueSlices: StitchResolvedSlice[] = [];
+  const sliceUsageCounts: number[] = [];
   const sliceIndexByKey = new Map<string, number>();
   const taskSliceIndices: number[][] = [];
   let firstSlice: StitchResolvedSlice | null = null;
@@ -1203,7 +1279,9 @@ export async function renderStitchBatch(params: {
         idx = uniqueSlices.length;
         sliceIndexByKey.set(key, idx);
         uniqueSlices.push(slice);
+        sliceUsageCounts.push(0);
       }
+      sliceUsageCounts[idx] += 1;
       indices.push(idx);
     }
     taskSliceIndices.push(indices);
@@ -1217,12 +1295,51 @@ export async function renderStitchBatch(params: {
   const blurW = Math.max(64, Math.floor(width / 6 / 2) * 2);
   const blurH = Math.max(64, Math.floor(height / 6 / 2) * 2);
 
-  const buildVideoFilter = () => {
+  const buildVideoFilter = (recipe?: DedupRecipe | null) => {
+    const dedupChain =
+      recipe && recipe.enabled
+        ? buildDedupBaseVideoFilter(recipe, width, height, { includeSpeed: true })
+        : '';
+    const dedupSuffix = dedupChain ? `,${dedupChain}` : '';
     if (aspectFit === '居中黑边') {
-      return `[0:V:0]scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[vout]`;
+      return `[0:V:0]scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p${dedupSuffix},fps=30,format=yuv420p[vout]`;
     }
-    return `[0:V:0]split=2[bg][fg];[bg]scale=${blurW}:${blurH}:force_original_aspect_ratio=increase,crop=${blurW}:${blurH},gblur=sigma=10,scale=${width}:${height},setsar=1[bgb];[fg]scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1[fgs];[bgb][fgs]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30,format=yuv420p[vout]`;
+    return `[0:V:0]split=2[bg][fg];[bg]scale=${blurW}:${blurH}:force_original_aspect_ratio=increase,crop=${blurW}:${blurH},gblur=sigma=10,scale=${width}:${height},setsar=1[bgb];[fg]scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1[fgs];[bgb][fgs]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30,format=yuv420p${dedupSuffix},fps=30,format=yuv420p[vout]`;
   };
+
+  // Build Stage-1 pre-encode job plan:
+  // - off / strong-reencode: 1 normalized chunk per unique slice
+  // - fast-variant (light/medium): K=1..3 random micro-variants per shared slice
+  interface VariantEncodeJob {
+    sliceIdx: number;
+    variantIdx: number;
+    fileName: string;
+    recipe: DedupRecipe | null;
+  }
+  const isSingleSlotBatch = tasks.every((t) => t.slices.length === 1);
+  const variantCountBySlice: number[] = uniqueSlices.map((_, sIdx) => {
+    if (!useFastVariants) return 1;
+    const baseK = resolveStitchVariantCount(dedupProfile, sliceUsageCounts[sIdx], false);
+    // In 1-slot batches, expand variant count up to min(usage, 6) to avoid identical copies
+    if (isSingleSlotBatch && sliceUsageCounts[sIdx] > baseK) {
+      return Math.min(6, sliceUsageCounts[sIdx]);
+    }
+    return baseK;
+  });
+  const variantJobs: VariantEncodeJob[] = [];
+  for (let sIdx = 0; sIdx < uniqueSlices.length; sIdx++) {
+    const vCount = variantCountBySlice[sIdx];
+    for (let vIdx = 0; vIdx < vCount; vIdx++) {
+      variantJobs.push({
+        sliceIdx: sIdx,
+        variantIdx: vIdx,
+        fileName: vCount > 1 ? `u_${sIdx}_v${vIdx}.mp4` : `u_${sIdx}.mp4`,
+        recipe: useFastVariants
+          ? generateDedupRecipe(dedupProfile, `${runSalt}|slice:${sIdx}|v:${vIdx}`)
+          : null
+      });
+    }
+  }
 
   const tempDir = createTempWorkDir('dramacut-stitch-');
   try {
@@ -1240,150 +1357,336 @@ export async function renderStitchBatch(params: {
 
     const gains = new Map<number, number>();
     if (normalizeAudio) {
-      for (let i = 0; i < uniqueSlices.length; i++) {
-        if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
-        gains.set(
-          i,
-          await measureNormalizationGainDB(
-            uniqueSlices[i],
-            resolvedAudioIndices.get(i) ?? null,
-            signal
-          )
-        );
-      }
+      const gainConcurrency = Math.min(4, Math.max(2, workerLimit));
+      let measuredCount = 0;
+      await runConcurrentPool(
+        uniqueSlices,
+        gainConcurrency,
+        async (slice, idx, controls) => {
+          const gain = await measureNormalizationGainDB(
+            slice,
+            resolvedAudioIndices.get(idx) ?? null,
+            controls.signal
+          );
+          gains.set(idx, gain);
+          measuredCount += 1;
+          onProgress?.(`分析片段音量均衡 (${measuredCount}/${uniqueSlices.length})`);
+        },
+        { signal }
+      );
     }
 
-    const encodeUniqueSlices = async (useHardware: boolean) => {
-      const videoArgs = useHardware && hwArgs ? hwArgs : softwareVideoArgs(true);
-      const vf = buildVideoFilter();
-      for (let i = 0; i < uniqueSlices.length; i++) {
-        if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
-        const slice = uniqueSlices[i];
-        onProgress?.(`阶段 1/2 标准化预编码唯一片段 (${i + 1}/${uniqueSlices.length})`);
-        const outSeg = path.join(tempDir, `u_${i}.mp4`);
-        const durStr = slice.duration.toFixed(3);
-        const startStr = slice.start.toFixed(3);
+    const encodeOneVariant = async (
+      job: VariantEncodeJob,
+      baseVideoArgs: string[],
+      workerSignal: AbortSignal
+    ) => {
+      const slice = uniqueSlices[job.sliceIdx];
+      const recipe = job.recipe;
+      const outSeg = path.join(tempDir, job.fileName);
+      const trimmed = recipe
+        ? computeDedupTrimWindow(slice.start, slice.duration, recipe, 30)
+        : { start: slice.start, duration: slice.duration };
+      const speed = recipe?.enabled ? recipe.speedFactor : 1;
+      const effDur = Math.max(0.1, trimmed.duration / speed);
+      const durStr = trimmed.duration.toFixed(3);
+      const effDurStr = effDur.toFixed(3);
+      const startStr = trimmed.start.toFixed(3);
+      const audioIdx = resolvedAudioIndices.get(job.sliceIdx) ?? null;
+      const vf = buildVideoFilter(recipe);
+      const videoArgs = recipe ? applyDedupQualityJitter(baseVideoArgs, recipe) : baseVideoArgs;
 
-        const audioIdx = resolvedAudioIndices.get(i) ?? null;
-        if (!slice.muted && audioIdx != null) {
-          const gainDB = gains.get(i) ?? 0;
-          const normChain = Math.abs(gainDB) >= 0.25 ? `volume=${gainDB.toFixed(2)}dB,` : '';
-          const filterComplex = `${vf};[0:${audioIdx}]${normChain}aresample=48000,asetpts=PTS-STARTPTS,apad,atrim=0:${durStr},asetpts=PTS-STARTPTS[aout]`;
-          await runFFmpeg(
-            [
-              '-y',
-              '-ss',
-              startStr,
-              '-t',
-              durStr,
-              '-i',
-              slice.path,
-              '-filter_complex',
-              filterComplex,
-              '-map',
-              '[vout]',
-              '-map',
-              '[aout]',
-              '-map_metadata',
-              '-1',
-              '-ac',
-              '2',
-              '-ar',
-              '48000',
-              ...videoArgs,
-              '-c:a',
-              'aac',
-              '-b:a',
-              '160k',
-              outSeg
-            ],
-            { signal }
-          );
-        } else {
-          const filterComplex = `${vf};[1:a]aresample=48000,atrim=0:${durStr},asetpts=PTS-STARTPTS[aout]`;
-          await runFFmpeg(
-            [
-              '-y',
-              '-ss',
-              startStr,
-              '-t',
-              durStr,
-              '-i',
-              slice.path,
-              '-f',
-              'lavfi',
-              '-i',
-              'anullsrc=r=48000:cl=stereo',
-              '-filter_complex',
-              filterComplex,
-              '-map',
-              '[vout]',
-              '-map',
-              '[aout]',
-              '-map_metadata',
-              '-1',
-              '-ac',
-              '2',
-              '-ar',
-              '48000',
-              ...videoArgs,
-              '-c:a',
-              'aac',
-              '-b:a',
-              '160k',
-              outSeg
-            ],
-            { signal }
-          );
-        }
+      if (!slice.muted && audioIdx != null) {
+        const gainDB = gains.get(job.sliceIdx) ?? 0;
+        const normChain = Math.abs(gainDB) >= 0.25 ? `volume=${gainDB.toFixed(2)}dB,` : '';
+        const dedupAudio = recipe
+          ? buildDedupAudioFilter(recipe, { sampleRate: 48000, includeSpeed: true })
+          : '';
+        const dedupAudioPrefix = dedupAudio ? `${dedupAudio},` : '';
+        const filterComplex = `${vf};[0:${audioIdx}]${normChain}${dedupAudioPrefix}aresample=48000,asetpts=PTS-STARTPTS,apad,atrim=0:${effDurStr},asetpts=PTS-STARTPTS[aout]`;
+        await runFFmpeg(
+          [
+            '-y',
+            '-ss',
+            startStr,
+            '-t',
+            durStr,
+            '-i',
+            slice.path,
+            '-filter_complex',
+            filterComplex,
+            '-map',
+            '[vout]',
+            '-map',
+            '[aout]',
+            '-map_metadata',
+            '-1',
+            '-ac',
+            '2',
+            '-ar',
+            '48000',
+            ...videoArgs,
+            '-c:a',
+            'aac',
+            '-b:a',
+            '160k',
+            outSeg
+          ],
+          { signal: workerSignal }
+        );
+      } else {
+        const filterComplex = `${vf};[1:a]aresample=48000,atrim=0:${effDurStr},asetpts=PTS-STARTPTS[aout]`;
+        await runFFmpeg(
+          [
+            '-y',
+            '-ss',
+            startStr,
+            '-t',
+            durStr,
+            '-i',
+            slice.path,
+            '-f',
+            'lavfi',
+            '-i',
+            'anullsrc=r=48000:cl=stereo',
+            '-filter_complex',
+            filterComplex,
+            '-map',
+            '[vout]',
+            '-map',
+            '[aout]',
+            '-map_metadata',
+            '-1',
+            '-ac',
+            '2',
+            '-ar',
+            '48000',
+            ...videoArgs,
+            '-c:a',
+            'aac',
+            '-b:a',
+            '160k',
+            outSeg
+          ],
+          { signal: workerSignal }
+        );
       }
     };
 
+    let stage1HitNVENCConcurrency = false;
+    const encodeStage1 = async (useHardware: boolean) => {
+      const swThreadLimit = computeSoftwareThreadLimit(workerLimit);
+      const hwEnabled = useHardware && Boolean(hwArgs);
+      let completed = 0;
+
+      await runConcurrentPool(
+        variantJobs,
+        workerLimit,
+        async (job, _idx, controls) => {
+          const videoArgs = hwEnabled && hwArgs ? hwArgs : softwareVideoArgs(true, swThreadLimit);
+          try {
+            await encodeOneVariant(job, videoArgs, controls.signal);
+          } catch (err) {
+            if ((err as Error)?.name === 'AbortError' || signal?.aborted || controls.signal.aborted) {
+              throw err;
+            }
+            if (hwEnabled && isNVENCConcurrencyError(err)) {
+              stage1HitNVENCConcurrency = true;
+              controls.throttleTo(1);
+              if (useFullComboReencode) {
+                // Stage 2 re-encodes everything anyway, so software fallback for one chunk is safe
+                await encodeOneVariant(job, softwareVideoArgs(true, swThreadLimit), controls.signal);
+              } else {
+                // Stage 2 uses -c copy concat: NEVER mix NVENC + libx264 chunks; wait briefly and retry HW at 1 lane
+                await new Promise((r) => setTimeout(r, 150));
+                if (controls.signal.aborted) throw new DOMException('已取消', 'AbortError');
+                await encodeOneVariant(job, hwArgs!, controls.signal);
+              }
+            } else {
+              throw err;
+            }
+          }
+          completed += 1;
+          const concurrencyHint =
+            controls.getConcurrencyLimit() > 1 ? ` · ${controls.getConcurrencyLimit()}路并行` : '';
+          const variantLabel = useFastVariants
+            ? `去重多变体预编码 (${dedupProfileShortLabel(dedupProfile)})`
+            : '标准化预编码唯一片段';
+          onProgress?.(
+            `阶段 1/2 ${variantLabel} (${completed}/${variantJobs.length}${concurrencyHint})`
+          );
+        },
+        { signal }
+      );
+    };
+
     try {
-      await encodeUniqueSlices(Boolean(hwArgs));
+      await encodeStage1(Boolean(hwArgs));
     } catch (err) {
       if ((err as Error)?.name === 'AbortError' || signal?.aborted) throw err;
       if (hwArgs) {
+        const nvencOnly = stage1HitNVENCConcurrency || isNVENCConcurrencyError(err);
         for (const f of fs.readdirSync(tempDir)) {
           if (f.startsWith('u_') && f.endsWith('.mp4')) fs.rmSync(path.join(tempDir, f), { force: true });
         }
-        await encodeUniqueSlices(false);
-        invalidateHardwareEncoderCache();
+        await encodeStage1(false);
+        if (!nvencOnly) {
+          invalidateHardwareEncoderCache();
+        }
       } else {
         throw err;
       }
     }
 
-    // Stage 2: Lossless stream-copy concat
-    for (let tIdx = 0; tIdx < tasks.length; tIdx++) {
-      if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
-      onProgress?.(`阶段 2/2 无损秒拼输出成片 (${tIdx + 1}/${tasks.length})`);
-      const listPath = path.join(tempDir, `combo_${tIdx}.txt`);
-      const listBody = taskSliceIndices[tIdx].map((u) => `file 'u_${u}.mp4'`).join('\n');
-      fs.writeFileSync(listPath, listBody, 'utf8');
+    // Stage 2:
+    // - off / fast-variant: Lossless stream-copy concat with mixed-radix cross-variant assignment
+    //   (exhausts all K^M variant tuples before repeating)
+    // - strong / forceReencode: Per-combo independent visual + audio dedup re-encode via parallel pool
+    const shapeCursor = new Map<string, number>();
+    const assignedFilesByTask: string[][] = taskSliceIndices.map((indices) => {
+      if (!useFastVariants) {
+        return indices.map((sIdx) => `u_${sIdx}.mp4`);
+      }
+      const shapeKey = indices.join(',');
+      const seq = shapeCursor.get(shapeKey) ?? 0;
+      shapeCursor.set(shapeKey, seq + 1);
+      // Mixed-radix decoding across slots so (v0,v0), (v0,v1), (v1,v0), (v1,v1)... are all explored
+      let rem = seq;
+      return indices.map((sIdx) => {
+        const vCount = variantCountBySlice[sIdx];
+        if (vCount <= 1) return `u_${sIdx}.mp4`;
+        const vIdx = rem % vCount;
+        rem = Math.floor(rem / vCount);
+        return `u_${sIdx}_v${vIdx}.mp4`;
+      });
+    });
 
-      const dest = tasks[tIdx].destination;
-      fs.mkdirSync(path.dirname(dest), { recursive: true });
-      const staging = path.join(path.dirname(dest), `.${crypto.randomUUID()}.mp4`);
-      let moved = false;
-      try {
-        await runFFmpeg(
-          ['-y', '-f', 'concat', '-safe', '1', '-i', listPath, '-c', 'copy', '-movflags', '+faststart', staging],
-          { signal }
-        );
-        fs.renameSync(staging, dest);
-        moved = true;
-      } finally {
-        if (!moved) {
-          try {
-            fs.rmSync(staging, { force: true });
-          } catch {
-            // ignore cleanup error
+    let concatCompleted = 0;
+    const swThreadLimit = computeSoftwareThreadLimit(workerLimit);
+    const stage2Concurrency = useFullComboReencode ? workerLimit : Math.min(2, workerLimit);
+    const activeHwArgs = await getPreferredHardwareVideoArgs();
+
+    await runConcurrentPool(
+      tasks,
+      stage2Concurrency,
+      async (task, tIdx, controls) => {
+        if (signal?.aborted || controls.signal.aborted) {
+          throw new DOMException('已取消', 'AbortError');
+        }
+        const listPath = path.join(tempDir, `combo_${tIdx}.txt`);
+        const listBody = assignedFilesByTask[tIdx].map((fn) => `file '${fn}'`).join('\n');
+        fs.writeFileSync(listPath, listBody, 'utf8');
+
+        const dest = task.destination;
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        const staging = path.join(path.dirname(dest), `.${crypto.randomUUID()}.mp4`);
+        let moved = false;
+        try {
+          if (!useFullComboReencode) {
+            await runFFmpeg(
+              ['-y', '-f', 'concat', '-safe', '1', '-i', listPath, '-c', 'copy', '-movflags', '+faststart', staging],
+              { signal: controls.signal }
+            );
+          } else {
+            const comboRecipe = generateDedupRecipe(dedupProfile, `${runSalt}|combo:${tIdx}`);
+            const rawComboDur = task.slices.reduce((sum, s) => sum + Math.max(0.05, s.duration), 0);
+            const comboTrim = computeDedupTrimWindow(0, rawComboDur, comboRecipe, 30);
+            const trimArgs =
+              comboTrim.start > 0.001 || comboTrim.duration < rawComboDur - 0.001
+                ? ['-ss', comboTrim.start.toFixed(3), '-t', comboTrim.duration.toFixed(3)]
+                : [];
+            const vfDedup = buildDedupBaseVideoFilter(comboRecipe, width, height, {
+              includeSpeed: true
+            });
+            const afDedup = buildDedupAudioFilter(comboRecipe, {
+              sampleRate: 48000,
+              includeSpeed: true
+            });
+            const filterParts: string[] = [
+              `[0:v]${vfDedup ? `${vfDedup},` : ''}fps=30,format=yuv420p[vout]`,
+              `[0:a]${afDedup ? `${afDedup},` : ''}aresample=48000,asetpts=PTS-STARTPTS[aout]`
+            ];
+            const runComboEncode = async (useHw: boolean) => {
+              const baseVArgs =
+                useHw && activeHwArgs ? activeHwArgs : softwareVideoArgs(true, swThreadLimit);
+              const vArgs = applyDedupQualityJitter(baseVArgs, comboRecipe);
+              await runFFmpeg(
+                [
+                  '-y',
+                  '-f',
+                  'concat',
+                  '-safe',
+                  '1',
+                  '-i',
+                  listPath,
+                  ...trimArgs,
+                  '-filter_complex',
+                  filterParts.join(';'),
+                  '-map',
+                  '[vout]',
+                  '-map',
+                  '[aout]',
+                  '-map_metadata',
+                  '-1',
+                  ...vArgs,
+                  '-c:a',
+                  'aac',
+                  '-b:a',
+                  '160k',
+                  '-ac',
+                  '2',
+                  '-ar',
+                  '48000',
+                  '-movflags',
+                  '+faststart',
+                  staging
+                ],
+                { signal: controls.signal }
+              );
+            };
+            try {
+              await runComboEncode(Boolean(activeHwArgs));
+            } catch (err) {
+              if ((err as Error)?.name === 'AbortError' || signal?.aborted || controls.signal.aborted) {
+                throw err;
+              }
+              fs.rmSync(staging, { force: true });
+              if (activeHwArgs) {
+                const nvencConcurrency = isNVENCConcurrencyError(err);
+                if (nvencConcurrency) {
+                  controls.throttleTo(1);
+                }
+                await runComboEncode(false);
+                if (!nvencConcurrency) {
+                  invalidateHardwareEncoderCache();
+                }
+              } else {
+                throw err;
+              }
+            }
+          }
+          fs.renameSync(staging, dest);
+          moved = true;
+        } finally {
+          if (!moved) {
+            try {
+              fs.rmSync(staging, { force: true });
+            } catch {
+              // ignore cleanup error
+            }
           }
         }
-      }
-      await onTaskComplete?.(tIdx, dest);
-    }
+        concatCompleted += 1;
+        const stageLabel = useFullComboReencode
+          ? `阶段 2/2 强去重独立重编 (${dedupProfileShortLabel(dedupProfile)})`
+          : useFastVariants
+            ? `阶段 2/2 极速去重秒拼 (${dedupProfileShortLabel(dedupProfile)})`
+            : '阶段 2/2 无损秒拼输出成片';
+        onProgress?.(`${stageLabel} (${concatCompleted}/${tasks.length})`);
+        await onTaskComplete?.(tIdx, dest);
+      },
+      { signal }
+    );
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }

@@ -609,3 +609,297 @@ export async function getTimelineAudioWaveform(
   inFlightWaveforms.set(dedupKey, task);
   return await task;
 }
+
+export interface DetailedWaveformResult {
+  peaks: number[];
+  samplesPerSecond: number;
+  duration: number;
+}
+
+const inFlightDetailedWaveforms = new Map<string, Promise<DetailedWaveformResult | null>>();
+
+/**
+ * Extracts high-resolution time-aligned normalized [0..1] amplitude peaks (default 20Hz = 50ms/bucket)
+ * for precision trim scrubbing & zooming, with disk caching and optional audio stream selection.
+ */
+export async function getDetailedAudioWaveform(
+  filePath: string,
+  audioStreamIndex: number | null | undefined = null,
+  samplesPerSecondRaw = 20,
+  storageRoot = getStorageRoot()
+): Promise<DetailedWaveformResult | null> {
+  if (!filePath || !fs.existsSync(filePath)) return null;
+  const samplesPerSecond = Math.max(
+    4,
+    Math.min(40, Math.round(Number.isFinite(samplesPerSecondRaw) ? samplesPerSecondRaw : 20))
+  );
+  const trackTag =
+    audioStreamIndex != null && Number.isInteger(audioStreamIndex) && audioStreamIndex >= 0
+      ? `s${audioStreamIndex}`
+      : 'def';
+
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(filePath);
+    if (!stat.isFile()) return null;
+  } catch {
+    return null;
+  }
+
+  const realPath = safeRealpath(filePath);
+  const fingerprint = `${stat.size}-${Math.floor(stat.mtimeMs)}`;
+  const keyHash = hashKeyForAsset(realPath, `${fingerprint}|wf-hd|${samplesPerSecond}|${trackTag}`);
+  const cacheDir = cacheDirForStorage(storageRoot);
+  const cacheFile = path.join(cacheDir, `wf-hd-${keyHash}.json`);
+
+  if (fs.existsSync(cacheFile)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(cacheFile, 'utf8')) as {
+        fingerprint?: string;
+        peaks?: number[];
+        samplesPerSecond?: number;
+        duration?: number;
+      };
+      if (
+        parsed.fingerprint === fingerprint &&
+        Array.isArray(parsed.peaks) &&
+        typeof parsed.samplesPerSecond === 'number' &&
+        typeof parsed.duration === 'number'
+      ) {
+        return {
+          peaks: parsed.peaks,
+          samplesPerSecond: parsed.samplesPerSecond,
+          duration: parsed.duration
+        };
+      }
+    } catch {
+      // regenerate
+    }
+  }
+
+  const dedupKey = `${storageRoot}::wf-hd::${keyHash}`;
+  const existing = inFlightDetailedWaveforms.get(dedupKey);
+  if (existing) return await existing;
+
+  const task = withConcurrencySlot(async (): Promise<DetailedWaveformResult | null> => {
+    const decodeSampleRate = 1000;
+    const baseArgs = (mapTrack: boolean): string[] => {
+      const args = ['-i', realPath, '-vn', '-t', '3600'];
+      if (mapTrack && audioStreamIndex != null && Number.isInteger(audioStreamIndex) && audioStreamIndex >= 0) {
+        args.push('-map', `0:${audioStreamIndex}`);
+      }
+      args.push('-ac', '1', '-ar', String(decodeSampleRate), '-f', 's16le', 'pipe:1');
+      return args;
+    };
+
+    let res = await runFFmpegQuiet(baseArgs(true));
+    if ((!res.ok || res.stdout.length < 16) && audioStreamIndex != null) {
+      res = await runFFmpegQuiet(baseArgs(false));
+    }
+
+    const buf = res.stdout;
+    const totalSamples = Math.floor(buf.length / 2);
+    if (!res.ok || totalSamples < 8) {
+      return null;
+    }
+
+    const decodedDuration = totalSamples / decodeSampleRate;
+    const maxBuckets = 24000;
+    const effectiveRate =
+      decodedDuration * samplesPerSecond > maxBuckets
+        ? maxBuckets / decodedDuration
+        : samplesPerSecond;
+    const bucketCount = Math.max(16, Math.min(maxBuckets, Math.ceil(decodedDuration * effectiveRate)));
+    const samplesPerBucket = decodeSampleRate / effectiveRate;
+
+    const rawPeaks: number[] = [];
+    let maxPeak = 1;
+    for (let b = 0; b < bucketCount; b++) {
+      const start = Math.floor(b * samplesPerBucket);
+      const end = Math.max(start + 1, Math.min(totalSamples, Math.floor((b + 1) * samplesPerBucket)));
+      if (start >= totalSamples) break;
+      let peak = 0;
+      for (let s = start; s < end; s++) {
+        const val = Math.abs(buf.readInt16LE(s * 2));
+        if (val > peak) peak = val;
+      }
+      rawPeaks.push(peak);
+      if (peak > maxPeak) maxPeak = peak;
+    }
+
+    const peaks = rawPeaks.map((p) =>
+      Number(Math.max(0.03, Math.min(1, maxPeak > 0 ? p / maxPeak : 0)).toFixed(2))
+    );
+    const result: DetailedWaveformResult = {
+      peaks,
+      samplesPerSecond: Number(effectiveRate.toFixed(4)),
+      duration: Number(decodedDuration.toFixed(3))
+    };
+
+    try {
+      fs.mkdirSync(cacheDir, { recursive: true });
+      const tmpWf = `${cacheFile}.${crypto.randomUUID()}.tmp`;
+      fs.writeFileSync(tmpWf, JSON.stringify({ fingerprint, ...result }), 'utf8');
+      fs.renameSync(tmpWf, cacheFile);
+    } catch {
+      // ignore cache write error
+    }
+    return result;
+  }).finally(() => {
+    inFlightDetailedWaveforms.delete(dedupKey);
+  });
+
+  inFlightDetailedWaveforms.set(dedupKey, task);
+  return await task;
+}
+
+export interface VideoFilmstripDiskInfo {
+  spritePath: string;
+  frameCount: number;
+  frameWidth: number;
+  frameHeight: number;
+  duration: number;
+}
+
+const inFlightFilmstrips = new Map<string, Promise<VideoFilmstripDiskInfo | null>>();
+
+/**
+ * Generates and caches a single horizontal JPEG filmstrip sprite (`frameCount` x 1)
+ * for timeline main-track visual thumbnails.
+ */
+export async function getVideoFilmstrip(
+  filePath: string,
+  frameCountRaw = 16,
+  storageRoot = getStorageRoot()
+): Promise<VideoFilmstripDiskInfo | null> {
+  if (!filePath || !fs.existsSync(filePath)) return null;
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(filePath);
+    if (!stat.isFile()) return null;
+  } catch {
+    return null;
+  }
+
+  const frameCount = Math.max(4, Math.min(32, Math.round(Number(frameCountRaw) || 16)));
+  const frameWidth = 64;
+  const frameHeight = 96;
+  const realPath = safeRealpath(filePath);
+  const fingerprint = `${stat.size}-${Math.floor(stat.mtimeMs)}`;
+  const keyHash = hashKeyForAsset(realPath, `${fingerprint}|filmstrip|${frameCount}|${frameWidth}x${frameHeight}`);
+  const cacheDir = cacheDirForStorage(storageRoot);
+  const spritePath = path.join(cacheDir, `filmstrip-${keyHash}.jpg`);
+  const metaPath = path.join(cacheDir, `filmstrip-${keyHash}.json`);
+
+  if (fs.existsSync(spritePath) && fs.existsSync(metaPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as {
+        fingerprint?: string;
+        frameCount?: number;
+        frameWidth?: number;
+        frameHeight?: number;
+        duration?: number;
+      };
+      if (
+        parsed.fingerprint === fingerprint &&
+        typeof parsed.duration === 'number' &&
+        parsed.duration > 0 &&
+        fs.statSync(spritePath).size > 0
+      ) {
+        return {
+          spritePath,
+          frameCount: parsed.frameCount ?? frameCount,
+          frameWidth: parsed.frameWidth ?? frameWidth,
+          frameHeight: parsed.frameHeight ?? frameHeight,
+          duration: parsed.duration
+        };
+      }
+    } catch {
+      // regenerate
+    }
+  }
+
+  const dedupKey = `${storageRoot}::filmstrip::${keyHash}`;
+  const existing = inFlightFilmstrips.get(dedupKey);
+  if (existing) return await existing;
+
+  const task = withConcurrencySlot(async (): Promise<VideoFilmstripDiskInfo | null> => {
+    let duration = 0;
+    try {
+      const { signal: probeSignal, cleanup: cleanupProbe } = createTimedShutdownSignal(12_000);
+      try {
+        const probe = await probeFileJSON(realPath, probeSignal);
+        const vStream = probe.streams?.find((s) => s.codec_type === 'video');
+        if (!vStream) return null;
+        duration = Math.max(
+          0.1,
+          Number(probe.format?.duration ?? vStream.duration ?? 0) || 0
+        );
+      } finally {
+        cleanupProbe();
+      }
+    } catch {
+      return null;
+    }
+
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const tmpPath = `${spritePath}.${crypto.randomUUID()}.tmp.jpg`;
+    const fps = Math.max(0.02, frameCount / Math.max(0.2, duration));
+    const vf = `fps=${fps.toFixed(5)},scale=${frameWidth}:${frameHeight}:force_original_aspect_ratio=increase,crop=${frameWidth}:${frameHeight},tile=${frameCount}x1`;
+
+    // Full decode with low thread count avoids sparse-GOP `-skip_frame nokey` black trailing tiles
+    const res = await runFFmpegQuiet(
+      [
+        '-threads',
+        '2',
+        '-i',
+        realPath,
+        '-map',
+        '0:V:0',
+        '-vf',
+        vf,
+        '-frames:v',
+        '1',
+        '-q:v',
+        '6',
+        '-f',
+        'image2',
+        tmpPath
+      ],
+      30_000
+    );
+    let ok = false;
+    if (res.ok && fs.existsSync(tmpPath) && fs.statSync(tmpPath).size > 0) {
+      fs.renameSync(tmpPath, spritePath);
+      ok = true;
+    } else {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore cleanup
+      }
+    }
+    if (!ok) return null;
+
+    const info: VideoFilmstripDiskInfo = {
+      spritePath,
+      frameCount,
+      frameWidth,
+      frameHeight,
+      duration: Number(duration.toFixed(3))
+    };
+    try {
+      const tmpMeta = `${metaPath}.${crypto.randomUUID()}.tmp`;
+      fs.writeFileSync(tmpMeta, JSON.stringify({ fingerprint, ...info }), 'utf8');
+      fs.renameSync(tmpMeta, metaPath);
+    } catch {
+      // non-fatal
+    }
+    return info;
+  }).finally(() => {
+    inFlightFilmstrips.delete(dedupKey);
+  });
+
+  inFlightFilmstrips.set(dedupKey, task);
+  return await task;
+}

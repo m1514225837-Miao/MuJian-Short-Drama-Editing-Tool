@@ -236,7 +236,7 @@ export const EffectsSubtitleLeftPanel: React.FC<EffectsSubtitleLeftPanelProps> =
             }
           >
             <Plus size={11} />
-            {cfg.workMode === 'patchSelected' ? '+ 遮盖改字' : '+ 加一句'}
+            {cfg.workMode === 'patchSelected' ? '遮盖改字' : '加一句'}
           </button>
         </div>
 

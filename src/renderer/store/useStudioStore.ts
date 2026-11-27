@@ -3,6 +3,7 @@ import type {
   Clip,
   EffectsLayer,
   ExportRecord,
+  JobProgressEvent,
   Project,
   StudioStateSnapshot,
   WorkspaceModule
@@ -86,6 +87,7 @@ export type EffectsModalKind =
 
 export interface StudioUIState {
   snapshot: StudioStateSnapshot | null;
+  liveJobProgress: JobProgressEvent | null;
   activeModule: WorkspaceModule;
   systemPrefersDark: boolean;
 
@@ -128,6 +130,7 @@ export interface StudioUIState {
 
   // Actions
   setSnapshot: (snapshot: StudioStateSnapshot) => void;
+  setLiveJobProgress: (progress: JobProgressEvent | null) => void;
   setActiveModule: (module: WorkspaceModule) => void;
   setSystemPrefersDark: (isDark: boolean) => void;
 
@@ -188,6 +191,7 @@ export function getCheckedSourceIDs(project: Project | null, checkedMap: Record<
 
 export const useStudioStore = create<StudioUIState>((set) => ({
   snapshot: null,
+  liveJobProgress: null,
   activeModule: 'montage',
   systemPrefersDark:
     typeof window !== 'undefined' && window.matchMedia
@@ -458,6 +462,19 @@ export const useStudioStore = create<StudioUIState>((set) => ({
 
       return {
         snapshot,
+        liveJobProgress:
+          snapshot.taskQueue.length === 0 && !snapshot.whisperDownload && !snapshot.importPhase
+            ? null
+            : state.liveJobProgress
+              ? {
+                  ...state.liveJobProgress,
+                  activeJobPhase: snapshot.activeJobPhase,
+                  activePhasesByJobID:
+                    snapshot.activePhasesByJobID ?? state.liveJobProgress.activePhasesByJobID,
+                  whisperDownload: snapshot.whisperDownload,
+                  importPhase: snapshot.importPhase
+                }
+              : null,
         focusSourceID: nextFocus,
         checkedSourceMap: nextCheckedSourceMap,
         activeTimelineClipID: nextClipID,
@@ -493,6 +510,7 @@ export const useStudioStore = create<StudioUIState>((set) => ({
       };
     }),
 
+  setLiveJobProgress: (liveJobProgress) => set({ liveJobProgress }),
   setActiveModule: (activeModule) => set({ activeModule }),
   setSystemPrefersDark: (systemPrefersDark) => set({ systemPrefersDark }),
 
@@ -623,7 +641,19 @@ export const useStudioStore = create<StudioUIState>((set) => ({
   setShowAnalysisModal: (showAnalysisModal) => set({ showAnalysisModal }),
   setShowBatchExportModal: (showBatchExportModal) => set({ showBatchExportModal }),
   setShowQueuePopover: (showQueuePopover) => set({ showQueuePopover }),
-  setTrimTarget: (trimTarget) => set({ trimTarget }),
+  setTrimTarget: (trimTarget) =>
+    set((state) => {
+      if (!trimTarget) return { trimTarget: null };
+      return {
+        trimTarget,
+        montagePlayback: state.montagePlayback.isPlaying
+          ? { ...state.montagePlayback, isPlaying: false }
+          : state.montagePlayback,
+        stitchPlayback: state.stitchPlayback.isPlaying
+          ? { ...state.stitchPlayback, isPlaying: false }
+          : state.stitchPlayback
+      };
+    }),
   setEditEpisodeSourceID: (editEpisodeSourceID) => set({ editEpisodeSourceID }),
   setExportPlayerRecord: (exportPlayerRecord) => set({ exportPlayerRecord }),
 

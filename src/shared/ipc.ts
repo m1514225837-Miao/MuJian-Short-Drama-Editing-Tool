@@ -6,6 +6,7 @@ import type {
   Clip,
   ConnectionTestReport,
   CutStyle,
+  DedupProfile,
   DisplaySettings,
   EffectsAnchorPreset,
   EffectsEvent,
@@ -16,6 +17,7 @@ import type {
   EffectsMaskStyle,
   EffectsMode,
   EffectsOverlayVideoItem,
+  EffectsRegionFissionOptions,
   EffectsRegionPreset,
   EffectsSFXSlot,
   EffectsSoundPack,
@@ -30,6 +32,7 @@ import type {
   ExportRecord,
   ExportResolution,
   ImportConflictSession,
+  JobProgressEvent,
   LocalMediaFile,
   MediaAssetThumbMeta,
   MediaImportFileOperation,
@@ -49,9 +52,21 @@ import type {
   SubtitleCue,
   SubtitleDisplayMode,
   SubtitleWorkMode,
+  TemplateBundleExportOptions,
+  TemplateBundleExportResult,
+  TemplateBundleImportOptions,
+  TemplateBundleImportResult,
+  TemplateBundleInspectReport,
+  VideoFilmstripInfo,
   VoiceSettings,
   WhisperModel
 } from './types';
+
+export interface DetailedAudioWaveform {
+  peaks: number[];
+  samplesPerSecond: number;
+  duration: number;
+}
 
 export interface DramaCutAPI {
   getState: () => Promise<StudioStateSnapshot>;
@@ -59,6 +74,15 @@ export interface DramaCutAPI {
   getMediaAssetThumbMeta: (filePath: string) => Promise<MediaAssetThumbMeta | null>;
   getMediaAssetThumbMetaBatch: (filePaths: string[]) => Promise<Record<string, MediaAssetThumbMeta>>;
   getTimelineWaveform: (filePath: string, bucketCount?: number) => Promise<number[]>;
+  getDetailedWaveform: (
+    filePath: string,
+    audioStreamIndex?: number | null,
+    samplesPerSecond?: number
+  ) => Promise<DetailedAudioWaveform | null>;
+  getVideoFilmstrip: (
+    filePath: string,
+    frameCount?: number
+  ) => Promise<VideoFilmstripInfo | null>;
   getLocalImageDimensions: (filePath: string) => Promise<{ width: number; height: number } | null>;
   probeAudioDuration: (filePath: string) => Promise<number>;
   resolvePlayableOverlayProxy: (filePath: string, hasAlphaHint?: boolean) => Promise<string>;
@@ -221,6 +245,8 @@ export interface DramaCutAPI {
       resolution: ExportResolution;
       normalizeAudio: boolean;
       namingMode: StitchNamingMode;
+      dedupProfile: DedupProfile;
+      dedupForceReencode: boolean;
     }>,
     regenerate?: boolean
   ) => Promise<StudioStateSnapshot>;
@@ -284,19 +310,6 @@ export interface DramaCutAPI {
   saveEffectsUserPreset: (name: string) => Promise<StudioStateSnapshot>;
   applyEffectsUserPreset: (presetID: string) => Promise<StudioStateSnapshot>;
   deleteEffectsUserPreset: (presetID: string) => Promise<StudioStateSnapshot>;
-  exportEffectsSingle: (customDestination?: string | null) => Promise<StudioStateSnapshot>;
-  enqueueEffectsMultiVideoBatch: (itemIDs: string[]) => Promise<StudioStateSnapshot>;
-  enqueueEffectsOverlayBatch: (
-    baseIDs: string[],
-    overlayIDs: string[],
-    strategy: EffectsVideoOverlaySettings['batchStrategy'],
-    shuffleSeed: string
-  ) => Promise<StudioStateSnapshot>;
-  enqueueEffectsRegionFission: (
-    itemID: string,
-    regions: EffectsRegionPreset[],
-    convertAmounts: boolean
-  ) => Promise<StudioStateSnapshot>;
 
   // Effects 2.0 Multi-Layer, Tags, Mask & Timeline Cuts
   addEffectsLayerFromMediaFile: (
@@ -369,6 +382,12 @@ export interface DramaCutAPI {
   ) => Promise<StudioStateSnapshot>;
   splitEffectsLayerAt: (layerID: string, timelineTime: number) => Promise<StudioStateSnapshot>;
   deleteEffectsLayer: (layerID: string) => Promise<StudioStateSnapshot>;
+  batchUpdateEffectsLayers: (
+    updates: Array<{ layerID: string; patch: EffectsLayerOverride }>,
+    videoItemID?: string | null,
+    actionLabel?: string
+  ) => Promise<StudioStateSnapshot>;
+  batchDeleteEffectsLayers: (layerIDs: string[]) => Promise<StudioStateSnapshot>;
   updateEffectsTrack: (
     trackID: string,
     patch: { visible?: boolean; locked?: boolean }
@@ -387,7 +406,8 @@ export interface DramaCutAPI {
   splitEffectsVideoAt: (itemID: string, timelineTime: number) => Promise<StudioStateSnapshot>;
   deleteEffectsVideoSegment: (
     itemID: string,
-    segmentIndex: number
+    segmentIndex: number,
+    rippleSync?: boolean
   ) => Promise<StudioStateSnapshot>;
   toggleEffectsVideoSegmentMute: (
     itemID: string,
@@ -397,14 +417,26 @@ export interface DramaCutAPI {
     itemID: string,
     segmentIndex: number,
     start: number,
-    end: number
+    end: number,
+    rippleSync?: boolean
   ) => Promise<StudioStateSnapshot>;
   setEffectsVideoSegmentSpeed: (
     itemID: string,
     segmentIndex: number,
-    playbackRate: number
+    playbackRate: number,
+    rippleSync?: boolean
   ) => Promise<StudioStateSnapshot>;
   resetEffectsVideoCuts: (itemID: string) => Promise<StudioStateSnapshot>;
+  addEffectsMarker: (
+    itemID: string,
+    options: { time: number; label?: string; color?: string }
+  ) => Promise<StudioStateSnapshot>;
+  updateEffectsMarker: (
+    itemID: string,
+    markerID: string,
+    patch: { time?: number; label?: string; color?: string }
+  ) => Promise<StudioStateSnapshot>;
+  deleteEffectsMarker: (itemID: string, markerID: string) => Promise<StudioStateSnapshot>;
   updateEffectsSubtitleConfig: (
     patch: Partial<EffectsSubtitleConfig>
   ) => Promise<StudioStateSnapshot>;
@@ -482,6 +514,13 @@ export interface DramaCutAPI {
   saveEffectsMultiLayerTemplate: (name: string) => Promise<StudioStateSnapshot>;
   applyEffectsMultiLayerTemplate: (templateID: string) => Promise<StudioStateSnapshot>;
   deleteEffectsMultiLayerTemplate: (templateID: string) => Promise<StudioStateSnapshot>;
+  exportTemplateBundle: (
+    options: TemplateBundleExportOptions
+  ) => Promise<{ snapshot: StudioStateSnapshot; result: TemplateBundleExportResult }>;
+  inspectTemplateBundle: (zipPath: string) => Promise<TemplateBundleInspectReport>;
+  importTemplateBundle: (
+    options: TemplateBundleImportOptions
+  ) => Promise<{ snapshot: StudioStateSnapshot; result: TemplateBundleImportResult }>;
   refreshEffectsFonts: () => Promise<StudioStateSnapshot>;
   importEffectsFonts: (paths: string[]) => Promise<{
     snapshot: StudioStateSnapshot;
@@ -502,6 +541,7 @@ export interface DramaCutAPI {
   exportEffectsV2Single: (options?: {
     customDestination?: string | null;
     autoSendToStitchSlotID?: string | null;
+    dedupProfile?: DedupProfile;
   }) => Promise<StudioStateSnapshot>;
   enqueueEffectsV2Batch: (options: {
     itemIDs: string[];
@@ -510,6 +550,8 @@ export interface DramaCutAPI {
     tagRotationByLayerID?: Record<string, string>;
     customParentDir?: string | null;
     batchName?: string | null;
+    dedupProfile?: DedupProfile;
+    regionFission?: EffectsRegionFissionOptions | null;
   }) => Promise<StudioStateSnapshot>;
   undoEffects: () => Promise<StudioStateSnapshot>;
   redoEffects: () => Promise<StudioStateSnapshot>;
@@ -580,31 +622,8 @@ export interface DramaCutAPI {
   // Events & Dropped File Utility
   getPathForDroppedFile: (file: File) => string;
   onStateUpdated: (listener: (state: StudioStateSnapshot) => void) => () => void;
+  onJobProgress: (listener: (progress: JobProgressEvent) => void) => () => void;
   onMenuCommand: (listener: (command: 'open-settings' | 'undo' | 'redo') => void) => () => void;
-  onRenderEffectsFramesRequest: (
-    listener: (req: {
-      requestId: string;
-      width: number;
-      height: number;
-      fps: number;
-      totalFrames: number;
-      config: EffectsTemplateConfig;
-      events: EffectsEvent[];
-      customIconDataURL?: string | null;
-    }) => void
-  ) => () => void;
-  sendRenderedEffectsFrameChunk: (
-    requestId: string,
-    chunkRGBA: Uint8Array,
-    done: boolean
-  ) => void;
-  pushRenderedEffectsFrameChunk: (
-    requestId: string,
-    chunkRGBA: Uint8Array,
-    done: boolean,
-    failed?: boolean
-  ) => Promise<{ ok: boolean; cancelled: boolean }>;
-  onCancelEffectsFramesRequest: (listener: (requestId: string) => void) => () => void;
   onRenderEffectsLayerPNGRequest: (
     listener: (req: {
       requestId: string;

@@ -29,6 +29,47 @@ import {
 import { projectDuration } from '@shared/montage-engine';
 import { runStudioAction, useStudioStore } from '../store/useStudioStore';
 
+function formatTokenCount(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return '0';
+  if (tokens >= 999_950) return `${(tokens / 1_000_000).toFixed(2)}M`;
+  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}K`;
+  return String(Math.round(tokens));
+}
+
+function formatUSDCompact(usd: number): string {
+  if (!Number.isFinite(usd) || usd <= 0) return '$0.000';
+  if (usd < 0.0005) return '<$0.001';
+  return `$${usd.toFixed(3)}`;
+}
+
+function summarizeProjectAIUsage(proj: Project): {
+  voiceCost: number;
+  aiCost: number;
+  totalCost: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+} {
+  let voiceCost = 0;
+  let aiCost = 0;
+  let inputTokens = 0;
+  let outputTokens = 0;
+  for (const s of proj.sources) {
+    voiceCost += Number.isFinite(s.voiceCost) ? s.voiceCost : 0;
+    aiCost += Number.isFinite(s.aiCost) ? s.aiCost : 0;
+    inputTokens += Number.isFinite(s.inputTokens) ? s.inputTokens : 0;
+    outputTokens += Number.isFinite(s.outputTokens) ? s.outputTokens : 0;
+  }
+  return {
+    voiceCost,
+    aiCost,
+    totalCost: voiceCost + aiCost,
+    inputTokens,
+    outputTokens,
+    totalTokens: inputTokens + outputTokens
+  };
+}
+
 function moduleBadgeColors(mod: ExportModuleKind): { bg: string; color: string } {
   if (mod === 'effects') {
     return { bg: 'rgba(168, 85, 247, 0.16)', color: '#C084FC' };
@@ -76,6 +117,17 @@ export const MyProjectsView: React.FC = () => {
     });
   }, [projects, filter, search, queue]);
 
+  const allProjectsAIUsage = useMemo(() => {
+    let totalCost = 0;
+    let totalTokens = 0;
+    for (const p of projects) {
+      const u = summarizeProjectAIUsage(p);
+      totalCost += u.totalCost;
+      totalTokens += u.totalTokens;
+    }
+    return { totalCost, totalTokens };
+  }, [projects]);
+
   if (!snapshot) return null;
 
   return (
@@ -106,6 +158,24 @@ export const MyProjectsView: React.FC = () => {
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          {(allProjectsAIUsage.totalCost > 0 || allProjectsAIUsage.totalTokens > 0) && (
+            <span
+              className="dc-badge mono"
+              title={`全部 ${projects.length} 个项目累计消耗：$${allProjectsAIUsage.totalCost.toFixed(4)}（约 ¥${(allProjectsAIUsage.totalCost * 7.2).toFixed(2)}），共 ${allProjectsAIUsage.totalTokens.toLocaleString()} tokens`}
+              style={{
+                background: 'color-mix(in srgb, var(--accent) 12%, transparent)',
+                color: 'var(--text-secondary)',
+                fontSize: 11,
+                padding: '3px 8px'
+              }}
+            >
+              累计 AI：{formatUSDCompact(allProjectsAIUsage.totalCost)}（约 ¥
+              {(allProjectsAIUsage.totalCost * 7.2).toFixed(2)}）
+              {allProjectsAIUsage.totalTokens > 0
+                ? ` · ${formatTokenCount(allProjectsAIUsage.totalTokens)} tok`
+                : ''}
+            </span>
+          )}
           <div style={{ position: 'relative', width: 220 }}>
             <Search size={13} style={{ position: 'absolute', left: 9, top: 8, color: 'var(--text-tertiary)' }} />
             <input
@@ -133,6 +203,7 @@ export const MyProjectsView: React.FC = () => {
           const idx = projects.findIndex((p) => p.id === proj.id);
           const isCurrent = idx === snapshot.library.current;
           const totalHighlights = proj.sources.reduce((sum, s) => sum + (s.highlights?.length ?? 0), 0);
+          const aiUsage = summarizeProjectAIUsage(proj);
 
           return (
             <div
@@ -236,11 +307,27 @@ export const MyProjectsView: React.FC = () => {
                 </div>
               </div>
 
-              <div style={{ fontSize: 12, color: 'var(--text-secondary)', display: 'flex', gap: 14, flexWrap: 'wrap' }}>
+              <div style={{ fontSize: 12, color: 'var(--text-secondary)', display: 'flex', gap: 14, flexWrap: 'wrap', alignItems: 'center' }}>
                 <span>{proj.sources.length} 集原片</span>
                 <span>{totalHighlights} 条高光</span>
                 <span>时间线 {proj.clips.length} 段（{clock(projectDuration(proj.clips))}）</span>
                 <span>已导出 {proj.exports.length} 条成品</span>
+                {(aiUsage.totalCost > 0 || aiUsage.totalTokens > 0) && (
+                  <span
+                    className="mono"
+                    style={{
+                      fontSize: 11.5,
+                      color: 'var(--accent)',
+                      padding: '1px 6px',
+                      borderRadius: 5,
+                      background: 'color-mix(in srgb, var(--accent) 10%, transparent)'
+                    }}
+                    title={`语音转写 $${aiUsage.voiceCost.toFixed(4)} + 视觉/编导/翻译 $${aiUsage.aiCost.toFixed(4)}\n输入 ${aiUsage.inputTokens.toLocaleString()} / 输出 ${aiUsage.outputTokens.toLocaleString()} tokens（预算上限 $${(Number.isFinite(proj.budget) ? proj.budget : 0).toFixed(2)}）`}
+                  >
+                    AI 花费 {formatUSDCompact(aiUsage.totalCost)}（≈¥{(aiUsage.totalCost * 7.2).toFixed(2)}）
+                    {aiUsage.totalTokens > 0 ? ` · ${formatTokenCount(aiUsage.totalTokens)} tok` : ''}
+                  </span>
+                )}
                 <span style={{ color: 'var(--text-tertiary)' }}>更新于 {formatShortDate(proj.updatedAt)}</span>
               </div>
 

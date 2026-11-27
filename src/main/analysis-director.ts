@@ -82,7 +82,10 @@ export function estimateSourceAnalysis(params: {
   return { voice, vision };
 }
 
-function projectEffectiveFocusInstruction(project: { focusStyle: DramaFocusStyle; customFocusPrompt: string }): string {
+export function projectEffectiveFocusInstruction(project: {
+  focusStyle: DramaFocusStyle;
+  customFocusPrompt: string;
+}): string {
   const parts: string[] = [];
   const directive = DRAMA_FOCUS_DIRECTIVES[project.focusStyle];
   if (directive) parts.push(`【${project.focusStyle}】${directive}`);

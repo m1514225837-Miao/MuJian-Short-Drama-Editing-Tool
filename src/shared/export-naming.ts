@@ -407,11 +407,20 @@ export function buildEffectsExportStem(params: {
   batchIndex?: number | null;
   includeProjectName?: boolean;
 }): string {
-  const rawTag = (params.templateName ?? '').trim() || (params.effectTag ?? '').trim() || '特效';
-  const cleanTag = sanitizeNameSegment(rawTag, 22, '特效');
+  const rawTpl = (params.templateName ?? '').trim();
+  const rawEff = (params.effectTag ?? '').trim();
+  const cleanTpl = rawTpl ? sanitizeNameSegment(rawTpl, 22, '') : '';
+  const cleanEff = rawEff ? sanitizeNameSegment(rawEff, 22, '') : '';
+  const tags: string[] = [];
+  if (cleanTpl) tags.push(cleanTpl);
+  if (cleanEff && (!cleanTpl || !cleanTpl.toLowerCase().includes(cleanEff.toLowerCase()))) {
+    tags.push(cleanEff);
+  }
+  if (tags.length === 0) tags.push('特效');
+
   const cleanBase = stripExportDecorations(params.baseVideoName, {
     projectName: params.projectName,
-    extraSuffixes: [cleanTag],
+    extraSuffixes: tags,
     maxChars: 42,
     fallback: '视频'
   });
@@ -423,7 +432,7 @@ export function buildEffectsExportStem(params: {
   if (projPrefix) parts.push(projPrefix);
   if (idxTag) parts.push(idxTag);
   parts.push(cleanBase);
-  parts.push(cleanTag);
+  parts.push(...tags);
   if (durTag) parts.push(durTag);
   return capStemWithTail(parts, 96);
 }

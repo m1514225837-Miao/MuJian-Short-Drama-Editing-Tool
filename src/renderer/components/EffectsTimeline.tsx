@@ -7,7 +7,9 @@ import {
   CopyPlus,
   Eye,
   EyeOff,
+  Flag,
   Layers,
+  Link2,
   Lock,
   Magnet,
   Music,
@@ -56,10 +58,17 @@ import {
   sortLayerKeyframes,
   trimEffectsLayerLeftEdge
 } from '@shared/effects-v2';
+import {
+  MarkerEditorPopover,
+  MultiSelectTimelineBar,
+  SegmentFilmstripBackdrop,
+  useVideoFilmstrip
+} from './EffectsTimelineFilmstrip';
+import { useStudioStore } from '../store/useStudioStore';
 
 const TRACK_HEADER_WIDTH = 210;
 const TIMELINE_MIN_ZOOM = 1;
-const TIMELINE_MAX_ZOOM = 6;
+const TIMELINE_MAX_ZOOM = 16;
 
 const WaveformStrip: React.FC<{
   peaks: number[];
@@ -152,6 +161,20 @@ export interface EffectsTimelineProps {
   onQuickAddBanner: () => void;
   onQuickAddAudio: () => void;
   onDropEffectOnTimeline: (payload: EffectsDragPayload, dropTime: number) => void;
+  rippleSync?: boolean;
+  onToggleRippleSync?: () => void;
+  onBatchCommitLayerTiming?: (
+    updates: Array<{ layerID: string; patch: EffectsLayerOverride }>,
+    actionLabel?: string
+  ) => void;
+  onBatchDeleteLayers?: (layerIDs: string[]) => void;
+  onAddMarker?: (time: number) => void;
+  onUpdateMarker?: (
+    markerID: string,
+    patch: { time?: number; label?: string; color?: string }
+  ) => void;
+  onDeleteMarker?: (markerID: string) => void;
+  modalOpen?: boolean;
 }
 
 function layerAccentColor(layer: EffectsLayer): string {
@@ -221,7 +244,15 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
   onQuickAddText,
   onQuickAddBanner,
   onQuickAddAudio,
-  onDropEffectOnTimeline
+  onDropEffectOnTimeline,
+  rippleSync = false,
+  onToggleRippleSync,
+  onBatchCommitLayerTiming,
+  onBatchDeleteLayers,
+  onAddMarker,
+  onUpdateMarker,
+  onDeleteMarker,
+  modalOpen = false
 }) => {
   const scrollViewportRef = useRef<HTMLDivElement>(null);
   const lanesRef = useRef<HTMLDivElement>(null);
@@ -260,6 +291,58 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
   } | null>(null);
   const [baseWaveform, setBaseWaveform] = useState<number[]>([]);
   const [audioWaveforms, setAudioWaveforms] = useState<Record<string, number[]>>({});
+  const [multiSelectedIDs, setMultiSelectedIDs] = useState<string[]>([]);
+  const [multiDragPreview, setMultiDragPreview] = useState<Record<string, EffectsLayerOverride> | null>(null);
+  const [marqueeBox, setMarqueeBox] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
+  const [editingMarker, setEditingMarker] = useState<{
+    markerID: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [markerDragPreview, setMarkerDragPreview] = useState<{
+    markerID: string;
+    time: number;
+  } | null>(null);
+  const filmstrip = useVideoFilmstrip(baseItem?.path, 16);
+
+  // Clear ephemeral selection/popovers when switching active video item
+  useEffect(() => {
+    setMultiSelectedIDs([]);
+    setEditingMarker(null);
+    setLayerContextMenu(null);
+    setMarkerDragPreview(null);
+  }, [baseItem?.id]);
+
+  // Dismiss marker editor on outside click or Escape
+  useEffect(() => {
+    if (!editingMarker) return;
+    const close = () => setEditingMarker(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
+    window.addEventListener('mousedown', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [editingMarker]);
+
+  // If external selection (e.g. clicking a layer on Stage) selects a layer outside multi-select, clear multi-select
+  useEffect(() => {
+    if (
+      selectedLayerID &&
+      multiSelectedIDs.length > 0 &&
+      !multiSelectedIDs.includes(selectedLayerID)
+    ) {
+      setMultiSelectedIDs([]);
+    }
+  }, [selectedLayerID, multiSelectedIDs]);
 
   useEffect(() => {
     const vp = scrollViewportRef.current;
@@ -383,6 +466,12 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
       .filter((l) => isLayerVisibleOnVideo(l, baseItem))
       .map((l) => {
         const eff = getEffectiveLayerForVideo(l, baseItem);
+        if (multiDragPreview && multiDragPreview[l.id]) {
+          return {
+            ...eff,
+            ...multiDragPreview[l.id]
+          };
+        }
         if (dragPreview && dragPreview.layerID === l.id) {
           return {
             ...eff,
@@ -391,7 +480,58 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
         }
         return eff;
       });
-  }, [layers, baseItem, dragPreview]);
+  }, [layers, baseItem, dragPreview, multiDragPreview]);
+
+  const effectiveMultiSelectedIDs = useMemo(() => {
+    const valid = new Set(visibleOnThisVideo.map((l) => l.id));
+    return multiSelectedIDs.filter((id) => valid.has(id));
+  }, [multiSelectedIDs, visibleOnThisVideo]);
+
+  const multiSelectedSet = useMemo(
+    () => new Set(effectiveMultiSelectedIDs),
+    [effectiveMultiSelectedIDs]
+  );
+
+  // Keyboard shortcuts for multi-select (Delete/Backspace batch delete, Esc clear)
+  useEffect(() => {
+    if (effectiveMultiSelectedIDs.length < 2) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (modalOpen || editingMarker) return;
+      const st = useStudioStore.getState();
+      if (
+        st.showSettingsModal ||
+        st.showNewProjectModal ||
+        st.renameProjectTarget ||
+        st.showAnalysisModal ||
+        st.showBatchExportModal ||
+        st.trimTarget ||
+        st.exportPlayerRecord ||
+        st.snapshot?.pendingImportConflict ||
+        st.snapshot?.issue
+      ) {
+        return;
+      }
+      const el = e.target as HTMLElement | null;
+      if (
+        el &&
+        (el.isContentEditable ||
+          el.tagName === 'TEXTAREA' ||
+          el.tagName === 'SELECT' ||
+          (el.tagName === 'INPUT' && (el as HTMLInputElement).type !== 'checkbox'))
+      ) {
+        return;
+      }
+      if (e.key === 'Escape') {
+        setMultiSelectedIDs([]);
+      } else if ((e.key === 'Delete' || e.key === 'Backspace') && onBatchDeleteLayers) {
+        e.preventDefault();
+        onBatchDeleteLayers(effectiveMultiSelectedIDs);
+        setMultiSelectedIDs([]);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [effectiveMultiSelectedIDs, onBatchDeleteLayers, modalOpen, editingMarker]);
 
   const visualLayersDesc = useMemo(
     () =>
@@ -510,6 +650,11 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
     for (const cue of subtitleCues) {
       raw.push(cue.start, cue.end);
     }
+    if (baseItem?.markers) {
+      for (const mk of baseItem.markers) {
+        raw.push(mk.time);
+      }
+    }
     const dedup = new Set<number>();
     for (const v of raw) {
       if (Number.isFinite(v) && v >= 0 && v <= totalDuration + 0.001) {
@@ -519,13 +664,23 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
     return Array.from(dedup).sort((a, b) => a - b);
   }, [baseItem, segments, visibleOnThisVideo, subtitleCues, totalDuration]);
 
-  const snapTime = (rawT: number, extraAnchors?: number[]): number => {
+  const snapTime = (
+    rawT: number,
+    extraAnchors?: number[],
+    excludeMarkerID?: string
+  ): number => {
     if (!snapEnabled) return rawT;
     const threshold = Math.max(0.12, totalDuration * 0.012);
     const anchors: number[] = [0, playhead, totalDuration];
     if (baseItem?.slotSpans) {
       for (const sp of baseItem.slotSpans) {
         anchors.push(sp.start, sp.end);
+      }
+    }
+    if (baseItem?.markers) {
+      for (const mk of baseItem.markers) {
+        if (excludeMarkerID && mk.id === excludeMarkerID) continue;
+        anchors.push(mk.time);
       }
     }
     let segCursor = 0;
@@ -701,14 +856,270 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
     return { scopeStart, scopeEnd };
   };
 
+  const computeLayerStartOffsetPatch = (
+    targetLayer: EffectsLayer,
+    desiredTimelineStart: number
+  ): EffectsLayerOverride | null => {
+    if (!baseItem || targetLayer.locked || targetLayer.timingMode === 'fullDuration') return null;
+    const rng = resolveLayerTimeRange(targetLayer, baseItem);
+    const { scopeStart, scopeEnd } = resolveLayerScopeBounds(targetLayer);
+    const scopeLen = Math.max(0.1, scopeEnd - scopeStart);
+    const clampedStart = Math.max(
+      scopeStart,
+      Math.min(Math.max(scopeStart, scopeEnd - 0.2), desiredTimelineStart)
+    );
+    if (targetLayer.timingMode === 'percent') {
+      const pct = Number(
+        Math.max(0, Math.min(98, ((clampedStart - scopeStart) / scopeLen) * 100)).toFixed(1)
+      );
+      return { startOffset: pct };
+    }
+    if (targetLayer.timingMode === 'fromEnd') {
+      const targetDur = Math.max(0.2, targetLayer.duration || rng.duration);
+      const nextEnd = Math.min(scopeEnd, clampedStart + targetDur);
+      const tailOffset = Number(
+        Math.max(0, Math.min(Math.max(0, scopeLen - 0.2), scopeEnd - nextEnd)).toFixed(2)
+      );
+      return { startOffset: tailOffset };
+    }
+    return { startOffset: Number(Math.max(0, clampedStart - scopeStart).toFixed(2)) };
+  };
+
+  const handleBatchAlignToPlayhead = () => {
+    if (!baseItem || !onBatchCommitLayerTiming || effectiveMultiSelectedIDs.length < 2) return;
+    const selectedObjs = visibleOnThisVideo.filter(
+      (l) => multiSelectedSet.has(l.id) && !l.locked && l.timingMode !== 'fullDuration'
+    );
+    if (selectedObjs.length === 0) return;
+    const ranges = selectedObjs.map((l) => ({
+      layer: l,
+      rng: resolveLayerTimeRange(l, baseItem)
+    }));
+    const minStart = Math.min(...ranges.map((r) => r.rng.start));
+    const shift = playhead - minStart;
+    const updates: Array<{ layerID: string; patch: EffectsLayerOverride }> = [];
+    for (const { layer: l, rng } of ranges) {
+      const patch = computeLayerStartOffsetPatch(l, rng.start + shift);
+      if (patch) updates.push({ layerID: l.id, patch });
+    }
+    if (updates.length > 0) {
+      onBatchCommitLayerTiming(updates, `批量对齐 ${updates.length} 个图层到播放头`);
+    }
+  };
+
+  const handleBatchToggleVisible = () => {
+    if (!onBatchCommitLayerTiming || effectiveMultiSelectedIDs.length < 2) return;
+    const selectedObjs = visibleOnThisVideo.filter((l) => multiSelectedSet.has(l.id));
+    if (selectedObjs.length === 0) return;
+    const anyVis = selectedObjs.some((l) => l.visible);
+    const nextVis = !anyVis;
+    onBatchCommitLayerTiming(
+      selectedObjs.map((l) => ({ layerID: l.id, patch: { visible: nextVis } })),
+      nextVis ? `批量显示 ${selectedObjs.length} 个图层` : `批量隐藏 ${selectedObjs.length} 个图层`
+    );
+  };
+
+  const handleBatchDelete = () => {
+    if (!onBatchDeleteLayers || effectiveMultiSelectedIDs.length < 2) return;
+    onBatchDeleteLayers(effectiveMultiSelectedIDs);
+    setMultiSelectedIDs([]);
+  };
+
+  const handleLanesMouseDown = (e: React.MouseEvent) => {
+    if (e.button !== 0 || !baseItem) return;
+    const el = lanesRef.current;
+    if (!el) return;
+    e.preventDefault();
+    activeDragCleanupRef.current?.();
+
+    const startClientX = e.clientX;
+    const startClientY = e.clientY;
+    const elRect = el.getBoundingClientRect();
+    let draggingMarquee = false;
+    let latestHitIDs: string[] = [];
+
+    const onMove = (ev: MouseEvent) => {
+      const dx = ev.clientX - startClientX;
+      const dy = ev.clientY - startClientY;
+      if (!draggingMarquee && Math.hypot(dx, dy) < 6) return;
+      draggingMarquee = true;
+
+      const curRect = el.getBoundingClientRect();
+      const vpRect = scrollViewportRef.current?.getBoundingClientRect();
+      const clipLeft = vpRect ? Math.max(curRect.left, vpRect.left + TRACK_HEADER_WIDTH) : curRect.left;
+      const clipRight = vpRect ? Math.min(curRect.right, vpRect.right) : curRect.right;
+      const clipTop = vpRect ? Math.max(curRect.top, vpRect.top + 26) : curRect.top;
+      const clipBottom = vpRect ? Math.min(curRect.bottom, vpRect.bottom) : curRect.bottom;
+
+      const x1 = Math.max(clipLeft, Math.min(clipRight, Math.min(startClientX, ev.clientX)));
+      const y1 = Math.max(clipTop, Math.min(clipBottom, Math.min(startClientY, ev.clientY)));
+      const x2 = Math.max(clipLeft, Math.min(clipRight, Math.max(startClientX, ev.clientX)));
+      const y2 = Math.max(clipTop, Math.min(clipBottom, Math.max(startClientY, ev.clientY)));
+
+      setMarqueeBox({
+        left: Math.max(0, x1 - curRect.left),
+        top: Math.max(0, y1 - curRect.top),
+        width: Math.max(2, x2 - x1),
+        height: Math.max(2, y2 - y1)
+      });
+
+      const hits: string[] = [];
+      const nodes = el.querySelectorAll<HTMLElement>('[data-clip-layer-id]');
+      nodes.forEach((node) => {
+        const lid = node.dataset.clipLayerId;
+        if (!lid) return;
+        const nr = node.getBoundingClientRect();
+        const visLeft = Math.max(nr.left, clipLeft);
+        const visRight = Math.min(nr.right, clipRight);
+        const visTop = Math.max(nr.top, clipTop);
+        const visBottom = Math.min(nr.bottom, clipBottom);
+        if (
+          visRight > visLeft &&
+          visBottom > visTop &&
+          visRight >= x1 &&
+          visLeft <= x2 &&
+          visBottom >= y1 &&
+          visTop <= y2
+        ) {
+          hits.push(lid);
+        }
+      });
+      latestHitIDs = hits;
+      setMultiSelectedIDs(hits);
+    };
+
+    const cleanup = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('blur', onBlur);
+      if (activeDragCleanupRef.current === cleanup) activeDragCleanupRef.current = null;
+      setMarqueeBox(null);
+    };
+
+    const onBlur = () => cleanup();
+
+    const onUp = (ev: MouseEvent) => {
+      cleanup();
+      if (draggingMarquee) {
+        if (latestHitIDs.length > 0) {
+          onSelectLayer(latestHitIDs[0]);
+        }
+      } else {
+        setMultiSelectedIDs([]);
+        const pct = Math.max(0, Math.min(1, (ev.clientX - elRect.left) / Math.max(1, elRect.width)));
+        const rawT = Number((pct * totalDuration).toFixed(2));
+        onSeek(snapTime(rawT));
+      }
+    };
+
+    activeDragCleanupRef.current = cleanup;
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    window.addEventListener('blur', onBlur);
+  };
+
+  const startMarkerDrag = (e: React.MouseEvent, markerID: string, origTime: number) => {
+    e.stopPropagation();
+    if (e.button !== 0 || !baseItem) return;
+    const el = lanesRef.current;
+    if (!el) return;
+    e.preventDefault();
+    activeDragCleanupRef.current?.();
+    onScrubStart?.();
+    const startX = e.clientX;
+    let moved = false;
+    let latestTime = origTime;
+
+    const onMove = (ev: MouseEvent) => {
+      if (Math.abs(ev.clientX - startX) > 3) moved = true;
+      if (!moved) return;
+      const rect = el.getBoundingClientRect();
+      const pct = Math.max(0, Math.min(1, (ev.clientX - rect.left) / Math.max(1, rect.width)));
+      latestTime = Math.max(
+        0,
+        Math.min(totalDuration, snapTime(Number((pct * totalDuration).toFixed(2)), undefined, markerID))
+      );
+      setMarkerDragPreview({ markerID, time: latestTime });
+      onSeek(latestTime);
+    };
+
+    const cleanup = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('blur', onUp);
+      if (activeDragCleanupRef.current === cleanup) activeDragCleanupRef.current = null;
+      setMarkerDragPreview(null);
+    };
+
+    const onUp = () => {
+      cleanup();
+      if (moved && Math.abs(latestTime - origTime) > 0.02) {
+        onUpdateMarker?.(markerID, { time: latestTime });
+      } else {
+        onSeek(origTime);
+      }
+    };
+
+    activeDragCleanupRef.current = cleanup;
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    window.addEventListener('blur', onUp);
+  };
+
   const startClipDrag = (
     e: React.MouseEvent,
     layer: EffectsLayer,
     mode: 'move' | 'resizeLeft' | 'resizeRight'
   ) => {
     e.stopPropagation();
-    onSelectLayer(layer.id);
     if (e.button !== 0) return;
+
+    // Multi-select modifier clicks (Cmd/Ctrl toggle, Shift range)
+    if (mode === 'move' && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      const baseSet = new Set(
+        effectiveMultiSelectedIDs.length > 0
+          ? effectiveMultiSelectedIDs
+          : selectedLayerID
+            ? [selectedLayerID]
+            : []
+      );
+      if (baseSet.has(layer.id)) {
+        baseSet.delete(layer.id);
+      } else {
+        baseSet.add(layer.id);
+      }
+      const nextList = Array.from(baseSet);
+      setMultiSelectedIDs(nextList);
+      onSelectLayer(nextList.includes(layer.id) ? layer.id : (nextList[0] ?? null));
+      return;
+    }
+    if (mode === 'move' && e.shiftKey && selectedLayerID) {
+      e.preventDefault();
+      const orderedIDs = [
+        ...visualTracksDesc.flatMap((t) => t.clips.map((c) => c.id)),
+        ...audioLayers.map((a) => a.id)
+      ];
+      const a = orderedIDs.indexOf(selectedLayerID);
+      const b = orderedIDs.indexOf(layer.id);
+      if (a >= 0 && b >= 0) {
+        const slice = orderedIDs.slice(Math.min(a, b), Math.max(a, b) + 1);
+        setMultiSelectedIDs(slice);
+        onSelectLayer(layer.id);
+        return;
+      }
+    }
+
+    const isGroupMove =
+      mode === 'move' &&
+      effectiveMultiSelectedIDs.length >= 2 &&
+      multiSelectedSet.has(layer.id) &&
+      Boolean(onBatchCommitLayerTiming);
+
+    if (!isGroupMove && effectiveMultiSelectedIDs.length > 0) {
+      setMultiSelectedIDs([]);
+    }
+    onSelectLayer(layer.id);
     if (layer.locked || !baseItem) return;
     if (mode === 'move' && layer.timingMode === 'fullDuration') return;
 
@@ -721,6 +1132,81 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
     const origStart = layer.startOffset;
     const origDur = layer.duration;
     const origRng = resolveLayerTimeRange(layer, baseItem);
+
+    // Group horizontal drag when multiple layers are selected
+    if (isGroupMove && onBatchCommitLayerTiming) {
+      const groupMembers = visibleOnThisVideo
+        .filter(
+          (l) => multiSelectedSet.has(l.id) && !l.locked && l.timingMode !== 'fullDuration'
+        )
+        .map((l) => {
+          const mRng = resolveLayerTimeRange(l, baseItem);
+          const { scopeStart, scopeEnd } = resolveLayerScopeBounds(l);
+          const maxStart =
+            l.timingMode === 'fromEnd'
+              ? Math.max(scopeStart, scopeEnd - Math.max(0.2, l.duration || mRng.duration))
+              : Math.max(scopeStart, scopeEnd - 0.2);
+          return {
+            layer: l,
+            origRng: mRng,
+            minAllowedDt: scopeStart - mRng.start,
+            maxAllowedDt: maxStart - mRng.start
+          };
+        });
+      const sharedMinDt =
+        groupMembers.length > 0
+          ? Math.max(...groupMembers.map((m) => m.minAllowedDt))
+          : -origRng.start;
+      const sharedMaxDt =
+        groupMembers.length > 0
+          ? Math.min(...groupMembers.map((m) => m.maxAllowedDt))
+          : totalDuration - origRng.start;
+      let latestUpdates: Array<{ layerID: string; patch: EffectsLayerOverride }> = [];
+
+      const onGroupMove = (ev: MouseEvent) => {
+        const rawDt = ((ev.clientX - startX) / Math.max(1, rect.width)) * totalDuration;
+        const snappedAnchorStart = snapTime(origRng.start + rawDt);
+        const rawAppliedDt = snappedAnchorStart - origRng.start;
+        const appliedDt =
+          sharedMinDt <= sharedMaxDt
+            ? Math.max(sharedMinDt, Math.min(sharedMaxDt, rawAppliedDt))
+            : rawAppliedDt;
+        const previewMap: Record<string, EffectsLayerOverride> = {};
+        const updates: Array<{ layerID: string; patch: EffectsLayerOverride }> = [];
+        for (const m of groupMembers) {
+          const patch = computeLayerStartOffsetPatch(m.layer, m.origRng.start + appliedDt);
+          if (patch) {
+            previewMap[m.layer.id] = patch;
+            if (Math.abs((patch.startOffset ?? m.layer.startOffset) - m.layer.startOffset) > 0.01) {
+              updates.push({ layerID: m.layer.id, patch });
+            }
+          }
+        }
+        latestUpdates = updates;
+        setMultiDragPreview(previewMap);
+      };
+
+      const cleanupGroup = () => {
+        window.removeEventListener('mousemove', onGroupMove);
+        window.removeEventListener('mouseup', onGroupUp);
+        window.removeEventListener('blur', onGroupUp);
+        if (activeDragCleanupRef.current === cleanupGroup) activeDragCleanupRef.current = null;
+        setMultiDragPreview(null);
+      };
+
+      const onGroupUp = () => {
+        cleanupGroup();
+        if (latestUpdates.length > 0) {
+          onBatchCommitLayerTiming(latestUpdates, `批量平移 ${latestUpdates.length} 个图层`);
+        }
+      };
+
+      activeDragCleanupRef.current = cleanupGroup;
+      window.addEventListener('mousemove', onGroupMove);
+      window.addEventListener('mouseup', onGroupUp);
+      window.addEventListener('blur', onGroupUp);
+      return;
+    }
     const { scopeStart, scopeEnd } = resolveLayerScopeBounds(layer);
     const scopeLen = Math.max(0.1, scopeEnd - scopeStart);
     const sameTrackSiblings: TrackTimeInterval[] =
@@ -1162,13 +1648,36 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
               +遮盖改字
             </button>
           )}
+          {onAddMarker && (
+            <button
+              className="dc-btn dc-btn-xs"
+              disabled={!baseItem}
+              onClick={() => onAddMarker(playhead)}
+              style={{ color: '#F59E0B' }}
+              title="在当前播放头打上节拍/爆点标记（快捷键 M，支持磁吸与双击编辑）"
+            >
+              <Flag size={11} />
+              +标记 (M)
+            </button>
+          )}
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+          {onToggleRippleSync && (
+            <button
+              className={`dc-btn dc-btn-xs ${rippleSync ? 'dc-btn-primary' : ''}`}
+              onClick={onToggleRippleSync}
+              title="主轨波纹联动：开启后删除/裁剪/变速主视频片段时，自动同步平移后续特效层、字幕与标记点"
+            >
+              <Link2 size={11} />
+              波纹联动
+            </button>
+          )}
+
           <button
             className={`dc-btn dc-btn-xs ${snapEnabled ? 'dc-btn-primary' : ''}`}
             onClick={() => setSnapEnabled((v) => !v)}
-            title="拖动播放头或特效块时磁吸对齐片段边界/分割点/槽位（拖动红线时按住 Alt 可临时忽略磁吸）"
+            title="拖动播放头或特效块时磁吸对齐片段边界/分割点/槽位/标记点（拖动红线时按住 Alt 可临时忽略磁吸）"
           >
             <Magnet size={11} />
             磁吸
@@ -1209,6 +1718,16 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
           </span>
         </div>
       </div>
+
+      {/* Multi-Select Inline Batch Action Bar */}
+      <MultiSelectTimelineBar
+        count={effectiveMultiSelectedIDs.length}
+        anyVisible={visibleOnThisVideo.some((l) => multiSelectedSet.has(l.id) && l.visible)}
+        onAlignToPlayhead={handleBatchAlignToPlayhead}
+        onToggleVisible={handleBatchToggleVisible}
+        onBatchDelete={handleBatchDelete}
+        onClear={() => setMultiSelectedIDs([])}
+      />
 
       {/* Unified Bidirectional Scroll Viewport (Sticky Ruler on top + Sticky Headers on left) */}
       <div
@@ -1340,6 +1859,76 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                   </div>
                 );
               })}
+
+              {/* Timeline Beat / Punchline Marker Pins (M key) */}
+              {baseItem?.markers &&
+                baseItem.markers.map((mk) => {
+                  const displayTime =
+                    markerDragPreview && markerDragPreview.markerID === mk.id
+                      ? markerDragPreview.time
+                      : mk.time;
+                  const mkPct = Math.max(
+                    0,
+                    Math.min(100, (displayTime / Math.max(0.1, totalDuration)) * 100)
+                  );
+                  const mkColor = mk.color || '#F59E0B';
+                  return (
+                    <div
+                      key={mk.id}
+                      onMouseDown={(e) => startMarkerDrag(e, mk.id, mk.time)}
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        setEditingMarker({ markerID: mk.id, x: e.clientX, y: e.clientY });
+                      }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setEditingMarker({ markerID: mk.id, x: e.clientX, y: e.clientY });
+                      }}
+                      title={`标记：${mk.label} @ ${clock(displayTime)}（单击跳转，拖动移动，双击/右键编辑或删除）`}
+                      style={{
+                        position: 'absolute',
+                        left: `${mkPct}%`,
+                        bottom: 1,
+                        transform: 'translateX(-50%)',
+                        zIndex: 16,
+                        cursor: 'pointer',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        alignItems: 'center'
+                      }}
+                    >
+                      <div
+                        style={{
+                          padding: '0 4px',
+                          height: 13,
+                          borderRadius: 3,
+                          background: mkColor,
+                          color: '#090D16',
+                          fontSize: 9,
+                          fontWeight: 700,
+                          lineHeight: '13px',
+                          whiteSpace: 'nowrap',
+                          maxWidth: 82,
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          boxShadow: '0 1px 3px rgba(0,0,0,0.45)'
+                        }}
+                      >
+                        {mk.label}
+                      </div>
+                      <div
+                        style={{
+                          width: 0,
+                          height: 0,
+                          borderLeft: '4px solid transparent',
+                          borderRight: '4px solid transparent',
+                          borderTop: `4px solid ${mkColor}`
+                        }}
+                      />
+                    </div>
+                  );
+                })}
 
               {/* Ruler Hover Preview Indicator */}
               {rulerHoverPct != null && rulerHoverTime != null && !playheadHover && (
@@ -1502,9 +2091,13 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
             return (
               <div
                 key={track.trackID}
-                onClick={() => onSelectLayer(activeClip.id)}
+                onClick={() => {
+                  if (multiSelectedIDs.length > 0) setMultiSelectedIDs([]);
+                  onSelectLayer(activeClip.id);
+                }}
                 onContextMenu={(e) => {
                   e.preventDefault();
+                  if (multiSelectedIDs.length > 0) setMultiSelectedIDs([]);
                   onSelectLayer(activeClip.id);
                   setLayerContextMenu({ x: e.clientX, y: e.clientY, layerID: activeClip.id });
                 }}
@@ -1747,7 +2340,7 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
           {/* Main Video Track Header */}
           <div
             style={{
-              height: 38,
+              height: 46,
               padding: '0 8px',
               borderBottom: '1px solid var(--border)',
               background: 'var(--card)',
@@ -1787,7 +2380,7 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
             {/* Right Interactive Multi-Track Lanes */}
             <div
               ref={lanesRef}
-              onMouseDown={(e) => startPlayheadScrub(e, { preserveGrabOffset: false })}
+              onMouseDown={handleLanesMouseDown}
               onDragOver={(e) => {
                 const isEffectDrag =
                   Boolean(draggingEffect) || e.dataTransfer.types.includes(EFFECTS_DRAG_MIME);
@@ -1879,7 +2472,8 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                     }
                     const leftPct = (rng.start / Math.max(0.1, totalDuration)) * 100;
                     const widthPct = Math.max(2.0, (rng.duration / Math.max(0.1, totalDuration)) * 100);
-                    const isSel = selectedLayerID === layer.id;
+                    const isMultiSel = multiSelectedSet.has(layer.id);
+                    const isSel = selectedLayerID === layer.id || isMultiSel;
                     const subRow = track.clipSubRows.get(layer.id) ?? 0;
 
                     const timingTag =
@@ -1894,6 +2488,7 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                     return (
                       <div
                         key={layer.id}
+                        data-clip-layer-id={layer.id}
                         onMouseDown={(e) => startClipDrag(e, layer, 'move')}
                         onContextMenu={(e) => {
                           e.preventDefault();
@@ -1911,6 +2506,9 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                           borderRadius: 5,
                           background: `color-mix(in srgb, ${color} 24%, var(--card))`,
                           border: isSel ? '1.5px solid var(--accent)' : `1px solid ${color}`,
+                          boxShadow: isMultiSel
+                            ? '0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent)'
+                            : undefined,
                           opacity: layer.visible ? 1 : 0.4,
                           padding: '0 10px 0 10px',
                           display: 'flex',
@@ -2000,6 +2598,7 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                                 }}
                                 onClick={(ev) => {
                                   ev.stopPropagation();
+                                  if (multiSelectedIDs.length > 0) setMultiSelectedIDs([]);
                                   onSelectLayer(layer.id);
                                   onSeek(Number((rng.start + kf.time).toFixed(2)));
                                 }}
@@ -2059,7 +2658,10 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                           key={oobLayer.id}
                           type="button"
                           onMouseDown={(e) => e.stopPropagation()}
-                          onClick={() => onSelectLayer(oobLayer.id)}
+                          onClick={() => {
+                            if (multiSelectedIDs.length > 0) setMultiSelectedIDs([]);
+                            onSelectLayer(oobLayer.id);
+                          }}
                           title={`「${oobLayer.name}」超出本视频时长（未触发，点击选中调整或删除）`}
                           style={{
                             fontSize: 9.5,
@@ -2223,7 +2825,7 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
             {/* Main Video Track Lane */}
             <div
               style={{
-                height: 38,
+                height: 46,
                 borderBottom: '1px solid var(--border)',
                 background: 'color-mix(in srgb, var(--surface) 60%, transparent)',
                 position: 'relative'
@@ -2369,10 +2971,18 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                           overflow: 'hidden'
                         }}
                       >
+                        <SegmentFilmstripBackdrop
+                          filmstrip={filmstrip}
+                          segStart={seg.start}
+                          segEnd={seg.end}
+                          rawDuration={rawDur}
+                          tileCount={Math.max(2, Math.round(((wp / 100) * lanesWidthPx) / 30))}
+                          muted={seg.muted}
+                        />
                         <WaveformStrip
                           peaks={segPeaks}
                           color={seg.muted ? 'var(--text-tertiary)' : 'var(--accent)'}
-                          opacity={seg.muted ? 0.14 : 0.3}
+                          opacity={seg.muted ? 0.16 : 0.34}
                         />
                         <div
                           onMouseDown={(ev) => startSegTrim(ev, 'left')}
@@ -2454,7 +3064,8 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                   }
                   const lp = (rng.start / Math.max(0.1, totalDuration)) * 100;
                   const wp = Math.max(3, (rng.duration / Math.max(0.1, totalDuration)) * 100);
-                  const isSel = selectedLayerID === aLayer.id;
+                  const isMultiSel = multiSelectedSet.has(aLayer.id);
+                  const isSel = selectedLayerID === aLayer.id || isMultiSel;
                   const audioRate = normalizePlaybackRate(aLayer.playbackRate);
                   const wfKey =
                     aLayer.audioPath?.trim() ||
@@ -2463,6 +3074,7 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                   return (
                     <div
                       key={aLayer.id}
+                      data-clip-layer-id={aLayer.id}
                       onMouseDown={(e) => startClipDrag(e, aLayer, 'move')}
                       onContextMenu={(e) => {
                         e.preventDefault();
@@ -2480,6 +3092,9 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                         padding: '0 8px 0 9px',
                         background: 'color-mix(in srgb, #EC4899 22%, var(--card))',
                         border: isSel ? '1.5px solid var(--accent)' : '1px solid #EC4899',
+                        boxShadow: isMultiSel
+                          ? '0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent)'
+                          : undefined,
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'space-between',
@@ -2586,7 +3201,10 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                             key={aLayer.id}
                             type="button"
                             onMouseDown={(e) => e.stopPropagation()}
-                            onClick={() => onSelectLayer(aLayer.id)}
+                            onClick={() => {
+                              if (multiSelectedIDs.length > 0) setMultiSelectedIDs([]);
+                              onSelectLayer(aLayer.id);
+                            }}
                             title={`音效「${aLayer.name}」超出当前视频时长（点击选中调整入画时间或删除）`}
                             style={{
                               fontSize: 9.5,
@@ -2610,6 +3228,24 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                 );
               })()}
             </div>
+
+            {/* Marquee Multi-Select Rectangle */}
+            {marqueeBox && (
+              <div
+                style={{
+                  position: 'absolute',
+                  left: marqueeBox.left,
+                  top: marqueeBox.top,
+                  width: marqueeBox.width,
+                  height: marqueeBox.height,
+                  border: '1px solid var(--accent)',
+                  background: 'color-mix(in srgb, var(--accent) 16%, transparent)',
+                  borderRadius: 3,
+                  pointerEvents: 'none',
+                  zIndex: 18
+                }}
+              />
+            )}
 
             {/* Ruler Hover Reference Guide Line */}
             {rulerHoverPct != null && !playheadHover && (
@@ -2901,6 +3537,25 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                 </span>
               </button>
             </div>
+          );
+        })()}
+
+      {/* Timeline Marker Inline Editor Popover */}
+      {editingMarker &&
+        baseItem?.markers &&
+        (() => {
+          const mk = baseItem.markers.find((m) => m.id === editingMarker.markerID);
+          if (!mk) return null;
+          return (
+            <MarkerEditorPopover
+              key={mk.id}
+              marker={mk}
+              x={editingMarker.x}
+              y={editingMarker.y}
+              onSave={(patch) => onUpdateMarker?.(mk.id, patch)}
+              onDelete={() => onDeleteMarker?.(mk.id)}
+              onClose={() => setEditingMarker(null)}
+            />
           );
         })()}
     </div>

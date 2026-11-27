@@ -15,8 +15,10 @@ import {
   FolderOpen,
   Layers,
   LayoutTemplate,
+  Loader2,
   Maximize2,
   Minimize2,
+  Package,
   Pause,
   Pencil,
   Play,
@@ -24,15 +26,18 @@ import {
   RefreshCw,
   Save,
   Scissors,
+  Shield,
   Sparkles,
   Square,
   Trash2,
   Upload,
   Volume2,
   VolumeX,
+  Wand2,
   X
 } from 'lucide-react';
 import {
+  DEDUP_PROFILES,
   EXPORT_RESOLUTIONS,
   STITCH_ASPECT_FIT_MODES,
   STITCH_GENERATION_MODES,
@@ -40,6 +45,7 @@ import {
   STITCH_POOL_CATEGORIES,
   type BuiltinStitchTemplate,
   type CustomStitchTemplate,
+  type DedupProfile,
   type ExportRecord,
   type LocalMediaFile,
   type SharedStitchPresetItem,
@@ -84,9 +90,11 @@ import {
   StitchSwitchTemplateConfirmModal,
   StitchTemplateEditorModal
 } from './StitchTemplateModals';
+import { TemplateBundleModal } from './TemplateBundleModal';
 
 export const StitchWorkbench: React.FC = () => {
   const snapshot = useStudioStore((s) => s.snapshot);
+  const setActiveModule = useStudioStore((s) => s.setActiveModule);
   const systemPrefersDark = useStudioStore((s) => s.systemPrefersDark);
   const selectedSlotID = useStudioStore((s) => s.selectedStitchSlotID);
   const setSelectedSlotID = useStudioStore((s) => s.setSelectedStitchSlotID);
@@ -152,6 +160,21 @@ export const StitchWorkbench: React.FC = () => {
     | null
   >(null);
   const [dragOverSlotID, setDragOverSlotID] = useState<string | null>(null);
+  const [showTemplateBundleModal, setShowTemplateBundleModal] = useState(false);
+  const [sendingToEffectsComboID, setSendingToEffectsComboID] = useState<string | null>(null);
+
+  const handleSendComboToEffects = async (comboID: string) => {
+    if (sendingToEffectsComboID) return;
+    setSendingToEffectsComboID(comboID);
+    try {
+      const snap = await runStudioAction(() =>
+        window.dramacut.importStitchComboToEffects(comboID)
+      );
+      if (snap && !snap.issue && !snap.locked) setActiveModule('effects');
+    } finally {
+      setSendingToEffectsComboID(null);
+    }
+  };
 
   useEffect(() => {
     setCustomExportParentDir('');
@@ -662,14 +685,27 @@ export const StitchWorkbench: React.FC = () => {
                   </button>
                 </div>
 
-                <button
-                  className="dc-btn dc-btn-xs"
-                  style={{ padding: '2px 5px', border: 'none', background: 'transparent' }}
-                  title="收起模版菜单"
-                  onClick={() => setTemplateMenuOpen(false)}
-                >
-                  <X size={13} />
-                </button>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <button
+                    className="dc-btn dc-btn-xs"
+                    title="导出或导入跨平台团队模板包 (.dramacut-tpl.zip)"
+                    onClick={() => {
+                      setTemplateMenuOpen(false);
+                      setShowTemplateBundleModal(true);
+                    }}
+                  >
+                    <Package size={11} />
+                    模板包
+                  </button>
+                  <button
+                    className="dc-btn dc-btn-xs"
+                    style={{ padding: '2px 5px', border: 'none', background: 'transparent' }}
+                    title="收起模版菜单"
+                    onClick={() => setTemplateMenuOpen(false)}
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
               </div>
 
               <div
@@ -1663,6 +1699,21 @@ export const StitchWorkbench: React.FC = () => {
               : '请在两侧配置槽位素材并生成拼装组合'}
           </span>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+            {activeCombo && (
+              <button
+                className="dc-btn dc-btn-xs dc-btn-primary"
+                disabled={sendingToEffectsComboID !== null}
+                title="将当前拼接组合导出/复用并送入特效台（自动携带槽位时间边界）"
+                onClick={() => void handleSendComboToEffects(activeCombo.id)}
+              >
+                {sendingToEffectsComboID === activeCombo.id ? (
+                  <Loader2 size={11} className="spin" />
+                ) : (
+                  <Wand2 size={11} />
+                )}
+                送去加特效
+              </button>
+            )}
             <button
               className="dc-btn dc-btn-xs"
               title={isTightVideoFit ? '恢复默认分栏比例' : '收窄播放区至紧贴视频宽度，消除两侧黑边'}
@@ -1941,6 +1992,72 @@ export const StitchWorkbench: React.FC = () => {
             </select>
           </div>
 
+          {/* Anti-duplicate / Ad-platform Dedup Controls (default: off) */}
+          <div
+            style={{
+              padding: '6px 8px',
+              borderRadius: 6,
+              background: 'var(--card)',
+              border:
+                (stitch.dedupProfile ?? 'off') !== 'off'
+                  ? '1px solid color-mix(in srgb, var(--accent) 42%, var(--border))'
+                  : '1px solid var(--border)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 5
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11, fontWeight: 600 }}>
+                <Shield
+                  size={12}
+                  color={(stitch.dedupProfile ?? 'off') !== 'off' ? 'var(--accent)' : 'var(--text-tertiary)'}
+                />
+                防搬运去重
+              </span>
+              <select
+                className="dc-select"
+                style={{ fontSize: 11, padding: '2px 6px' }}
+                value={stitch.dedupProfile ?? 'off'}
+                onChange={(e) =>
+                  void runStudioAction(() =>
+                    window.dramacut.updateStitchSettings({
+                      dedupProfile: e.target.value as DedupProfile
+                    })
+                  )
+                }
+              >
+                {DEDUP_PROFILES.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.shortLabel}
+                    {p.id === 'off' ? '（默认）' : p.id === 'light' ? '（极速多变体）' : p.id === 'strong' ? '（全重编）' : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+            {(stitch.dedupProfile === 'light' || stitch.dedupProfile === 'medium') && (
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 10.5, color: 'var(--text-secondary)' }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(stitch.dedupForceReencode)}
+                  onChange={(e) =>
+                    void runStudioAction(() =>
+                      window.dramacut.updateStitchSettings({
+                        dedupForceReencode: e.target.checked
+                      })
+                    )
+                  }
+                />
+                高敏户强制每条独立重编（默认用多变体交叉秒拼）
+              </label>
+            )}
+            {stitch.dedupProfile === 'strong' && (
+              <div style={{ fontSize: 10.5, color: 'var(--text-tertiary)' }}>
+                强力档将自动启用每条独立画音微扰重编码（自动多路并发）
+              </div>
+            )}
+          </div>
+
           {readiness.allReady ? (
             <div
               style={{
@@ -2065,6 +2182,21 @@ export const StitchWorkbench: React.FC = () => {
                     <span className="mono" style={{ fontSize: 11, color: 'var(--accent)' }}>
                       {clock(totalDur)}
                     </span>
+                    <button
+                      disabled={sendingToEffectsComboID !== null}
+                      title="送入特效台（自动携带槽位边界）"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleSendComboToEffects(combo.id);
+                      }}
+                      style={{ color: 'var(--accent)' }}
+                    >
+                      {sendingToEffectsComboID === combo.id ? (
+                        <Loader2 size={11} className="spin" />
+                      ) : (
+                        <Wand2 size={11} />
+                      )}
+                    </button>
                     <button
                       onClick={(e) => {
                         e.stopPropagation();
@@ -2270,6 +2402,11 @@ export const StitchWorkbench: React.FC = () => {
           palette={palette}
           onClose={() => setTemplateEditorState(null)}
           onSaved={() => setTemplateTab('custom')}
+        />
+      )}
+      {showTemplateBundleModal && (
+        <TemplateBundleModal
+          onClose={() => setShowTemplateBundleModal(false)}
         />
       )}
       {pendingTemplateSwitch && (

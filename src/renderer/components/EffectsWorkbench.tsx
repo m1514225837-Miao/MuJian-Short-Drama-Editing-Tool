@@ -17,6 +17,7 @@ import {
   GripVertical,
   Layers,
   Music,
+  Package,
   Pause,
   Play,
   Plus,
@@ -131,6 +132,8 @@ import {
   subscribeMediaThumbCache
 } from './MediaCover';
 import { SingleAssetTagModal, TagCatalogManagerModal } from './TagManagerModal';
+import { BatchExportV2Modal } from './EffectsBatchExportModal';
+import { TemplateBundleModal } from './TemplateBundleModal';
 import {
   EffectsFontManagerModal,
   EffectsTextInspectorPanel,
@@ -205,6 +208,9 @@ export const EffectsWorkbench: React.FC = () => {
   const [showSafeZone, setShowSafeZone] = useState(true);
   const [drawMaskMode, setDrawMaskMode] = useState(false);
   const [selectedSegmentIdx, setSelectedSegmentIdx] = useState(0);
+  const [rippleSync, setRippleSync] = useState(false);
+  const [shuttleSpeed, setShuttleSpeed] = useState<number>(0);
+  const [showTemplateBundleModal, setShowTemplateBundleModal] = useState(false);
   const [seekSignal, setSeekSignal] = useState(0);
   const [showNineGrid, setShowNineGrid] = useState(false);
   const [draggingEffect, setDraggingEffect] = useState<EffectsDragPayload | null>(null);
@@ -395,6 +401,7 @@ export const EffectsWorkbench: React.FC = () => {
     }
     const curPlayhead = useStudioStore.getState().effectsRuntime.playhead;
     if (curPlayhead > baseDuration) {
+      setShuttleSpeed(0);
       setEffectsRuntime({ playhead: Math.max(0, Number((baseDuration - 0.05).toFixed(2))), isPlaying: false });
       setSeekSignal((n) => n + 1);
     }
@@ -403,19 +410,22 @@ export const EffectsWorkbench: React.FC = () => {
   const togglePlayback = useCallback(() => {
     if (!baseItem) return;
     const rt = useStudioStore.getState().effectsRuntime;
-    if (rt.isPlaying) {
+    if (rt.isPlaying || shuttleSpeed < 0) {
+      setShuttleSpeed(0);
       setEffectsRuntime({ isPlaying: false });
       return;
     }
+    setShuttleSpeed(1);
     if (rt.playhead >= baseDuration - 0.08) {
       setEffectsRuntime({ playhead: 0, isPlaying: true });
       setSeekSignal((n) => n + 1);
     } else {
       setEffectsRuntime({ isPlaying: true });
     }
-  }, [baseItem, baseDuration, setEffectsRuntime]);
+  }, [baseItem, baseDuration, setEffectsRuntime, shuttleSpeed]);
 
   const pauseIfPlaying = useCallback(() => {
+    setShuttleSpeed(0);
     if (useStudioStore.getState().effectsRuntime.isPlaying) {
       setEffectsRuntime({ isPlaying: false });
     }
@@ -429,6 +439,45 @@ export const EffectsWorkbench: React.FC = () => {
     },
     [baseDuration, setEffectsRuntime]
   );
+
+  // Reverse shuttle loop for J key (-1x / -2x / -3x smooth backward scrub)
+  useEffect(() => {
+    if (shuttleSpeed >= 0 || !baseItem) return;
+    let raf = 0;
+    let lastTs = performance.now();
+    let pos = useStudioStore.getState().effectsRuntime.playhead;
+    let lastCommittedPos = pos;
+    const rate = Math.abs(shuttleSpeed);
+    const tick = (now: number) => {
+      const dt = Math.min(0.1, Math.max(0, (now - lastTs) / 1000));
+      lastTs = now;
+      pos = Math.max(0, pos - dt * rate);
+      if (Math.abs(pos - lastCommittedPos) >= 0.03 || pos <= 0.005) {
+        const rounded = pos <= 0.005 ? 0 : Number(pos.toFixed(2));
+        lastCommittedPos = pos;
+        setEffectsRuntime({ playhead: rounded, isPlaying: false });
+        setSeekSignal((n) => n + 1);
+      }
+      if (pos <= 0.005) {
+        setShuttleSpeed(0);
+        return;
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [shuttleSpeed, baseItem?.id, setEffectsRuntime]);
+
+  useEffect(() => {
+    setShuttleSpeed(0);
+  }, [baseItem?.id]);
+
+  // Keep shuttleSpeed indicator consistent if playback stops externally (e.g. reached end of video)
+  useEffect(() => {
+    if (!effectsRuntime.isPlaying && shuttleSpeed > 0) {
+      setShuttleSpeed(0);
+    }
+  }, [effectsRuntime.isPlaying, shuttleSpeed]);
 
   const handleCopyLayer = useCallback(
     (layerID: string) => {
@@ -483,8 +532,18 @@ export const EffectsWorkbench: React.FC = () => {
   }, []);
 
   const hasAnyLocalModal = Boolean(
-    effectsModal || showPoolTagManager || tagEditorTarget || missingFontConfirm
+    effectsModal || showPoolTagManager || tagEditorTarget || missingFontConfirm || showTemplateBundleModal
   );
+
+  // Stop shuttle when a modal opens so reverse scrub cannot run behind a dialog
+  useEffect(() => {
+    if (hasAnyLocalModal && shuttleSpeed !== 0) {
+      setShuttleSpeed(0);
+      if (useStudioStore.getState().effectsRuntime.isPlaying) {
+        setEffectsRuntime({ isPlaying: false });
+      }
+    }
+  }, [hasAnyLocalModal, shuttleSpeed, setEffectsRuntime]);
 
   // Keyboard & clipboard shortcuts: Escape, Space, B (split main), S (split layer), Cmd/Ctrl+C/V/D
   useEffect(() => {
@@ -553,6 +612,7 @@ export const EffectsWorkbench: React.FC = () => {
         return;
       }
       if (e.code === 'Space' && !mod && !e.altKey && baseItem) {
+        if (e.repeat) return;
         e.preventDefault();
         togglePlayback();
       } else if (
@@ -580,6 +640,7 @@ export const EffectsWorkbench: React.FC = () => {
         pauseIfPlaying();
         seekTo(e.key === 'Home' ? 0 : baseDuration);
       } else if ((e.key === 'b' || e.key === 'B') && !mod && !e.altKey && baseItem) {
+        if (e.repeat) return;
         e.preventDefault();
         const curPlayhead = useStudioStore.getState().effectsRuntime.playhead;
         void runStudioAction(() =>
@@ -593,8 +654,44 @@ export const EffectsWorkbench: React.FC = () => {
         selectedLayerRaw &&
         !selectedLayerRaw.locked
       ) {
+        if (e.repeat) return;
         e.preventDefault();
         handleSplitLayer(selectedLayerRaw.id);
+      } else if (lower === 'm' && !mod && !e.altKey && baseItem) {
+        if (e.repeat) return;
+        e.preventDefault();
+        const curPlayhead = useStudioStore.getState().effectsRuntime.playhead;
+        void runStudioAction(() =>
+          window.dramacut.addEffectsMarker(baseItem.id, { time: curPlayhead })
+        );
+      } else if (lower === 'k' && !mod && !e.altKey && baseItem) {
+        if (e.repeat) return;
+        e.preventDefault();
+        pauseIfPlaying();
+      } else if (lower === 'l' && !mod && !e.altKey && baseItem) {
+        if (e.repeat) return;
+        e.preventDefault();
+        const rt = useStudioStore.getState().effectsRuntime;
+        setShuttleSpeed((prev) => {
+          if (!rt.isPlaying || prev <= 0) return 1;
+          return prev === 1 ? 2 : prev === 2 ? 3 : 3;
+        });
+        if (!rt.isPlaying) {
+          if (rt.playhead >= baseDuration - 0.08) {
+            setEffectsRuntime({ playhead: 0, isPlaying: true });
+            setSeekSignal((n) => n + 1);
+          } else {
+            setEffectsRuntime({ isPlaying: true });
+          }
+        }
+      } else if (lower === 'j' && !mod && !e.altKey && baseItem) {
+        if (e.repeat) return;
+        e.preventDefault();
+        setEffectsRuntime({ isPlaying: false });
+        setShuttleSpeed((prev) => {
+          if (prev >= 0) return -1;
+          return prev === -1 ? -2 : prev === -2 ? -3 : -3;
+        });
       }
     };
 
@@ -1738,16 +1835,26 @@ export const EffectsWorkbench: React.FC = () => {
           {/* TAB 3: Cross-Project Multi-Layer Templates */}
           {leftTab === 'templates' && (
             <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
-              <div style={{ padding: '7px 8px', borderBottom: '1px solid var(--border)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div style={{ padding: '7px 8px', borderBottom: '1px solid var(--border)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 4 }}>
                 <span style={{ fontSize: 11.5, fontWeight: 600 }}>跨项目多层特效模板</span>
-                <button
-                  className="dc-btn dc-btn-primary dc-btn-xs"
-                  disabled={layers.length === 0}
-                  onClick={() => setEffectsModal('saveTemplateV2')}
-                >
-                  <Save size={11} />
-                  存当前为模板
-                </button>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <button
+                    className="dc-btn dc-btn-xs"
+                    title="导入或导出团队模板包（含素材与字体，跨 Mac/Win 复用）"
+                    onClick={() => setShowTemplateBundleModal(true)}
+                  >
+                    <Package size={11} />
+                    模板包
+                  </button>
+                  <button
+                    className="dc-btn dc-btn-primary dc-btn-xs"
+                    disabled={layers.length === 0}
+                    onClick={() => setEffectsModal('saveTemplateV2')}
+                  >
+                    <Save size={11} />
+                    存模板
+                  </button>
+                </div>
               </div>
 
               <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 7, display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -2127,14 +2234,21 @@ export const EffectsWorkbench: React.FC = () => {
                 duckingFloorRatio={fx.duckingFloorRatio}
                 playhead={effectsRuntime.playhead}
                 isPlaying={effectsRuntime.isPlaying}
+                playbackSpeed={shuttleSpeed > 0 ? shuttleSpeed : 1}
                 compareOriginal={effectsRuntime.compareOriginal}
                 showSafeZone={showSafeZone}
                 drawMaskMode={drawMaskMode}
                 draggingEffect={draggingEffect}
                 seekSignal={seekSignal}
                 onPlayheadUpdate={(t) => setEffectsRuntime({ playhead: t })}
-                onPausePlayback={() => setEffectsRuntime({ isPlaying: false })}
-                onEnded={() => setEffectsRuntime({ isPlaying: false })}
+                onPausePlayback={() => {
+                  setShuttleSpeed(0);
+                  setEffectsRuntime({ isPlaying: false });
+                }}
+                onEnded={() => {
+                  setShuttleSpeed(0);
+                  setEffectsRuntime({ isPlaying: false });
+                }}
                 onSelectLayer={(lid) => {
                   if (lid) {
                     setInspectSubtitleMode(false);
@@ -2188,10 +2302,33 @@ export const EffectsWorkbench: React.FC = () => {
             <button
               className="dc-btn dc-btn-primary dc-btn-xs"
               disabled={!baseItem}
+              title="播放/暂停 (Space) · 穿梭倍速预览 (J 倒放 / K 暂停 / L 1x→2x→3x 快放)"
               onClick={togglePlayback}
             >
-              {effectsRuntime.isPlaying ? <Pause size={12} /> : <Play size={12} fill="currentColor" />}
+              {effectsRuntime.isPlaying || shuttleSpeed < 0 ? (
+                <Pause size={12} />
+              ) : (
+                <Play size={12} fill="currentColor" />
+              )}
             </button>
+            {shuttleSpeed !== 0 && shuttleSpeed !== 1 && (
+              <button
+                className="dc-btn dc-btn-xs mono"
+                title="点击复位 1x 速度并暂停（快捷键 K）"
+                onClick={pauseIfPlaying}
+                style={{
+                  fontSize: 10,
+                  fontWeight: 700,
+                  padding: '1px 6px',
+                  borderColor: 'var(--accent)',
+                  color: 'var(--accent)',
+                  background: 'color-mix(in srgb, var(--accent) 16%, transparent)',
+                  flexShrink: 0
+                }}
+              >
+                {shuttleSpeed < 0 ? `◀ ${Math.abs(shuttleSpeed)}x` : `${shuttleSpeed}x ▶`}
+              </button>
+            )}
             <span
               className="mono"
               style={{
@@ -3129,6 +3266,54 @@ export const EffectsWorkbench: React.FC = () => {
                         />
                       </label>
                     </div>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, marginTop: 2 }}>
+                      <span style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>金额与徽章强调色</span>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                        {['#22C55E', '#38DEC2', '#F59E0B', '#3B82F6', '#EF4444'].map((hex) => {
+                          const active =
+                            (selectedLayer.bannerAccentColor || '#22C55E').toUpperCase() === hex;
+                          return (
+                            <button
+                              key={hex}
+                              title={hex}
+                              onClick={() =>
+                                commitLayerPatch(selectedLayer.id, { bannerAccentColor: hex })
+                              }
+                              style={{
+                                width: 16,
+                                height: 16,
+                                borderRadius: 4,
+                                background: hex,
+                                border: active
+                                  ? '2px solid var(--text-primary)'
+                                  : '1px solid var(--border)',
+                                cursor: 'pointer',
+                                padding: 0
+                              }}
+                            />
+                          );
+                        })}
+                        <input
+                          type="color"
+                          title="自定义强调色"
+                          value={selectedLayer.bannerAccentColor || '#22C55E'}
+                          onChange={(e) =>
+                            commitLayerPatch(selectedLayer.id, {
+                              bannerAccentColor: e.target.value
+                            })
+                          }
+                          style={{
+                            width: 22,
+                            height: 18,
+                            border: '1px solid var(--border)',
+                            borderRadius: 4,
+                            background: 'transparent',
+                            cursor: 'pointer',
+                            padding: 0
+                          }}
+                        />
+                      </div>
+                    </div>
                   </div>
                 )}
 
@@ -3302,6 +3487,31 @@ export const EffectsWorkbench: React.FC = () => {
                           />
                         </label>
                       </div>
+                    )}
+
+                    {selectedLayer.blendMode === '黑底去黑（滤色）' && (
+                      <label style={{ fontSize: 10.5 }}>
+                        <span>
+                          黑底亮度阈值 ({(selectedLayer.lumaThreshold ?? 0.06).toFixed(2)})
+                          <span style={{ color: 'var(--text-tertiary)', marginLeft: 4 }}>
+                            越高去黑越彻底
+                          </span>
+                        </span>
+                        <input
+                          type="range"
+                          className="dc-slider"
+                          style={{ width: '100%' }}
+                          min={0}
+                          max={0.35}
+                          step={0.01}
+                          value={selectedLayer.lumaThreshold ?? 0.06}
+                          onChange={(e) =>
+                            commitLayerPatch(selectedLayer.id, {
+                              lumaThreshold: Number(e.target.value)
+                            })
+                          }
+                        />
+                      </label>
                     )}
 
                     {selectedLayer.mediaDuration != null && selectedLayer.mediaDuration > 0.2 && (
@@ -3856,7 +4066,8 @@ export const EffectsWorkbench: React.FC = () => {
           shortcutPrefix={shortcutPrefix}
           selectedSegmentIdx={selectedSegmentIdx}
           playhead={effectsRuntime.playhead}
-          isPlaying={effectsRuntime.isPlaying}
+          isPlaying={effectsRuntime.isPlaying || shuttleSpeed < 0}
+          modalOpen={hasAnyLocalModal}
           smartDucking={fx.smartDucking}
           canUndo={Boolean(snapshot.canUndoEffects) && !snapshot.locked}
           canRedo={Boolean(snapshot.canRedoEffects) && !snapshot.locked}
@@ -3933,7 +4144,7 @@ export const EffectsWorkbench: React.FC = () => {
           onDeleteMainSegment={() => {
             if (!baseItem) return;
             void runStudioAction(() =>
-              window.dramacut.deleteEffectsVideoSegment(baseItem.id, selectedSegmentIdx)
+              window.dramacut.deleteEffectsVideoSegment(baseItem.id, selectedSegmentIdx, rippleSync)
             );
           }}
           onToggleMainSegmentMute={() => {
@@ -3945,18 +4156,43 @@ export const EffectsWorkbench: React.FC = () => {
           onSetMainSegmentSpeed={(segIdx, rate) => {
             if (!baseItem) return;
             void runStudioAction(() =>
-              window.dramacut.setEffectsVideoSegmentSpeed(baseItem.id, segIdx, rate)
+              window.dramacut.setEffectsVideoSegmentSpeed(baseItem.id, segIdx, rate, rippleSync)
             );
           }}
           onTrimMainSegment={(segIdx, newStart, newEnd) => {
             if (!baseItem) return;
             void runStudioAction(() =>
-              window.dramacut.trimEffectsVideoSegment(baseItem.id, segIdx, newStart, newEnd)
+              window.dramacut.trimEffectsVideoSegment(baseItem.id, segIdx, newStart, newEnd, rippleSync)
             );
           }}
           onResetMainCuts={() => {
             if (!baseItem) return;
             void runStudioAction(() => window.dramacut.resetEffectsVideoCuts(baseItem.id));
+          }}
+          rippleSync={rippleSync}
+          onToggleRippleSync={() => setRippleSync((v) => !v)}
+          onBatchCommitLayerTiming={(updates, actionLabel) => {
+            const vid = editScopeMode === 'videoOnly' && baseItem ? baseItem.id : null;
+            void runStudioAction(() =>
+              window.dramacut.batchUpdateEffectsLayers(updates, vid, actionLabel)
+            );
+          }}
+          onBatchDeleteLayers={(layerIDs) => {
+            void runStudioAction(() => window.dramacut.batchDeleteEffectsLayers(layerIDs));
+          }}
+          onAddMarker={(time) => {
+            if (!baseItem) return;
+            void runStudioAction(() => window.dramacut.addEffectsMarker(baseItem.id, { time }));
+          }}
+          onUpdateMarker={(markerID, patch) => {
+            if (!baseItem) return;
+            void runStudioAction(() =>
+              window.dramacut.updateEffectsMarker(baseItem.id, markerID, patch)
+            );
+          }}
+          onDeleteMarker={(markerID) => {
+            if (!baseItem) return;
+            void runStudioAction(() => window.dramacut.deleteEffectsMarker(baseItem.id, markerID));
           }}
           onQuickAddMask={() =>
             void runStudioAction(() =>
@@ -4011,6 +4247,11 @@ export const EffectsWorkbench: React.FC = () => {
             setEffectsModal(null);
           }}
           onClose={() => setEffectsModal(null)}
+        />
+      )}
+      {showTemplateBundleModal && (
+        <TemplateBundleModal
+          onClose={() => setShowTemplateBundleModal(false)}
         />
       )}
       {effectsModal === 'batchExportV2' && (
@@ -4416,361 +4657,6 @@ const QuadCheckModal: React.FC<{
               </div>
             );
           })}
-        </div>
-      </div>
-    </div>
-  );
-};
-
-const BatchExportV2Modal: React.FC<{
-  items: EffectsVideoItem[];
-  layers: EffectsLayer[];
-  templates: Array<{ id: string; name: string; layers: EffectsLayer[]; subtitleConfig?: EffectsSubtitleConfig }>;
-  stitchSlots: Array<{ id: string; name: string }>;
-  allTags: string[];
-  availableFonts: EffectsFontItem[];
-  subtitleConfig: EffectsSubtitleConfig;
-  onOpenFontManager: () => void;
-  onClose: () => void;
-}> = ({
-  items,
-  layers,
-  templates,
-  stitchSlots,
-  allTags,
-  availableFonts,
-  subtitleConfig,
-  onOpenFontManager,
-  onClose
-}) => {
-  const snapshot = useStudioStore((s) => s.snapshot);
-  const project = getCurrentProject(snapshot);
-  const checked = items.filter((i) => i.selectedForBatch);
-  const targets = checked.length > 0 ? checked : items;
-
-  const [sendToSlotID, setSendToSlotID] = useState<string>('');
-  const [showAdvanced, setShowAdvanced] = useState(false);
-  const [pickedTemplateIDs, setPickedTemplateIDs] = useState<Record<string, boolean>>({});
-  const [rotByLayer, setRotByLayer] = useState<Record<string, string>>({});
-  const [customParentDir, setCustomParentDir] = useState('');
-  const [customBatchName, setCustomBatchName] = useState('');
-  const [submitting, setSubmitting] = useState(false);
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !submitting) onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [submitting, onClose]);
-
-  const selectedTemplates = templates.filter((t) => pickedTemplateIDs[t.id]);
-  const mediaLayers = layers.filter((l) => l.kind === 'media' && l.scope === 'template');
-  const totalOutputs = targets.length * Math.max(1, selectedTemplates.length);
-
-  const exportRoot =
-    snapshot?.displaySettings.exportFolderPath || snapshot?.defaultExportFolderPath || '';
-  const projectName = project?.name || '未命名项目';
-  const activeTplName = project?.effects.activeTemplateName ?? null;
-  const defaultParentDir = getModuleExportDirPreview(exportRoot, projectName, 'effects');
-  const activeParentDir = customParentDir.trim() || defaultParentDir;
-  const defaultBatchName = buildEffectsBatchFolderName({
-    templateNames:
-      selectedTemplates.length > 0
-        ? selectedTemplates.map((t) => t.name)
-        : activeTplName
-          ? [activeTplName]
-          : [],
-    outputCount: Math.max(1, totalOutputs),
-    fallbackLabel: '多层特效'
-  });
-  const effectiveBatchName = sanitizeNameSegment(
-    customBatchName.trim() || defaultBatchName,
-    64,
-    defaultBatchName
-  );
-  const previewFolderPath = joinDisplayPath(activeParentDir, effectiveBatchName);
-  const firstSampleFile =
-    targets.length > 0
-      ? `${buildEffectsExportStem({
-          projectName,
-          baseVideoName: targets[0].name,
-          templateName: selectedTemplates[0]?.name ?? activeTplName,
-          durationSeconds: getEffectiveVideoDuration(targets[0]),
-          batchIndex: 1,
-          includeProjectName: Boolean(snapshot?.displaySettings.includeProjectNameInExport)
-        })}.mp4`
-      : '';
-
-  const missingFonts = useMemo(() => {
-    const targetIDs = targets.map((t) => t.id);
-    if (selectedTemplates.length === 0) {
-      return findMissingFontsInLayers(layers, items, availableFonts, targetIDs, subtitleConfig);
-    }
-    const mergedMap = new Map<string, MissingFontReference>();
-    for (const tpl of selectedTemplates) {
-      const checkLayers = [
-        ...tpl.layers,
-        ...layers.filter((l) => l.scope === 'videoOnly')
-      ];
-      const tplMissing = findMissingFontsInLayers(
-        checkLayers,
-        items,
-        availableFonts,
-        targetIDs,
-        tpl.subtitleConfig ?? subtitleConfig
-      );
-      for (const mf of tplMissing) {
-        const existing = mergedMap.get(mf.fontId);
-        if (!existing) {
-          mergedMap.set(mf.fontId, { ...mf, layerNames: [...mf.layerNames] });
-        } else {
-          for (const ln of mf.layerNames) {
-            if (!existing.layerNames.includes(ln)) existing.layerNames.push(ln);
-          }
-        }
-      }
-    }
-    return Array.from(mergedMap.values());
-  }, [selectedTemplates, layers, items, availableFonts, targets, subtitleConfig]);
-
-  return (
-    <div className="dc-modal-backdrop" onClick={() => { if (!submitting) onClose(); }}>
-      <div className="dc-modal" onClick={(e) => e.stopPropagation()} style={{ width: 500, padding: 16, gap: 12 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <strong style={{ fontSize: 14 }}>批量统一套用多层特效导出</strong>
-          <button disabled={submitting} onClick={onClose}><X size={16} /></button>
-        </div>
-
-        <div style={{ padding: 10, borderRadius: 8, background: 'var(--card)', border: '1px solid var(--border)', fontSize: 12, display: 'flex', flexDirection: 'column', gap: 4 }}>
-          <div>
-            将为 <strong>{targets.length} 条视频</strong> 统一应用当前 <strong>{layers.filter((l) => l.visible).length} 层特效</strong>，预计输出 <strong>{totalOutputs} 条成片</strong>。
-          </div>
-          <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-            • 已单独微调位置/打码或裁剪主轨的视频，会自动保留各自专属微调与剪辑结果。
-          </div>
-        </div>
-
-        {missingFonts.length > 0 && (
-          <div
-            style={{
-              padding: 10,
-              borderRadius: 8,
-              background: 'color-mix(in srgb, var(--warning) 12%, var(--card))',
-              border: '1px solid var(--warning)',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 6
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 600, color: 'var(--warning)' }}>
-              <AlertTriangle size={14} />
-              检测到 {missingFonts.length} 款字体缺失，导出将回退为系统默认字体
-            </div>
-            <div style={{ fontSize: 11, color: 'var(--text-secondary)', lineHeight: 1.45 }}>
-              {missingFonts.map((m) => `「${m.fontLabel}」（${m.layerNames.join('、')}）`).join('；')}
-            </div>
-            <div>
-              <button
-                type="button"
-                className="dc-btn dc-btn-xs dc-btn-primary"
-                onClick={onOpenFontManager}
-              >
-                去字体库补导字体
-              </button>
-            </div>
-          </div>
-        )}
-
-        {stitchSlots.length > 0 && (
-          <label style={{ fontSize: 11.5, display: 'flex', flexDirection: 'column', gap: 4 }}>
-            <span>导出完成后自动送入「拼接台」槽位（可选）</span>
-            <select
-              className="dc-select"
-              value={sendToSlotID}
-              onChange={(e) => setSendToSlotID(e.target.value)}
-            >
-              <option value="">仅导出到文件夹，不送入拼接台</option>
-              {stitchSlots.map((sl) => (
-                <option key={sl.id} value={sl.id}>
-                  自动送入拼接台槽位：{sl.name}
-                </option>
-              ))}
-            </select>
-          </label>
-        )}
-
-        {/* Advanced Fission & Tag Pool Rotation */}
-        <div style={{ borderRadius: 8, border: '1px solid var(--border)', overflow: 'hidden' }}>
-          <button
-            onClick={() => setShowAdvanced((v) => !v)}
-            style={{
-              width: '100%',
-              padding: '8px 10px',
-              background: 'var(--card)',
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              fontSize: 11.5,
-              fontWeight: 600,
-              color: 'var(--accent)'
-            }}
-          >
-            <span>进阶裂变选项（标签池素材轮换 / 多模板交叉裂变）</span>
-            <span>{showAdvanced ? '收起 ▲' : '展开 ▼'}</span>
-          </button>
-
-          {showAdvanced && (
-            <div style={{ padding: 10, display: 'flex', flexDirection: 'column', gap: 10, background: 'var(--surface)' }}>
-              {mediaLayers.length > 0 && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-                  <div style={{ fontSize: 11, fontWeight: 600 }}>单层按标签池轮换素材（防素材同质化）</div>
-                  {mediaLayers.map((ml) => (
-                    <div key={ml.id} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                      <span className="truncate" style={{ fontSize: 11 }}>{ml.name}</span>
-                      <select
-                        className="dc-select"
-                        style={{ fontSize: 11, padding: '3px 6px' }}
-                        value={rotByLayer[ml.id] ?? ''}
-                        onChange={(e) =>
-                          setRotByLayer((prev) => ({ ...prev, [ml.id]: e.target.value }))
-                        }
-                      >
-                        <option value="">固定使用当前素材</option>
-                        {allTags.map((tg) => (
-                          <option key={tg} value={tg}>
-                            从 #{tg} 标签池轮换抽素材
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {templates.length > 0 && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-                  <div style={{ fontSize: 11, fontWeight: 600 }}>勾选多套模板批量裂变（不勾选则仅用当前画布模板）</div>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 110, overflowY: 'auto' }}>
-                    {templates.map((t) => (
-                      <label key={t.id} style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11 }}>
-                        <input
-                          type="checkbox"
-                          checked={Boolean(pickedTemplateIDs[t.id])}
-                          onChange={(e) =>
-                            setPickedTemplateIDs((p) => ({ ...p, [t.id]: e.target.checked }))
-                          }
-                        />
-                        {t.name}（{t.layers.length} 层）
-                      </label>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-
-        {/* Export Destination & Batch Folder Preview */}
-        <div
-          style={{
-            padding: 10,
-            borderRadius: 8,
-            background: 'var(--card)',
-            border: '1px solid var(--border)',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 7
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-            <span style={{ fontSize: 11.5, fontWeight: 600 }}>导出位置与批次目录</span>
-            <div style={{ display: 'flex', gap: 4 }}>
-              <button
-                className="dc-btn dc-btn-xs"
-                onClick={async () => {
-                  try {
-                    const picked = await window.dramacut.pickFilesOrFolders({
-                      title: '选择本次特效批量导出父目录',
-                      multiple: false,
-                      directories: true
-                    });
-                    if (picked[0]) setCustomParentDir(picked[0]);
-                  } catch (err) {
-                    const errSnap = await window.dramacut
-                      .setStatusMessage(formatIPCError(err))
-                      .catch(() => null);
-                    if (errSnap) useStudioStore.getState().setSnapshot(errSnap);
-                  }
-                }}
-              >
-                <FolderOpen size={11} />
-                换目录…
-              </button>
-              {customParentDir && (
-                <button
-                  className="dc-btn dc-btn-xs"
-                  onClick={() => setCustomParentDir('')}
-                >
-                  恢复默认
-                </button>
-              )}
-            </div>
-          </div>
-
-          <input
-            className="dc-input"
-            style={{ fontSize: 11.5 }}
-            placeholder={`批次文件夹名（默认：${defaultBatchName}）`}
-            value={customBatchName}
-            onChange={(e) => setCustomBatchName(e.target.value)}
-          />
-
-          <div
-            className="mono"
-            style={{
-              fontSize: 10.5,
-              color: 'var(--text-tertiary)',
-              lineHeight: 1.45,
-              wordBreak: 'break-all'
-            }}
-          >
-            <div>保存至：{previewFolderPath}</div>
-            {firstSampleFile && <div>首条示例：{firstSampleFile}</div>}
-          </div>
-        </div>
-
-        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-          <button className="dc-btn" disabled={submitting} onClick={onClose}>取消</button>
-          <button
-            className="dc-btn dc-btn-primary"
-            disabled={submitting || targets.length === 0}
-            onClick={async () => {
-              if (submitting) return;
-              setSubmitting(true);
-              try {
-                const cleanedRot: Record<string, string> = {};
-                for (const [k, v] of Object.entries(rotByLayer)) {
-                  if (v) cleanedRot[k] = v;
-                }
-                const snap = await runStudioAction(() =>
-                  window.dramacut.enqueueEffectsV2Batch({
-                    itemIDs: targets.map((i) => i.id),
-                    autoSendToStitchSlotID: sendToSlotID || null,
-                    templateIDs: selectedTemplates.map((t) => t.id),
-                    tagRotationByLayerID: cleanedRot,
-                    customParentDir: customParentDir.trim() || null,
-                    batchName: customBatchName.trim() || null
-                  })
-                );
-                if (snap) onClose();
-              } finally {
-                setSubmitting(false);
-              }
-            }}
-          >
-            加入导出队列 ({totalOutputs} 条){missingFonts.length > 0 ? ' · 按默认字体' : ''}
-          </button>
         </div>
       </div>
     </div>

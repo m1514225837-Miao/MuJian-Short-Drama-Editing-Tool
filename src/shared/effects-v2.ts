@@ -19,6 +19,7 @@ import type {
   EffectsTagGroup,
   EffectsTextStylePreset,
   EffectsTextStyleSpec,
+  EffectsTimelineMarker,
   EffectsVideoItem,
   EffectsVideoSegment,
   EffectsWalletBadgeStyle,
@@ -205,6 +206,7 @@ export const DEFAULT_EFFECTS_TAG_CATALOG: EffectsTagDef[] = [
   { id: 'builtin:region_br', name: '巴西', defaultName: '巴西', group: '投放地区', color: '#22C55E', builtin: true },
   { id: 'builtin:region_id', name: '印尼', defaultName: '印尼', group: '投放地区', color: '#F97316', builtin: true },
   { id: 'builtin:region_eu', name: '欧洲', defaultName: '欧洲', group: '投放地区', color: '#6366F1', builtin: true },
+  { id: 'builtin:region_latam', name: '拉美', defaultName: '拉美', group: '投放地区', color: '#EAB308', builtin: true },
   { id: 'builtin:region_zh', name: '中文', defaultName: '中文', group: '投放地区', color: '#E11D48', builtin: true },
   // 画面属性
   { id: 'builtin:attr_alpha', name: '透明通道', defaultName: '透明通道', group: '画面属性', color: '#2DD4BF', builtin: true },
@@ -1588,6 +1590,18 @@ export function isLayerSpeedAdjustable(layer: Pick<EffectsLayer, 'kind' | 'media
 export function buildFFmpegAtempoFilter(rate?: number | null): string | null {
   const r = normalizePlaybackRate(rate);
   if (Math.abs(r - 1.0) < 0.005) return null;
+  return buildExactFFmpegAtempoFilter(r);
+}
+
+/**
+ * Builds an FFmpeg `atempo` filter chain WITHOUT 2-decimal rounding or tight [0.25, 4.0] clamping
+ * so fine dedup speed multipliers (e.g. 1.0149x or 4.0 * 1.02 = 4.08x) stay frame-accurate with setpts.
+ */
+export function buildExactFFmpegAtempoFilter(rate?: number | null): string | null {
+  const n = Number(rate);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const r = Math.max(0.2, Math.min(4.5, n));
+  if (Math.abs(r - 1.0) < 0.0005) return null;
   const parts: string[] = [];
   let rem = r;
   while (rem > 2.0) {
@@ -1598,7 +1612,7 @@ export function buildFFmpegAtempoFilter(rate?: number | null): string | null {
     parts.push('atempo=0.5');
     rem /= 0.5;
   }
-  if (Math.abs(rem - 1.0) > 0.001) {
+  if (Math.abs(rem - 1.0) > 0.0002) {
     parts.push(`atempo=${rem.toFixed(4)}`);
   }
   return parts.length > 0 ? parts.join(',') : null;
@@ -2523,6 +2537,307 @@ export function setVideoSegmentPlaybackRate(
   if (index < 0 || index >= segments.length) return segments;
   const rate = normalizePlaybackRate(nextRate);
   return segments.map((s, i) => (i === index ? { ...s, playbackRate: rate } : s));
+}
+
+export function computeSegmentTimelineSpan(
+  segments: EffectsVideoSegment[],
+  index: number
+): { start: number; end: number; duration: number } | null {
+  if (index < 0 || index >= segments.length) return null;
+  let cursor = 0;
+  for (let i = 0; i < segments.length; i++) {
+    const dur = segmentEffectiveDuration(segments[i]);
+    if (i === index) {
+      return {
+        start: Number(cursor.toFixed(3)),
+        end: Number((cursor + dur).toFixed(3)),
+        duration: Number(dur.toFixed(3))
+      };
+    }
+    cursor += dur;
+  }
+  return null;
+}
+
+export interface MainTrackRippleSyncResult {
+  shiftedLayerCount: number;
+  shiftedCueCount: number;
+  removedCueCount: number;
+  shiftedMarkerCount: number;
+  removedMarkerCount: number;
+}
+
+/**
+ * Ripple-syncs overlay layers (`fromStart`), subtitle cues, and timeline markers
+ * after a main-track segment delete, trim, or speed change.
+ *
+ * Isolation rule:
+ * - For `videoOnly` layers (owned by `item`) or single-video workspaces (`totalVideoCount <= 1`),
+ *   updates `layer.startOffset` directly (and clears redundant `startOffset` override).
+ * - For shared `template` layers in multi-video batches (`totalVideoCount > 1`),
+ *   writes shifted `startOffset` into `item.layerOverrides[layer.id]` so sibling videos stay intact.
+ */
+export function applyMainTrackRippleSync(params: {
+  item: EffectsVideoItem;
+  layers: EffectsLayer[];
+  totalVideoCount: number;
+  pivotTime: number;
+  deltaSeconds: number;
+  deletedWindow?: { start: number; end: number } | null;
+  rescaledWindow?: { start: number; end: number; scale: number } | null;
+  beforeVideo?: Pick<EffectsVideoItem, 'duration' | 'segments' | 'slotSpans'>;
+}): MainTrackRippleSyncResult {
+  const { item, layers, totalVideoCount, deletedWindow, rescaledWindow } = params;
+  const delta = Number(params.deltaSeconds.toFixed(3));
+  const pivot = Math.max(0, Number(params.pivotTime.toFixed(3)));
+  const result: MainTrackRippleSyncResult = {
+    shiftedLayerCount: 0,
+    shiftedCueCount: 0,
+    removedCueCount: 0,
+    shiftedMarkerCount: 0,
+    removedMarkerCount: 0
+  };
+  if (Math.abs(delta) < 0.005 && !deletedWindow && !rescaledWindow) {
+    return result;
+  }
+
+  const refVideo = params.beforeVideo ?? item;
+  const EPS = 0.05;
+  const STRICT_EPS = 0.005;
+
+  // 0. Update stitch slotSpans first and record which slot starts shifted by `delta`,
+  //    so slot-bound layers are NOT double-shifted (`2 * delta`).
+  const shiftedSlotNames = new Set<string>();
+  if (Array.isArray(item.slotSpans) && item.slotSpans.length > 0) {
+    const nextSpans = [];
+    for (const span of item.slotSpans) {
+      if (deletedWindow && span.start >= deletedWindow.start - STRICT_EPS && span.end <= deletedWindow.end + STRICT_EPS) {
+        continue;
+      }
+      let ns = span.start;
+      let ne = span.end;
+      if (deletedWindow) {
+        if (ns >= deletedWindow.end - STRICT_EPS) {
+          ns = Math.max(0, ns + delta);
+          shiftedSlotNames.add(span.name);
+        } else if (ns > deletedWindow.start + STRICT_EPS) {
+          ns = deletedWindow.start;
+        }
+        if (ne >= deletedWindow.end - STRICT_EPS) {
+          ne = Math.max(ns, ne + delta);
+        } else if (ne > deletedWindow.start + STRICT_EPS) {
+          ne = deletedWindow.start;
+        }
+      } else if (rescaledWindow) {
+        if (ns >= rescaledWindow.end - STRICT_EPS) {
+          ns = Math.max(0, ns + delta);
+          shiftedSlotNames.add(span.name);
+        } else if (ns > rescaledWindow.start + STRICT_EPS) {
+          ns = rescaledWindow.start + (ns - rescaledWindow.start) * rescaledWindow.scale;
+        }
+        if (ne >= rescaledWindow.end - STRICT_EPS) {
+          ne = Math.max(ns, ne + delta);
+        } else if (ne > rescaledWindow.start + STRICT_EPS) {
+          ne = rescaledWindow.start + (ne - rescaledWindow.start) * rescaledWindow.scale;
+        }
+      } else {
+        if (ns >= pivot - STRICT_EPS) {
+          ns = Math.max(0, ns + delta);
+          shiftedSlotNames.add(span.name);
+        }
+        if (ne > pivot + STRICT_EPS) {
+          ne = Math.max(ns, ne + delta);
+        }
+      }
+      if (ne - ns >= 0.05) {
+        nextSpans.push({
+          ...span,
+          start: Number(ns.toFixed(3)),
+          end: Number(ne.toFixed(3))
+        });
+      }
+    }
+    item.slotSpans = nextSpans;
+  }
+
+  // 1. Shift `fromStart` overlay & audio layers visible on this video
+  for (const layer of layers) {
+    if (!isLayerVisibleOnVideo(layer, item)) continue;
+    const eff = getEffectiveLayerForVideo(layer, item);
+    if (eff.timingMode !== 'fromStart') continue;
+
+    const rng = resolveLayerTimeRange(eff, refVideo);
+    // Avoid double-shifting layers anchored inside a downstream stitch slot whose start already moved!
+    if (rng.boundSlotName && shiftedSlotNames.has(rng.boundSlotName)) {
+      continue;
+    }
+    const effStart = rng.outOfBounds ? Math.max(0, Number(eff.startOffset) || 0) : rng.start;
+
+    let nextStartOffset: number | null = null;
+    if (deletedWindow && effStart >= deletedWindow.start + STRICT_EPS && effStart < deletedWindow.end - STRICT_EPS) {
+      // Layer began inside the deleted/cut-away window -> clamp cleanly to the cut point (never backward into previous seg)
+      const shiftBack = effStart - deletedWindow.start;
+      nextStartOffset = Math.max(0, Number((Math.max(0, eff.startOffset) - shiftBack).toFixed(2)));
+    } else if (
+      rescaledWindow &&
+      effStart >= rescaledWindow.start + STRICT_EPS &&
+      effStart < rescaledWindow.end - STRICT_EPS
+    ) {
+      // Layer began inside a sped-up/slowed-down segment -> rescale offset proportionally
+      const newTimelineStart =
+        rescaledWindow.start + (effStart - rescaledWindow.start) * rescaledWindow.scale;
+      const offsetDelta = newTimelineStart - effStart;
+      nextStartOffset = Math.max(0, Number((Math.max(0, eff.startOffset) + offsetDelta).toFixed(2)));
+    } else if (deletedWindow ? effStart >= deletedWindow.end - EPS : effStart >= pivot - EPS) {
+      nextStartOffset = Math.max(0, Number((Math.max(0, eff.startOffset) + delta).toFixed(2)));
+    }
+
+    if (nextStartOffset === null || Math.abs(nextStartOffset - eff.startOffset) < 0.005) {
+      continue;
+    }
+
+    const usePerVideoOverride = layer.scope === 'template' && totalVideoCount > 1;
+    if (usePerVideoOverride) {
+      if (!item.layerOverrides) item.layerOverrides = {};
+      item.layerOverrides[layer.id] = {
+        ...(item.layerOverrides[layer.id] ?? {}),
+        startOffset: nextStartOffset
+      };
+    } else {
+      layer.startOffset = nextStartOffset;
+      if (item.layerOverrides?.[layer.id]?.startOffset !== undefined) {
+        delete item.layerOverrides[layer.id].startOffset;
+        if (Object.keys(item.layerOverrides[layer.id]).length === 0) {
+          delete item.layerOverrides[layer.id];
+          if (Object.keys(item.layerOverrides).length === 0) {
+            item.layerOverrides = null;
+          }
+        }
+      }
+    }
+    result.shiftedLayerCount += 1;
+  }
+
+  // 2. Shift, rescale, or prune subtitle cues
+  if (Array.isArray(item.subtitleCues) && item.subtitleCues.length > 0) {
+    const nextCues: SubtitleCue[] = [];
+    for (const cue of item.subtitleCues) {
+      if (deletedWindow) {
+        if (cue.start >= deletedWindow.start - EPS && cue.end <= deletedWindow.end + EPS) {
+          result.removedCueCount += 1;
+          continue;
+        }
+        if (cue.end <= deletedWindow.start + STRICT_EPS) {
+          nextCues.push(cue);
+          continue;
+        }
+        if (cue.start >= deletedWindow.end - EPS) {
+          const ns = Math.max(0, Number((cue.start + delta).toFixed(3)));
+          const ne = Math.max(ns + 0.1, Number((cue.end + delta).toFixed(3)));
+          nextCues.push({ ...cue, start: ns, end: ne });
+          result.shiftedCueCount += 1;
+          continue;
+        }
+        // Straddling cue: collapse deleted window
+        const ns = cue.start < deletedWindow.start ? cue.start : deletedWindow.start;
+        const ne =
+          cue.end > deletedWindow.end
+            ? Number((cue.end + delta).toFixed(3))
+            : deletedWindow.start;
+        if (ne - ns >= 0.1) {
+          nextCues.push({
+            ...cue,
+            start: Math.max(0, Number(ns.toFixed(3))),
+            end: Math.max(ns + 0.1, Number(ne.toFixed(3)))
+          });
+          result.shiftedCueCount += 1;
+        } else {
+          result.removedCueCount += 1;
+        }
+      } else if (rescaledWindow) {
+        const mapPoint = (t: number): number => {
+          if (t <= rescaledWindow.start + STRICT_EPS) return t;
+          if (t >= rescaledWindow.end - STRICT_EPS) return Math.max(0, t + delta);
+          return rescaledWindow.start + (t - rescaledWindow.start) * rescaledWindow.scale;
+        };
+        const ns = Number(mapPoint(cue.start).toFixed(3));
+        const ne = Number(Math.max(ns + 0.1, mapPoint(cue.end)).toFixed(3));
+        if (Math.abs(ns - cue.start) >= 0.005 || Math.abs(ne - cue.end) >= 0.005) {
+          nextCues.push({ ...cue, start: ns, end: ne });
+          result.shiftedCueCount += 1;
+        } else {
+          nextCues.push(cue);
+        }
+      } else {
+        if (cue.start >= pivot - EPS) {
+          const ns = Math.max(0, Number((cue.start + delta).toFixed(3)));
+          const ne = Math.max(ns + 0.1, Number((cue.end + delta).toFixed(3)));
+          nextCues.push({ ...cue, start: ns, end: ne });
+          result.shiftedCueCount += 1;
+        } else if (cue.end > pivot + EPS) {
+          const ne = Math.max(cue.start + 0.1, Number((cue.end + delta).toFixed(3)));
+          nextCues.push({ ...cue, end: ne });
+          result.shiftedCueCount += 1;
+        } else {
+          nextCues.push(cue);
+        }
+      }
+    }
+    item.subtitleCues = nextCues;
+  }
+
+  // 3. Shift, rescale, or prune timeline markers
+  if (Array.isArray(item.markers) && item.markers.length > 0) {
+    const nextMarkers: EffectsTimelineMarker[] = [];
+    for (const marker of item.markers) {
+      if (deletedWindow) {
+        if (marker.time >= deletedWindow.start + 0.02 && marker.time <= deletedWindow.end - 0.02) {
+          result.removedMarkerCount += 1;
+          continue;
+        }
+        if (marker.time >= deletedWindow.end - EPS) {
+          nextMarkers.push({
+            ...marker,
+            time: Math.max(0, Number((marker.time + delta).toFixed(3)))
+          });
+          result.shiftedMarkerCount += 1;
+        } else {
+          nextMarkers.push(marker);
+        }
+      } else if (rescaledWindow) {
+        if (marker.time >= rescaledWindow.end - EPS) {
+          nextMarkers.push({
+            ...marker,
+            time: Math.max(0, Number((marker.time + delta).toFixed(3)))
+          });
+          result.shiftedMarkerCount += 1;
+        } else if (marker.time > rescaledWindow.start + STRICT_EPS) {
+          const nt =
+            rescaledWindow.start + (marker.time - rescaledWindow.start) * rescaledWindow.scale;
+          nextMarkers.push({
+            ...marker,
+            time: Math.max(0, Number(nt.toFixed(3)))
+          });
+          result.shiftedMarkerCount += 1;
+        } else {
+          nextMarkers.push(marker);
+        }
+      } else {
+        if (marker.time >= pivot - EPS) {
+          nextMarkers.push({
+            ...marker,
+            time: Math.max(0, Number((marker.time + delta).toFixed(3)))
+          });
+          result.shiftedMarkerCount += 1;
+        } else {
+          nextMarkers.push(marker);
+        }
+      }
+    }
+    item.markers = nextMarkers;
+  }
+
+  return result;
 }
 
 // ============================================================================
@@ -3577,7 +3892,9 @@ export function drawDynamicBannerOnCanvas(
           ? 'P'
           : layer.bannerWalletStyle === 'DANA'
             ? 'D'
-            : '$';
+            : (layer.bannerAmountText ?? '').includes('€')
+              ? '€'
+              : '$';
   ctx.fillStyle = '#FFFFFF';
   ctx.font = `700 ${Math.round(iconSize * 0.56)}px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif`;
   ctx.textAlign = 'center';
@@ -4096,11 +4413,26 @@ export function splitSubtitleCueAt(
         : splitStringSmart(cue.originalText)
       : [undefined, undefined];
 
+  let leftTranslations: Record<string, string> | undefined;
+  let rightTranslations: Record<string, string> | undefined;
+  if (cue.translations && Object.keys(cue.translations).length > 0) {
+    leftTranslations = {};
+    rightTranslations = {};
+    for (const [lang, val] of Object.entries(cue.translations)) {
+      if (val && val.trim()) {
+        const [lt, rt] = splitStringSmart(val);
+        leftTranslations[lang] = lt;
+        rightTranslations[lang] = rt;
+      }
+    }
+  }
+
   const left: SubtitleCue = {
     ...cue,
     end: t,
     text: leftText,
     translation: leftTrans,
+    ...(leftTranslations ? { translations: leftTranslations } : {}),
     ...(leftOrig !== undefined ? { originalText: leftOrig } : {})
   };
   const right: SubtitleCue = {
@@ -4109,6 +4441,7 @@ export function splitSubtitleCueAt(
     start: t,
     text: rightText,
     translation: rightTrans,
+    ...(rightTranslations ? { translations: rightTranslations } : {}),
     ...(rightOrig !== undefined ? { originalText: rightOrig } : {}),
     ...(cue.coverBox ? { coverBox: structuredClone(cue.coverBox) } : {})
   };
@@ -4218,6 +4551,10 @@ export function remapMontageDialoguesToSubtitleCues(
         const mappedStart = Number((cursor + (ovStart - clipStart)).toFixed(3));
         const mappedEnd = Number((cursor + (ovEnd - clipStart)).toFixed(3));
         const trans = targetCode ? (seg.translations?.[targetCode] ?? '').trim() : '';
+        const allTrans =
+          seg.translations && Object.keys(seg.translations).length > 0
+            ? { ...seg.translations }
+            : undefined;
 
         out.push({
           id: makeID(),
@@ -4225,6 +4562,7 @@ export function remapMontageDialoguesToSubtitleCues(
           end: mappedEnd,
           text,
           translation: trans,
+          ...(allTrans ? { translations: allTrans } : {}),
           originalText: text,
           enabled: workMode !== 'patchSelected',
           coverOriginal: workMode === 'patchSelected'
@@ -4267,12 +4605,17 @@ export function remapRawDialoguesToEffectsTimeline(
       if (!(mappedEnd - mappedStart >= 0.1)) continue;
 
       const trans = targetCode ? (d.translations?.[targetCode] ?? '').trim() : '';
+      const allTrans =
+        d.translations && Object.keys(d.translations).length > 0
+          ? { ...d.translations }
+          : undefined;
       out.push({
         id: makeID(),
         start: mappedStart,
         end: mappedEnd,
         text,
         translation: trans,
+        ...(allTrans ? { translations: allTrans } : {}),
         originalText: text,
         enabled: workMode !== 'patchSelected',
         coverOriginal: workMode === 'patchSelected'

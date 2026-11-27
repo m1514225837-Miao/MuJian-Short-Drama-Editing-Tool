@@ -10,6 +10,7 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
+  Layers,
   Maximize2,
   Pencil,
   Plus,
@@ -43,7 +44,7 @@ import {
 } from '@shared/media-search';
 import { clock, fileManagerLabel, formatFileSize, formatShortDate, pathStem, toMediaURL } from '@shared/theme';
 import { LayoutMetrics } from '@shared/episode-parser';
-import { formatIPCError, runStudioAction, useStudioStore } from '../store/useStudioStore';
+import { formatIPCError, getCurrentProject, runStudioAction, useStudioStore } from '../store/useStudioStore';
 import {
   VerticalSplitHandle,
   loadSplitNum,
@@ -216,6 +217,27 @@ export const MediaLibraryView: React.FC = () => {
     y: number;
     file: LocalMediaFile;
   } | null>(null);
+  const [stitchPushPicker, setStitchPushPicker] = useState<{
+    x: number;
+    y: number;
+    files: LocalMediaFile[];
+  } | null>(null);
+
+  const currentStitchSlots = getCurrentProject(snapshot)?.stitch.slots ?? [];
+
+  useEffect(() => {
+    if (!stitchPushPicker) return;
+    const onDown = () => setStitchPushPicker(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setStitchPushPicker(null);
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [stitchPushPicker]);
 
   // Trigger re-render when cached thumbnails/durations arrive
   const [thumbRevision, setThumbRevision] = useState(0);
@@ -932,6 +954,28 @@ export const MediaLibraryView: React.FC = () => {
             >
               <Sparkles size={13} />
               导入混剪台
+            </button>
+          )}
+          {entry.file.kind === 'video' && currentStitchSlots.length > 0 && (
+            <button
+              className="dc-btn"
+              title="直接推入当前项目拼接台指定槽位"
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                const rect = e.currentTarget.getBoundingClientRect();
+                setStitchPushPicker((prev) =>
+                  prev && prev.files.length === 1 && prev.files[0].path === entry.file.path
+                    ? null
+                    : {
+                        x: rect.left,
+                        y: rect.top - 10,
+                        files: [entry.file]
+                      }
+                );
+              }}
+            >
+              <Layers size={13} />
+              送拼接 ▾
             </button>
           )}
           <button
@@ -2224,6 +2268,33 @@ export const MediaLibraryView: React.FC = () => {
               </>
             )}
 
+            {pickedEntries.some((e) => e.file.kind === 'video') && currentStitchSlots.length > 0 && (
+              <button
+                className="dc-btn dc-btn-xs"
+                style={{ borderRadius: 999 }}
+                title="将选中的视频批量推入拼接台指定槽位"
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  const videos = pickedEntries
+                    .filter((item) => item.file.kind === 'video')
+                    .map((item) => item.file);
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  setStitchPushPicker((prev) =>
+                    prev
+                      ? null
+                      : {
+                          x: rect.left,
+                          y: rect.top - 10,
+                          files: videos
+                        }
+                  );
+                }}
+              >
+                <Layers size={11} />
+                送拼接槽 ▾
+              </button>
+            )}
+
             <button
               className="dc-btn dc-btn-xs"
               style={{ borderRadius: 999 }}
@@ -2347,6 +2418,33 @@ export const MediaLibraryView: React.FC = () => {
             </button>
           )}
 
+          {contextMenu.file.kind === 'video' && currentStitchSlots.length > 0 && (
+            <>
+              <div className="dc-context-sep" />
+              <div style={{ padding: '3px 10px', fontSize: 10, color: 'var(--text-tertiary)', fontWeight: 600 }}>
+                送入拼接台槽位
+              </div>
+              {currentStitchSlots.map((slot, idx) => (
+                <button
+                  key={slot.id}
+                  className="dc-context-item"
+                  onClick={async () => {
+                    const target = contextMenu.file;
+                    setContextMenu(null);
+                    await runStudioAction(() =>
+                      window.dramacut.importMediaFilesToStitchSlot([target], slot.id)
+                    );
+                  }}
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    <Layers size={12} color="var(--accent)" />
+                    {idx + 1}. {slot.name}
+                  </span>
+                </button>
+              ))}
+            </>
+          )}
+
           <button
             className="dc-context-item"
             onClick={() => {
@@ -2411,6 +2509,77 @@ export const MediaLibraryView: React.FC = () => {
               移到废纸篓
             </span>
           </button>
+        </div>
+      )}
+
+      {/* STITCH SLOT PICKER POPOVER (Drawer / Multi-select bar) */}
+      {stitchPushPicker && (
+        <div
+          className="dc-context-menu"
+          style={{
+            left: Math.max(8, Math.min(stitchPushPicker.x, winSize.w - 264)),
+            top: Math.max(
+              8,
+              Math.min(
+                stitchPushPicker.y > winSize.h - 240
+                  ? stitchPushPicker.y - Math.min(260, 52 + currentStitchSlots.length * 32)
+                  : stitchPushPicker.y,
+                winSize.h - 220
+              )
+            ),
+            width: 248,
+            maxWidth: 'calc(100vw - 16px)',
+            maxHeight: 280,
+            overflowY: 'auto',
+            zIndex: 85
+          }}
+          onMouseDown={(e) => e.stopPropagation()}
+        >
+          <div style={{ padding: '4px 10px', fontSize: 10.5, color: 'var(--text-tertiary)', fontWeight: 600 }}>
+            推送 {stitchPushPicker.files.length} 个视频到拼接槽
+          </div>
+          <div className="dc-context-sep" />
+          {currentStitchSlots.map((slot, idx) => (
+            <div key={slot.id} style={{ display: 'flex', alignItems: 'center', gap: 4, paddingRight: 4, minWidth: 0 }}>
+              <button
+                className="dc-context-item"
+                style={{ flex: 1, minWidth: 0 }}
+                onClick={async () => {
+                  const files = stitchPushPicker.files;
+                  setStitchPushPicker(null);
+                  const snap = await runStudioAction(() =>
+                    window.dramacut.importMediaFilesToStitchSlot(files, slot.id)
+                  );
+                  if (snap && !snap.issue && !snap.locked) setSelectedPaths({});
+                }}
+              >
+                <span className="truncate" style={{ display: 'block', minWidth: 0 }}>
+                  {idx + 1}. {slot.name}{' '}
+                  <span style={{ fontSize: 10, color: 'var(--text-tertiary)' }}>
+                    ({slot.items.length})
+                  </span>
+                </span>
+              </button>
+              <button
+                className="dc-btn dc-btn-xs"
+                style={{ padding: '2px 5px', fontSize: 10, flexShrink: 0 }}
+                title="推入该槽位并跳转到拼接台"
+                onClick={async () => {
+                  const files = stitchPushPicker.files;
+                  setStitchPushPicker(null);
+                  const snap = await runStudioAction(() =>
+                    window.dramacut.importMediaFilesToStitchSlot(files, slot.id)
+                  );
+                  if (snap && !snap.issue && !snap.locked) {
+                    setSelectedPaths({});
+                    setActiveModule('stitch');
+                  }
+                }}
+              >
+                跳转
+              </button>
+            </div>
+          ))}
         </div>
       )}
 

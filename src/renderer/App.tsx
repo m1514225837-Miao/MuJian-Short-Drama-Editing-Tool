@@ -1,6 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { getPalette, resolveIsDark, type StudioPalette } from '@shared/theme';
-import { drawEffectsOverlay } from '@shared/effects-canvas';
 import { drawLayerOverlayToCanvas, drawSubtitleCueOnCanvas } from '@shared/effects-v2';
 import {
   ensureFontLoadedForLayer,
@@ -90,20 +89,12 @@ function applyPaletteVariables(palette: StudioPalette): void {
   root.setProperty('--text-tertiary', palette.textTertiary);
 }
 
-async function loadImageFromDataURL(dataURL: string): Promise<HTMLImageElement | null> {
-  return new Promise((resolve) => {
-    const img = new Image();
-    img.onload = () => resolve(img);
-    img.onerror = () => resolve(null);
-    img.src = dataURL;
-  });
-}
-
 export const App: React.FC = () => {
   const snapshot = useStudioStore((s) => s.snapshot);
   const activeModule = useStudioStore((s) => s.activeModule);
   const systemPrefersDark = useStudioStore((s) => s.systemPrefersDark);
   const setSnapshot = useStudioStore((s) => s.setSnapshot);
+  const setLiveJobProgress = useStudioStore((s) => s.setLiveJobProgress);
   const setSystemPrefersDark = useStudioStore((s) => s.setSystemPrefersDark);
   const openSettings = useStudioStore((s) => s.openSettings);
   const setActiveModule = useStudioStore((s) => s.setActiveModule);
@@ -115,7 +106,6 @@ export const App: React.FC = () => {
   // 1. Initial load & IPC event subscriptions
   useEffect(() => {
     let mounted = true;
-    const cancelledFrameReqs = new Set<string>();
 
     void window.dramacut
       .getState()
@@ -139,6 +129,13 @@ export const App: React.FC = () => {
             if (mounted) setSnapshot(next);
           })
         : (missingPreloadAPIs.push('onStateUpdated'), undefined);
+
+    const offJobProgress =
+      typeof window.dramacut?.onJobProgress === 'function'
+        ? window.dramacut.onJobProgress((evt) => {
+            if (mounted) setLiveJobProgress(evt);
+          })
+        : undefined;
 
     const offMenu =
       typeof window.dramacut?.onMenuCommand === 'function'
@@ -178,117 +175,6 @@ export const App: React.FC = () => {
             }
           })
         : (missingPreloadAPIs.push('onMenuCommand'), undefined);
-
-    const offCancelRender =
-      typeof window.dramacut?.onCancelEffectsFramesRequest === 'function'
-        ? window.dramacut.onCancelEffectsFramesRequest((requestId) => {
-            cancelledFrameReqs.add(requestId);
-          })
-        : undefined;
-
-    const pushChunk = async (
-      requestId: string,
-      chunkRGBA: Uint8Array,
-      done: boolean,
-      failed = false
-    ): Promise<boolean> => {
-      if (typeof window.dramacut?.pushRenderedEffectsFrameChunk === 'function') {
-        try {
-          const ack = await window.dramacut.pushRenderedEffectsFrameChunk(
-            requestId,
-            chunkRGBA,
-            done,
-            failed
-          );
-          return !ack.cancelled && ack.ok;
-        } catch {
-          return false;
-        }
-      }
-      window.dramacut.sendRenderedEffectsFrameChunk(requestId, chunkRGBA, done);
-      return true;
-    };
-
-    const offRender =
-      typeof window.dramacut?.onRenderEffectsFramesRequest === 'function'
-        ? window.dramacut.onRenderEffectsFramesRequest(async (req) => {
-            let canvas: HTMLCanvasElement | null = null;
-            try {
-              const rawW = Number(req.width);
-              const rawH = Number(req.height);
-              const rawFrames = Number(req.totalFrames);
-              if (
-                !Number.isFinite(rawW) ||
-                !Number.isFinite(rawH) ||
-                !Number.isFinite(rawFrames) ||
-                rawW <= 0 ||
-                rawH <= 0
-              ) {
-                await pushChunk(req.requestId, new Uint8Array(0), true, true);
-                return;
-              }
-              const w = Math.max(2, Math.min(4096, Math.round(rawW)));
-              const h = Math.max(2, Math.min(4096, Math.round(rawH)));
-              const totalFrames = Math.max(0, Math.round(rawFrames));
-              if (totalFrames === 0) {
-                await pushChunk(req.requestId, new Uint8Array(0), true, false);
-                return;
-              }
-
-              const customIcon = req.customIconDataURL
-                ? await loadImageFromDataURL(req.customIconDataURL)
-                : null;
-              if (!mounted || cancelledFrameReqs.has(req.requestId)) return;
-
-              canvas = document.createElement('canvas');
-              canvas.width = w;
-              canvas.height = h;
-              const ctx = canvas.getContext('2d', { willReadFrequently: true });
-              if (!ctx) {
-                await pushChunk(req.requestId, new Uint8Array(0), true, true);
-                return;
-              }
-
-              const frameByteSize = w * h * 4;
-              const batchCount = 2;
-              const safeFps = Number.isFinite(req.fps) && req.fps > 0 ? req.fps : 30;
-              for (let startIdx = 0; startIdx < totalFrames; startIdx += batchCount) {
-                if (!mounted || cancelledFrameReqs.has(req.requestId)) return;
-                const endIdx = Math.min(totalFrames, startIdx + batchCount);
-                const count = endIdx - startIdx;
-                const chunk = new Uint8Array(frameByteSize * count);
-
-                for (let f = startIdx; f < endIdx; f++) {
-                  const t = f / Math.max(1, safeFps);
-                  ctx.clearRect(0, 0, w, h);
-                  drawEffectsOverlay(
-                    ctx as unknown as Parameters<typeof drawEffectsOverlay>[0],
-                    w,
-                    h,
-                    t,
-                    req.config,
-                    req.events,
-                    customIcon
-                  );
-                  const rgba = ctx.getImageData(0, 0, w, h).data;
-                  chunk.set(rgba, (f - startIdx) * frameByteSize);
-                }
-
-                const isLast = endIdx >= totalFrames;
-                const keepGoing = await pushChunk(req.requestId, chunk, isLast, false);
-                if (!keepGoing) return;
-              }
-            } catch {
-              await pushChunk(req.requestId, new Uint8Array(0), true, true);
-            } finally {
-              cancelledFrameReqs.delete(req.requestId);
-              if (canvas) {
-                canvas.width = 0;
-                canvas.height = 0;
-              }
-            }
-          })
-        : (missingPreloadAPIs.push('onRenderEffectsFramesRequest'), undefined);
 
     const offLayerPNG =
       typeof window.dramacut?.onRenderEffectsLayerPNGRequest === 'function'
@@ -390,13 +276,12 @@ export const App: React.FC = () => {
     return () => {
       mounted = false;
       offState?.();
+      offJobProgress?.();
       offMenu?.();
-      offCancelRender?.();
-      offRender?.();
       offLayerPNG?.();
       offSubtitlePNG?.();
     };
-  }, [setSnapshot, openSettings]);
+  }, [setSnapshot, setLiveJobProgress, openSettings]);
 
   // 2. Sync OS Dark/Light preference + apply CSS tokens
   useEffect(() => {

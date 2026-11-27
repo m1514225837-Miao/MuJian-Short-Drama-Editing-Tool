@@ -45,8 +45,8 @@ import {
   parseSeedToBigInt
 } from '@shared/effects-schedule';
 import { toMediaURL } from '@shared/theme';
-import { renderEffectsOverlaySoftwareRGBA } from '@shared/effects-canvas';
 import { EFFECTS_SFX_SAMPLE_RATE, synthesizeBuiltinSFX } from '@shared/effects-audio-synth';
+import { createDynamicBannerLayer, createMediaEffectLayer } from '@shared/effects-v2';
 import {
   computeFastHash,
   createDefaultLibrary,
@@ -73,10 +73,9 @@ import {
 import { resolveBinaryPath, normalizeMediaLibraryRoot } from '@main/paths';
 import {
   ensureBuiltinSFXFile,
-  exportBuiltinTemplate,
-  exportVideoOverlay,
   resolvePlayableOverlayProxy
 } from '@main/effects-export';
+import { exportEffectsV2MultiLayer } from '@main/effects-v2-export';
 import {
   createCategory,
   ensureStandardMediaLibraryStructure,
@@ -466,16 +465,6 @@ describe('Core Domain & Algorithms (1:1 parity)', () => {
         expect(fs.existsSync(wavPath)).toBe(true);
       }
     }
-
-    const cfg = defaultEffectsTemplateConfig();
-    const events = EffectsScheduleEngine.generateEvents(10, cfg);
-    const rgba = renderEffectsOverlaySoftwareRGBA(360, 640, 1.0, cfg, events);
-    expect(rgba.length).toBe(360 * 640 * 4);
-    let nonZeroAlpha = 0;
-    for (let i = 3; i < rgba.length; i += 4) {
-      if (rgba[i] > 0) nonZeroAlpha++;
-    }
-    expect(nonZeroAlpha).toBeGreaterThan(2000);
   });
 });
 
@@ -1404,7 +1393,7 @@ describe.skipIf(!hasFFmpeg)('Real FFmpeg Media Engine & Effects Rendering (using
     expect(fs.existsSync(proxyPath)).toBe(true);
     expect(proxyPath.endsWith('.webm')).toBe(true);
 
-    // 6. Real Mode 1 exportVideoOverlay (with odd-height qtrle alpha overlay!)
+    // 6. Real Effects V2 multi-layer export (odd-height qtrle alpha overlay + dynamic banner + ducked audio)
     const tOvProbe = await inspectEffectOverlay(timelineOut);
     const baseItem: EffectsVideoItem = {
       id: 'BASE1',
@@ -1417,48 +1406,38 @@ describe.skipIf(!hasFFmpeg)('Real FFmpeg Media Engine & Effects Rendering (using
       sourceBadge: '测试',
       selectedForBatch: true
     };
-    const overlayItem: EffectsOverlayVideoItem = {
-      id: 'OV1',
-      name: 'sample_alpha.mov',
-      path: SAMPLE_ALPHA_OVERLAY,
+    const alphaLayer = createMediaEffectLayer({
+      name: 'sample_alpha',
+      mediaPath: SAMPLE_ALPHA_OVERLAY,
+      mediaKind: 'video',
       width: ovMeta.width,
       height: ovMeta.height,
       duration: ovMeta.duration,
-      audioTrack: ovMeta.audioTrackOrdinal,
       hasAlpha: true,
       codecName: ovMeta.codecName,
-      sourceBadge: '本地',
-      selectedForBatch: true,
-      trimStart: 0,
-      trimEnd: Math.min(1.8, ovMeta.duration)
-    };
-    const overlayOut = path.join(tempWorkRoot, 'effects_overlay_out.mp4');
-    const cfg = defaultEffectsTemplateConfig();
-    cfg.resolution = '720×1280 标准竖屏';
-    await exportVideoOverlay({
-      videoItem: baseItem,
-      overlayItem,
-      overlaySettings: defaultEffectsOverlaySettings(),
-      config: cfg,
-      destination: overlayOut
+      audioTrack: ovMeta.audioTrackOrdinal,
+      tags: ['透明通道'],
+      startTime: 0,
+      existingLayers: []
     });
-    const ovOutProbe = await inspectVideo(overlayOut);
-    expect(ovOutProbe.width).toBe(720);
-    expect(ovOutProbe.height).toBe(1280);
-    expect(ovOutProbe.tracks.length).toBe(1);
-
-    // 7. Real Mode 2 exportBuiltinTemplate (software RGBA fallback + ducked WAV audio)
-    const builtinOut = path.join(tempWorkRoot, 'effects_builtin_out.mp4');
-    const events = EffectsScheduleEngine.generateEvents(baseItem.duration, cfg);
-    await exportBuiltinTemplate({
-      videoItem: baseItem,
-      config: cfg,
-      events,
-      destination: builtinOut
+    const bannerLayer = createDynamicBannerLayer({
+      existingLayers: [alphaLayer],
+      startTime: 0.3
     });
-    const bOutProbe = await inspectVideo(builtinOut);
-    expect(bOutProbe.width).toBe(720);
-    expect(bOutProbe.height).toBe(1280);
-    expect(bOutProbe.tracks.length).toBe(1);
+    const v2Out = path.join(tempWorkRoot, 'effects_v2_smoke_out.mp4');
+    await exportEffectsV2MultiLayer({
+      videoItem: baseItem,
+      layers: [alphaLayer, bannerLayer],
+      originalVolume: 1,
+      smartDucking: true,
+      duckingFloorRatio: 0.65,
+      aspectFit: '模糊填充',
+      resolution: '720×1280 标准竖屏',
+      destination: v2Out
+    });
+    const v2OutProbe = await inspectVideo(v2Out);
+    expect(v2OutProbe.width).toBe(720);
+    expect(v2OutProbe.height).toBe(1280);
+    expect(v2OutProbe.tracks.length).toBe(1);
   });
 });

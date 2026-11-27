@@ -11,6 +11,10 @@ const api: DramaCutAPI = {
     ipcRenderer.invoke('studio:getMediaAssetThumbMetaBatch', filePaths),
   getTimelineWaveform: (filePath, bucketCount) =>
     ipcRenderer.invoke('studio:getTimelineWaveform', filePath, bucketCount),
+  getDetailedWaveform: (filePath, audioStreamIndex, samplesPerSecond) =>
+    ipcRenderer.invoke('studio:getDetailedWaveform', filePath, audioStreamIndex, samplesPerSecond),
+  getVideoFilmstrip: (filePath, frameCount) =>
+    ipcRenderer.invoke('studio:getVideoFilmstrip', filePath, frameCount),
   getLocalImageDimensions: (filePath) =>
     ipcRenderer.invoke('studio:getLocalImageDimensions', filePath),
   probeAudioDuration: (filePath) => ipcRenderer.invoke('studio:probeAudioDuration', filePath),
@@ -168,13 +172,6 @@ const api: DramaCutAPI = {
   saveEffectsUserPreset: (name) => ipcRenderer.invoke('studio:saveEffectsUserPreset', name),
   applyEffectsUserPreset: (pid) => ipcRenderer.invoke('studio:applyEffectsUserPreset', pid),
   deleteEffectsUserPreset: (pid) => ipcRenderer.invoke('studio:deleteEffectsUserPreset', pid),
-  exportEffectsSingle: (dest) => ipcRenderer.invoke('studio:exportEffectsSingle', dest),
-  enqueueEffectsMultiVideoBatch: (ids) =>
-    ipcRenderer.invoke('studio:enqueueEffectsMultiVideoBatch', ids),
-  enqueueEffectsOverlayBatch: (bids, oids, strat, seed) =>
-    ipcRenderer.invoke('studio:enqueueEffectsOverlayBatch', bids, oids, strat, seed),
-  enqueueEffectsRegionFission: (iid, regions, conv) =>
-    ipcRenderer.invoke('studio:enqueueEffectsRegionFission', iid, regions, conv),
 
   addEffectsLayerFromMediaFile: (file, startTime, placement) =>
     ipcRenderer.invoke('studio:addEffectsLayerFromMediaFile', file, startTime, placement),
@@ -197,6 +194,10 @@ const api: DramaCutAPI = {
     ipcRenderer.invoke('studio:duplicateEffectsLayer', lid, opts),
   splitEffectsLayerAt: (lid, t) => ipcRenderer.invoke('studio:splitEffectsLayerAt', lid, t),
   deleteEffectsLayer: (lid) => ipcRenderer.invoke('studio:deleteEffectsLayer', lid),
+  batchUpdateEffectsLayers: (updates, vid, label) =>
+    ipcRenderer.invoke('studio:batchUpdateEffectsLayers', updates, vid, label),
+  batchDeleteEffectsLayers: (lids) =>
+    ipcRenderer.invoke('studio:batchDeleteEffectsLayers', lids),
   updateEffectsTrack: (tid, patch) =>
     ipcRenderer.invoke('studio:updateEffectsTrack', tid, patch),
   deleteEffectsTrack: (tid) => ipcRenderer.invoke('studio:deleteEffectsTrack', tid),
@@ -205,15 +206,19 @@ const api: DramaCutAPI = {
   updateEffectsV2Settings: (patch) =>
     ipcRenderer.invoke('studio:updateEffectsV2Settings', patch),
   splitEffectsVideoAt: (iid, t) => ipcRenderer.invoke('studio:splitEffectsVideoAt', iid, t),
-  deleteEffectsVideoSegment: (iid, idx) =>
-    ipcRenderer.invoke('studio:deleteEffectsVideoSegment', iid, idx),
+  deleteEffectsVideoSegment: (iid, idx, rippleSync) =>
+    ipcRenderer.invoke('studio:deleteEffectsVideoSegment', iid, idx, rippleSync),
   toggleEffectsVideoSegmentMute: (iid, idx) =>
     ipcRenderer.invoke('studio:toggleEffectsVideoSegmentMute', iid, idx),
-  trimEffectsVideoSegment: (iid, idx, start, end) =>
-    ipcRenderer.invoke('studio:trimEffectsVideoSegment', iid, idx, start, end),
-  setEffectsVideoSegmentSpeed: (iid, idx, rate) =>
-    ipcRenderer.invoke('studio:setEffectsVideoSegmentSpeed', iid, idx, rate),
+  trimEffectsVideoSegment: (iid, idx, start, end, rippleSync) =>
+    ipcRenderer.invoke('studio:trimEffectsVideoSegment', iid, idx, start, end, rippleSync),
+  setEffectsVideoSegmentSpeed: (iid, idx, rate, rippleSync) =>
+    ipcRenderer.invoke('studio:setEffectsVideoSegmentSpeed', iid, idx, rate, rippleSync),
   resetEffectsVideoCuts: (iid) => ipcRenderer.invoke('studio:resetEffectsVideoCuts', iid),
+  addEffectsMarker: (iid, opts) => ipcRenderer.invoke('studio:addEffectsMarker', iid, opts),
+  updateEffectsMarker: (iid, mid, patch) =>
+    ipcRenderer.invoke('studio:updateEffectsMarker', iid, mid, patch),
+  deleteEffectsMarker: (iid, mid) => ipcRenderer.invoke('studio:deleteEffectsMarker', iid, mid),
   updateEffectsSubtitleConfig: (patch) =>
     ipcRenderer.invoke('studio:updateEffectsSubtitleConfig', patch),
   setEffectsSubtitleWorkMode: (iid, mode, apply) =>
@@ -252,6 +257,9 @@ const api: DramaCutAPI = {
     ipcRenderer.invoke('studio:applyEffectsMultiLayerTemplate', tid),
   deleteEffectsMultiLayerTemplate: (tid) =>
     ipcRenderer.invoke('studio:deleteEffectsMultiLayerTemplate', tid),
+  exportTemplateBundle: (opts) => ipcRenderer.invoke('studio:exportTemplateBundle', opts),
+  inspectTemplateBundle: (zipPath) => ipcRenderer.invoke('studio:inspectTemplateBundle', zipPath),
+  importTemplateBundle: (opts) => ipcRenderer.invoke('studio:importTemplateBundle', opts),
   refreshEffectsFonts: () => ipcRenderer.invoke('studio:refreshEffectsFonts'),
   importEffectsFonts: (paths) => ipcRenderer.invoke('studio:importEffectsFonts', paths),
   renameEffectsFont: (fontId, newName) =>
@@ -315,29 +323,17 @@ const api: DramaCutAPI = {
     ipcRenderer.on('studio:stateUpdated', handler);
     return () => ipcRenderer.removeListener('studio:stateUpdated', handler);
   },
+  onJobProgress: (listener) => {
+    const handler = (_: Electron.IpcRendererEvent, progress: Parameters<typeof listener>[0]) =>
+      listener(progress);
+    ipcRenderer.on('studio:jobProgress', handler);
+    return () => ipcRenderer.removeListener('studio:jobProgress', handler);
+  },
   onMenuCommand: (listener) => {
     const handler = (_: Electron.IpcRendererEvent, cmd: 'open-settings' | 'undo' | 'redo') =>
       listener(cmd);
     ipcRenderer.on('menu:command', handler);
     return () => ipcRenderer.removeListener('menu:command', handler);
-  },
-  onRenderEffectsFramesRequest: (listener) => {
-    const handler = (
-      _: Electron.IpcRendererEvent,
-      req: Parameters<typeof listener>[0]
-    ) => listener(req);
-    ipcRenderer.on('effects:renderFrameBatch', handler);
-    return () => ipcRenderer.removeListener('effects:renderFrameBatch', handler);
-  },
-  sendRenderedEffectsFrameChunk: (requestId, chunkRGBA, done) => {
-    ipcRenderer.send('effects:renderedFrameChunk', requestId, chunkRGBA, done);
-  },
-  pushRenderedEffectsFrameChunk: (requestId, chunkRGBA, done, failed) =>
-    ipcRenderer.invoke('effects:pushFrameChunk', requestId, chunkRGBA, done, failed),
-  onCancelEffectsFramesRequest: (listener) => {
-    const handler = (_: Electron.IpcRendererEvent, requestId: string) => listener(requestId);
-    ipcRenderer.on('effects:cancelFrameBatch', handler);
-    return () => ipcRenderer.removeListener('effects:cancelFrameBatch', handler);
   },
   onRenderEffectsLayerPNGRequest: (listener) => {
     const handler = (
