@@ -58,6 +58,7 @@ import {
 import {
   getCheckedSourceIDs,
   getCurrentProject,
+  hasBlockingIssue,
   requestConfirm,
   runStudioAction,
   useStudioStore
@@ -208,6 +209,7 @@ export const MontageWorkbench: React.FC = () => {
 
   const dragAnchorRef = useRef({ left: 280, right: 350, leftUpper: 265, rightUpper: 330 });
   const latestSplitRef = useRef({ left: leftW, right: rightW, leftUpper: leftUpperH, rightUpper: rightUpperH });
+  const pendingDeletedClipIDsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     const onResize = () => setWinSize({ w: window.innerWidth, h: window.innerHeight });
@@ -241,9 +243,10 @@ export const MontageWorkbench: React.FC = () => {
     clips: Clip[];
   } | null>(null);
 
-  // Dismiss stale stitch-push popover when switching projects (BUG-044)
+  // Dismiss stale stitch-push popover and pending delete set when switching projects (BUG-044)
   useEffect(() => {
     setStitchPushMenu(null);
+    pendingDeletedClipIDsRef.current.clear();
   }, [project?.id]);
 
   useEffect(() => {
@@ -536,8 +539,9 @@ export const MontageWorkbench: React.FC = () => {
         st.showBatchExportModal ||
         st.editEpisodeSourceID ||
         st.exportPlayerRecord ||
+        st.confirmDialog ||
         st.snapshot?.pendingImportConflict ||
-        st.snapshot?.issue
+        hasBlockingIssue(st)
       ) {
         return;
       }
@@ -721,7 +725,7 @@ export const MontageWorkbench: React.FC = () => {
       for (let idx = 0; idx < src.segments.length; idx++) {
         const seg = src.segments[idx];
         if (dialogueQueryLower) {
-          const trans = (seg.translations[project.translationTarget] ?? '').toLowerCase();
+          const trans = (seg.translations?.[project.translationTarget] ?? '').toLowerCase();
           if (
             !seg.text.toLowerCase().includes(dialogueQueryLower) &&
             !trans.includes(dialogueQueryLower)
@@ -1553,7 +1557,7 @@ export const MontageWorkbench: React.FC = () => {
                       .slice(dialogueVirtual.startIndex, dialogueVirtual.endIndex)
                       .map(({ source, seg, key }) => {
                     const checked = Boolean(checkedDialogues[key]);
-                    const trans = project.showTranslation ? seg.translations[project.translationTarget] : '';
+                    const trans = project.showTranslation ? seg.translations?.[project.translationTarget] : '';
                     return (
                       <div
                         key={key}
@@ -2453,8 +2457,18 @@ export const MontageWorkbench: React.FC = () => {
                         className="dc-btn dc-btn-xs dc-btn-danger"
                         onClick={(ev) => {
                           ev.stopPropagation();
-                          const next = project.clips.filter((c) => c.id !== clip.id);
-                          void runStudioAction(() => window.dramacut.setTimelineClips(next, '移除片段'));
+                          pendingDeletedClipIDsRef.current.add(clip.id);
+                          const liveProject = getCurrentProject(useStudioStore.getState().snapshot);
+                          const baseClips =
+                            liveProject && liveProject.id === project.id ? liveProject.clips : project.clips;
+                          const next = baseClips.filter(
+                            (c) => !pendingDeletedClipIDsRef.current.has(c.id)
+                          );
+                          void runStudioAction(() =>
+                            window.dramacut.setTimelineClips(next, '移除片段')
+                          ).finally(() => {
+                            pendingDeletedClipIDsRef.current.delete(clip.id);
+                          });
                         }}
                       >
                         删除

@@ -216,9 +216,11 @@ export function scanSectionMedia(params: {
   const collected: LocalMediaFile[] = [];
   const folderCounts = new Map<string, number>();
   const maxFiles = 5000;
+  const maxDepth = 16; // Aligned with scanEffectsFonts (CHAOS-11)
+  let truncated = false;
 
-  function walk(dirPath: string): void {
-    if (collected.length >= maxFiles) return;
+  function walk(dirPath: string, depth: number): void {
+    if (depth > maxDepth) return;
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(dirPath, { withFileTypes: true });
@@ -230,15 +232,22 @@ export function scanSectionMedia(params: {
       if (entry.name.startsWith('.')) continue;
       const fullPath = path.join(dirPath, entry.name);
       if (entry.isDirectory()) {
+        if (collected.length >= maxFiles) {
+          truncated = true;
+          return;
+        }
         const rel = toPosixRelative(resolvedRoot, fullPath);
         if (includeEmptyFolders && rel && !folderCounts.has(rel)) {
           folderCounts.set(rel, 0);
         }
-        walk(fullPath);
+        walk(fullPath, depth + 1);
       } else if (entry.isFile()) {
-        if (collected.length >= maxFiles) return;
         const kind = assetKindFromPath(fullPath);
         if (!kind || !allowedKinds.has(kind)) continue;
+        if (collected.length >= maxFiles) {
+          truncated = true;
+          return;
+        }
         const stdPath = safeRealpath(fullPath);
         const relFile = toPosixRelative(resolvedRoot, stdPath);
         const relFolder = path.posix.dirname(relFile) === '.' ? '' : path.posix.dirname(relFile);
@@ -276,7 +285,7 @@ export function scanSectionMedia(params: {
     }
   }
 
-  walk(resolvedRoot);
+  walk(resolvedRoot, 0);
 
   collected.sort((a, b) => {
     const fc = naturalCompare(a.folderRelativePath, b.folderRelativePath);
@@ -320,7 +329,8 @@ export function scanSectionMedia(params: {
     rootPath: resolvedRoot,
     rootExists: true,
     folders,
-    files: collected
+    files: collected,
+    ...(truncated ? { truncated: true } : {})
   };
 }
 
@@ -452,6 +462,8 @@ export async function scanSectionMediaAsync(params: {
   const collected: LocalMediaFile[] = [];
   const folderCounts = new Map<string, number>();
   const maxFiles = 5000;
+  const maxDepth = 16; // Aligned with scanEffectsFonts (CHAOS-11)
+  let truncated = false;
   let opsSinceYield = 0;
   const maybeYield = async () => {
     opsSinceYield += 1;
@@ -461,8 +473,8 @@ export async function scanSectionMediaAsync(params: {
     }
   };
 
-  async function walk(dirPath: string): Promise<void> {
-    if (collected.length >= maxFiles) return;
+  async function walk(dirPath: string, depth: number): Promise<void> {
+    if (depth > maxDepth) return;
     let entries: fs.Dirent[];
     try {
       entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
@@ -475,15 +487,22 @@ export async function scanSectionMediaAsync(params: {
       if (entry.name.startsWith('.')) continue;
       const fullPath = path.join(dirPath, entry.name);
       if (entry.isDirectory()) {
+        if (collected.length >= maxFiles) {
+          truncated = true;
+          return;
+        }
         const rel = toPosixRelative(resolvedRoot, fullPath);
         if (includeEmptyFolders && rel && !folderCounts.has(rel)) {
           folderCounts.set(rel, 0);
         }
-        await walk(fullPath);
+        await walk(fullPath, depth + 1);
       } else if (entry.isFile()) {
-        if (collected.length >= maxFiles) return;
         const kind = assetKindFromPath(fullPath);
         if (!kind || !allowedKinds.has(kind)) continue;
+        if (collected.length >= maxFiles) {
+          truncated = true;
+          return;
+        }
         let stdPath = path.resolve(fullPath);
         try {
           stdPath = await fs.promises.realpath(stdPath);
@@ -526,7 +545,7 @@ export async function scanSectionMediaAsync(params: {
     }
   }
 
-  await walk(resolvedRoot);
+  await walk(resolvedRoot, 0);
 
   collected.sort((a, b) => {
     const fc = naturalCompare(a.folderRelativePath, b.folderRelativePath);
@@ -570,7 +589,8 @@ export async function scanSectionMediaAsync(params: {
     rootPath: resolvedRoot,
     rootExists: true,
     folders,
-    files: collected
+    files: collected,
+    ...(truncated ? { truncated: true } : {})
   };
 }
 
@@ -1019,8 +1039,7 @@ export function ingestExternalPaths(params: {
 
   function placeSingleFile(srcFile: string, destDir: string): void {
     const stdSrc = safeRealpath(srcFile);
-    const stdDestDir = safeRealpath(destDir);
-    if (safeRealpath(path.dirname(stdSrc)) === stdDestDir) {
+    if (fs.existsSync(destDir) && safeRealpath(path.dirname(stdSrc)) === safeRealpath(destDir)) {
       skippedCount += 1;
       return;
     }
@@ -1057,7 +1076,17 @@ export function ingestExternalPaths(params: {
       skippedCount += 1;
       return;
     }
-    const baseName = path.basename(stdSrc);
+    // Create destination directory lazily ONLY once a valid media file is ready to be placed (CHAOS-11)
+    fs.mkdirSync(destDir, { recursive: true });
+    const stdDestDir = safeRealpath(destDir);
+    if (safeRealpath(path.dirname(stdSrc)) === stdDestDir) {
+      skippedCount += 1;
+      return;
+    }
+    const rawBaseName = path.basename(stdSrc);
+    const baseName = rawBaseName.startsWith('.')
+      ? rawBaseName.replace(/^\.+/, '') || `media.${kind}`
+      : rawBaseName;
     if (section === 'fonts') {
       const sameNameDest = path.join(stdDestDir, baseName);
       if (fs.existsSync(sameNameDest)) {
@@ -1097,14 +1126,21 @@ export function ingestExternalPaths(params: {
     importedCount += 1;
   }
 
-  function walkDir(srcDir: string, destDir: string): void {
-    fs.mkdirSync(destDir, { recursive: true });
-    for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+  const MAX_INGEST_DEPTH = 16;
+  function walkDir(srcDir: string, destDir: string, depth: number): void {
+    if (depth > MAX_INGEST_DEPTH) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(srcDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
       if (entry.name.startsWith('.')) continue;
       if (entry.isSymbolicLink()) continue;
       const s = path.join(srcDir, entry.name);
       if (entry.isDirectory()) {
-        walkDir(s, path.join(destDir, entry.name));
+        walkDir(s, path.join(destDir, entry.name), depth + 1);
       } else if (entry.isFile()) {
         placeSingleFile(s, destDir);
       }
@@ -1117,7 +1153,12 @@ export function ingestExternalPaths(params: {
     if (st.isDirectory()) {
       const realSrc = safeRealpath(p);
       const realTargetDir = safeRealpath(targetDir);
-      const destSub = path.join(realTargetDir, path.basename(p));
+      // Strip leading dots from imported folder name so imported assets are never hidden from scanner (CHAOS-11)
+      const rawFolderName = path.basename(p);
+      const safeFolderName = rawFolderName.startsWith('.')
+        ? rawFolderName.replace(/^\.+/, '').trim() || '导入素材'
+        : rawFolderName;
+      const destSub = path.join(realTargetDir, safeFolderName);
       const relToTarget = path.relative(realSrc, realTargetDir);
       const targetIsInsideSrc =
         relToTarget === '' ||
@@ -1128,7 +1169,7 @@ export function ingestExternalPaths(params: {
         skippedCount += 1;
         continue;
       }
-      walkDir(realSrc, destSub);
+      walkDir(realSrc, destSub, 0);
     } else if (st.isFile()) {
       placeSingleFile(p, targetDir);
     }
@@ -1170,6 +1211,7 @@ export function moveFilesInMediaLibrary(params: {
   rootPath: string;
   section: MediaLibrarySection;
   targetRelPath: string;
+  onMoveCommitted?: (move: [string, string]) => void;
 }): Array<[string, string]> {
   const stdRoot = safeRealpath(params.rootPath);
   const secRoot = path.join(stdRoot, sectionFolderName(params.section));
@@ -1177,14 +1219,25 @@ export function moveFilesInMediaLibrary(params: {
   const destDir = resolveConfinedPath(secRoot, params.targetRelPath, { allowRoot: true });
   fs.mkdirSync(destDir, { recursive: true });
   const stdDestDir = safeRealpath(destDir);
-  const moves: Array<[string, string]> = [];
+
+  // Phase 1: Validate every file before mutating disk so partial failures never corrupt half a batch (CHAOS-07)
+  const validatedSources: string[] = [];
   for (const src of params.filePaths) {
     if (!fs.existsSync(src)) continue;
     const stdSrc = assertManagedSectionMediaFile(stdRoot, src);
     if (safeRealpath(path.dirname(stdSrc)) === stdDestDir) continue;
+    validatedSources.push(stdSrc);
+  }
+
+  // Phase 2: Execute filesystem moves and report every committed move immediately
+  const moves: Array<[string, string]> = [];
+  for (const stdSrc of validatedSources) {
+    if (!fs.existsSync(stdSrc)) continue;
     const dst = uniqueDestinationPath(stdDestDir, path.basename(stdSrc));
     moveFileSafe(stdSrc, dst);
-    moves.push([stdSrc, safeRealpath(dst)]);
+    const pair: [string, string] = [stdSrc, safeRealpath(dst)];
+    moves.push(pair);
+    params.onMoveCommitted?.(pair);
   }
   return moves;
 }
@@ -1948,11 +2001,16 @@ export class MediaLibraryWatcher {
         if (this.generation !== gen || this.watchedRoot !== resolved) return;
         const w = chokidar.watch(resolved, {
           ignoreInitial: true,
-          depth: 6,
+          depth: 16,
+          followSymlinks: false,
           ignored: (filePath: string) => {
             const candidate = safeRealpath(filePath);
             const rel = path.relative(resolved, candidate);
-            if (!rel || rel.startsWith('..')) return false;
+            if (!rel) return false;
+            // Ignore any path escaping outside the library root via symlink (CHAOS-11)
+            if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+              return true;
+            }
             return rel.split(path.sep).some((seg) => seg.startsWith('.'));
           }
         });

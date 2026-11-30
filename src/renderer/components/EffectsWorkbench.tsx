@@ -567,6 +567,23 @@ export const EffectsWorkbench: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    // Discard any pending 48ms throttled slider patches from the previous project so they can NEVER
+    // fire after project switch and silently overwrite the newly selected project's config (CHAOS-09)
+    if (layerPatchTimerRef.current !== null) {
+      window.clearTimeout(layerPatchTimerRef.current);
+      layerPatchTimerRef.current = null;
+    }
+    pendingLayerPatchRef.current = null;
+    if (subtitlePatchTimerRef.current !== null) {
+      window.clearTimeout(subtitlePatchTimerRef.current);
+      subtitlePatchTimerRef.current = null;
+    }
+    pendingSubtitlePatchRef.current = null;
+    if (v2SettingsPatchTimerRef.current !== null) {
+      window.clearTimeout(v2SettingsPatchTimerRef.current);
+      v2SettingsPatchTimerRef.current = null;
+    }
+    pendingV2SettingsPatchRef.current = null;
     setSelectedSubtitleCueID(null);
     setInspectSubtitleMode(false);
     setSelectedSegmentIdx(0);

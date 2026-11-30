@@ -164,10 +164,18 @@ function parseNameTableBytes(nameTable: Buffer): string | null {
     return null;
   }
 
+  // Cap parsed records & decoded string bytes to defeat overlapping-record OpenType CPU/OOM bombs (CHAOS-04)
+  const MAX_NAME_RECORDS = 2048;
+  const MAX_SINGLE_STRING_BYTES = 512;
+  const MAX_TOTAL_DECODED_BYTES = 64 * 1024;
+  const cappedCount = Math.min(count, MAX_NAME_RECORDS);
+  let totalDecodedBytes = 0;
+
   let bestScore = -1;
   let bestName = '';
 
-  for (let i = 0; i < count; i++) {
+  for (let i = 0; i < cappedCount; i++) {
+    if (totalDecodedBytes >= MAX_TOTAL_DECODED_BYTES) break;
     const recOff = 6 + i * 12;
     const platformID = nameTable.readUInt16BE(recOff);
     const encodingID = nameTable.readUInt16BE(recOff + 2);
@@ -180,8 +188,9 @@ function parseNameTableBytes(nameTable: Buffer): string | null {
     if (nameID !== 4 && nameID !== 16 && nameID !== 1) continue;
     const strStart = stringOffset + offset;
     const strEnd = strStart + length;
-    if (length === 0 || strEnd > nameTable.length) continue;
+    if (length === 0 || length > MAX_SINGLE_STRING_BYTES || strEnd > nameTable.length) continue;
 
+    totalDecodedBytes += length;
     let decoded = '';
     if (
       platformID === 0 ||
@@ -356,10 +365,11 @@ export function loadPortableFontsMeta(mediaLibraryRoot: string): Record<string, 
     if (!fs.existsSync(target) || !fs.statSync(target).isFile()) return {};
     const raw = readJsonFileStripBom(target) as Partial<PortableFontsMeta>;
     const out: Record<string, string> = {};
-    if (raw.customNames && typeof raw.customNames === 'object') {
+    if (raw && typeof raw === 'object' && raw.customNames && typeof raw.customNames === 'object' && !Array.isArray(raw.customNames)) {
       for (const [k, v] of Object.entries(raw.customNames)) {
+        if (typeof v !== 'string') continue;
         const cleanK = String(k).trim();
-        const cleanV = String(v ?? '').trim();
+        const cleanV = v.trim();
         if (cleanK && cleanV) out[cleanK] = cleanV;
       }
     }
@@ -422,9 +432,10 @@ export function scanEffectsFonts(mediaLibraryRoot: string): EffectsFontsSnapshot
   const customNames = loadPortableFontsMeta(mediaLibraryRoot);
   const fonts: EffectsFontItem[] = [];
   const maxFonts = 5000;
+  const maxDepth = 16; // Aligned with scanSectionMedia MAX_MEDIA_SCAN_DEPTH (CHAOS-11)
 
   function walk(dirPath: string, depth: number): void {
-    if (depth > 6 || fonts.length >= maxFonts) return;
+    if (depth > maxDepth || fonts.length >= maxFonts) return;
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(dirPath, { withFileTypes: true });
@@ -447,6 +458,7 @@ export function scanEffectsFonts(mediaLibraryRoot: string): EffectsFontsSnapshot
         } catch {
           continue;
         }
+        if (stat.size <= 0) continue;
         const relId = toPosixRelative(resolvedRoot, stdPath);
         const detectedName = detectFontDisplayName(stdPath, stat);
         const customName = customNames[relId]?.trim() || undefined;
@@ -496,6 +508,7 @@ export function scanEffectsFontsFromSection(
   const fonts: EffectsFontItem[] = [];
   for (const file of fontsSection.files) {
     if (fonts.length >= 5000) break;
+    if (file.fileSizeBytes <= 0) continue;
     const ext = file.fileExtension.toLowerCase();
     if (!SUPPORTED_FONT_EXTS.has(ext)) continue;
     const relId = toPosixRelative(resolvedRoot, file.path);
@@ -760,8 +773,7 @@ export function remapPortableFontAliases(
     }
   }
   if (!changed) return false;
-  savePortableFontsMeta(mediaLibraryRoot, nextNames);
-  return true;
+  return savePortableFontsMeta(mediaLibraryRoot, nextNames);
 }
 
 export function prunePortableFontAliases(
@@ -784,6 +796,5 @@ export function prunePortableFontAliases(
     }
   }
   if (!changed) return false;
-  savePortableFontsMeta(mediaLibraryRoot, nextNames);
-  return true;
+  return savePortableFontsMeta(mediaLibraryRoot, nextNames);
 }

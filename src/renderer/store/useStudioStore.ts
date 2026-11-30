@@ -193,14 +193,24 @@ export interface StudioUIState {
   setLockedModalDismissed: (dismissed: boolean) => void;
 }
 
+export function hasBlockingIssue(state: {
+  snapshot: StudioStateSnapshot | null;
+  lockedModalDismissed: boolean;
+}): boolean {
+  return Boolean(state.snapshot?.issue && !(state.snapshot.locked && state.lockedModalDismissed));
+}
+
 export function getCurrentProject(snapshot: StudioStateSnapshot | null): Project | null {
-  if (!snapshot || snapshot.library.projects.length === 0) return null;
-  const idx = Math.max(0, Math.min(snapshot.library.projects.length - 1, snapshot.library.current));
-  return snapshot.library.projects[idx] ?? null;
+  const projects = snapshot?.library?.projects;
+  if (!Array.isArray(projects) || projects.length === 0) return null;
+  const rawIdx = Number(snapshot!.library.current);
+  const safeIdx = Number.isFinite(rawIdx) ? Math.trunc(rawIdx) : 0;
+  const idx = Math.max(0, Math.min(projects.length - 1, safeIdx));
+  return projects[idx] ?? projects[0] ?? null;
 }
 
 export function getCheckedSourceIDs(project: Project | null, checkedMap: Record<string, boolean>): string[] {
-  if (!project) return [];
+  if (!project || !Array.isArray(project.sources)) return [];
   return project.sources
     .filter((s) => checkedMap[s.id] !== false)
     .map((s) => s.id);
@@ -275,7 +285,13 @@ export const useStudioStore = create<StudioUIState>((set) => ({
 
   setSnapshot: (snapshot) =>
     set((state) => {
+      const isDifferentSession = Boolean(
+        snapshot.controllerSessionID &&
+          state.snapshot?.controllerSessionID &&
+          snapshot.controllerSessionID !== state.snapshot.controllerSessionID
+      );
       if (
+        !isDifferentSession &&
         snapshot.stateVersion != null &&
         state.snapshot?.stateVersion != null &&
         snapshot.stateVersion <= state.snapshot.stateVersion
@@ -283,14 +299,21 @@ export const useStudioStore = create<StudioUIState>((set) => ({
         return state;
       }
 
+      const allProjects = Array.isArray(snapshot.library?.projects) ? snapshot.library.projects : [];
       const prevProj = getCurrentProject(state.snapshot);
       const proj = getCurrentProject(snapshot);
       const projectChanged = (prevProj?.id ?? null) !== (proj?.id ?? null);
 
+      const projSources = Array.isArray(proj?.sources) ? proj!.sources : [];
+      const projClips = Array.isArray(proj?.clips) ? proj!.clips : [];
+      const projSlots = Array.isArray(proj?.stitch?.slots) ? proj!.stitch.slots : [];
+      const projCombos = Array.isArray(proj?.stitch?.combinations) ? proj!.stitch.combinations : [];
+      const projFxItems = Array.isArray(proj?.effects?.items) ? proj!.effects.items : [];
+
       let nextFocus = state.focusSourceID;
       if (proj) {
-        if (!nextFocus || !proj.sources.some((s) => s.id === nextFocus)) {
-          nextFocus = proj.sources[0]?.id ?? null;
+        if (!nextFocus || !projSources.some((s) => s.id === nextFocus)) {
+          nextFocus = projSources[0]?.id ?? null;
         }
       } else {
         nextFocus = null;
@@ -298,8 +321,8 @@ export const useStudioStore = create<StudioUIState>((set) => ({
 
       let nextClipID = state.activeTimelineClipID;
       if (proj) {
-        if (!nextClipID || !proj.clips.some((c) => c.id === nextClipID)) {
-          nextClipID = proj.clips[0]?.id ?? null;
+        if (!nextClipID || !projClips.some((c) => c.id === nextClipID)) {
+          nextClipID = projClips[0]?.id ?? null;
         }
       } else {
         nextClipID = null;
@@ -307,8 +330,8 @@ export const useStudioStore = create<StudioUIState>((set) => ({
 
       let nextStitchSlotID = state.selectedStitchSlotID;
       if (proj) {
-        if (!nextStitchSlotID || !proj.stitch.slots.some((sl) => sl.id === nextStitchSlotID)) {
-          nextStitchSlotID = proj.stitch.slots[0]?.id ?? null;
+        if (!nextStitchSlotID || !projSlots.some((sl) => sl.id === nextStitchSlotID)) {
+          nextStitchSlotID = projSlots[0]?.id ?? null;
         }
       } else {
         nextStitchSlotID = null;
@@ -316,8 +339,8 @@ export const useStudioStore = create<StudioUIState>((set) => ({
 
       let nextStitchComboID = state.selectedStitchComboID;
       if (proj) {
-        if (!nextStitchComboID || !proj.stitch.combinations.some((c) => c.id === nextStitchComboID)) {
-          nextStitchComboID = proj.stitch.combinations[0]?.id ?? null;
+        if (!nextStitchComboID || !projCombos.some((c) => c.id === nextStitchComboID)) {
+          nextStitchComboID = projCombos[0]?.id ?? null;
         }
       } else {
         nextStitchComboID = null;
@@ -340,7 +363,7 @@ export const useStudioStore = create<StudioUIState>((set) => ({
         const stillExists =
           Boolean(proj) &&
           Boolean(state.montagePlayback.sourceID) &&
-          proj!.sources.some((s) => s.id === state.montagePlayback.sourceID);
+          projSources.some((s) => s.id === state.montagePlayback.sourceID);
         if (!stillExists) {
           nextMontagePlayback = {
             mode: 'idle',
@@ -354,7 +377,7 @@ export const useStudioStore = create<StudioUIState>((set) => ({
           };
         }
       } else if (state.montagePlayback.mode === 'timeline') {
-        if (!proj || proj.clips.length === 0) {
+        if (!proj || projClips.length === 0) {
           nextMontagePlayback = {
             mode: 'idle',
             sourceID: null,
@@ -366,19 +389,19 @@ export const useStudioStore = create<StudioUIState>((set) => ({
             playToken: state.montagePlayback.playToken + 1
           };
         } else {
-          const totalDur = proj.clips.reduce((s, c) => s + clipLength(c), 0);
+          const totalDur = projClips.reduce((s, c) => s + clipLength(c), 0);
           if (
-            state.montagePlayback.clipIndex >= proj.clips.length ||
+            state.montagePlayback.clipIndex >= projClips.length ||
             state.montagePlayback.playhead > totalDur + 0.05
           ) {
             const clampedIdx = Math.max(
               0,
-              Math.min(proj.clips.length - 1, state.montagePlayback.clipIndex)
+              Math.min(projClips.length - 1, state.montagePlayback.clipIndex)
             );
             nextMontagePlayback = {
               ...state.montagePlayback,
               clipIndex: clampedIdx,
-              sourceID: proj.clips[clampedIdx]?.source ?? null,
+              sourceID: projClips[clampedIdx]?.source ?? null,
               to: totalDur,
               playhead: Math.max(0, Math.min(totalDur, state.montagePlayback.playhead))
             };
@@ -397,17 +420,17 @@ export const useStudioStore = create<StudioUIState>((set) => ({
         : state.stitchPlayback;
 
       const nextEditEpisodeSourceID =
-        state.editEpisodeSourceID && proj?.sources.some((s) => s.id === state.editEpisodeSourceID)
+        state.editEpisodeSourceID && projSources.some((s) => s.id === state.editEpisodeSourceID)
           ? state.editEpisodeSourceID
           : null;
 
       let nextTrimTarget: TrimModalTarget | null = null;
       const curTrim = state.trimTarget;
       if (curTrim && proj) {
-        const refSource = proj.sources.find((s) => s.id === curTrim.sourceID);
+        const refSource = projSources.find((s) => s.id === curTrim.sourceID);
         if (refSource) {
           if (curTrim.kind === 'timelineClip') {
-            if (proj.clips.some((c) => c.id === curTrim.clipID)) {
+            if (projClips.some((c) => c.id === curTrim.clipID)) {
               nextTrimTarget = curTrim;
             }
           } else if (curTrim.kind === 'pickEdit') {
@@ -421,20 +444,20 @@ export const useStudioStore = create<StudioUIState>((set) => ({
       }
 
       const hasStitchSlot = (slotID: string | null): string | null =>
-        slotID && proj?.stitch.slots.some((sl) => sl.id === slotID) ? slotID : null;
+        slotID && projSlots.some((sl) => sl.id === slotID) ? slotID : null;
 
       const nextStitchTrimTarget =
         state.stitchTrimTarget &&
-        proj?.stitch.slots
-          .find((sl) => sl.id === state.stitchTrimTarget!.slotID)
-          ?.items.some((it) => it.id === state.stitchTrimTarget!.itemID)
+        (projSlots.find((sl) => sl.id === state.stitchTrimTarget!.slotID)?.items ?? []).some(
+          (it) => it.id === state.stitchTrimTarget!.itemID
+        )
           ? state.stitchTrimTarget
           : null;
       const nextStitchSaveToPoolTarget =
         state.stitchSaveToPoolTarget &&
-        proj?.stitch.slots
-          .find((sl) => sl.id === state.stitchSaveToPoolTarget!.slotID)
-          ?.items.some((it) => it.id === state.stitchSaveToPoolTarget!.itemID)
+        (projSlots.find((sl) => sl.id === state.stitchSaveToPoolTarget!.slotID)?.items ?? []).some(
+          (it) => it.id === state.stitchSaveToPoolTarget!.itemID
+        )
           ? state.stitchSaveToPoolTarget
           : null;
       const nextStitchMontagePickerSlotID = hasStitchSlot(state.stitchMontagePickerSlotID);
@@ -443,14 +466,14 @@ export const useStudioStore = create<StudioUIState>((set) => ({
 
       const nextRenameProjectTarget =
         state.renameProjectTarget &&
-        snapshot.library.projects.some((p) => p.id === state.renameProjectTarget!.id)
+        allProjects.some((p) => p.id === state.renameProjectTarget!.id)
           ? state.renameProjectTarget
           : null;
       const nextExportPlayerRecord =
         state.exportPlayerRecord &&
-        snapshot.library.projects
-          .find((p) => p.id === state.exportPlayerRecord!.projectID)
-          ?.exports.some((e) => e.id === state.exportPlayerRecord!.record.id)
+        (allProjects.find((p) => p.id === state.exportPlayerRecord!.projectID)?.exports ?? []).some(
+          (e) => e.id === state.exportPlayerRecord!.record.id
+        )
           ? state.exportPlayerRecord
           : null;
 
@@ -459,8 +482,8 @@ export const useStudioStore = create<StudioUIState>((set) => ({
       const checkedKeys = Object.keys(state.checkedSourceMap);
       if (checkedKeys.length > 0) {
         const liveSourceIDs = new Set<string>();
-        for (const p of snapshot.library.projects) {
-          for (const s of p.sources) liveSourceIDs.add(s.id);
+        for (const p of allProjects) {
+          for (const s of Array.isArray(p?.sources) ? p.sources : []) liveSourceIDs.add(s.id);
         }
         if (checkedKeys.some((k) => !liveSourceIDs.has(k))) {
           nextCheckedSourceMap = {};
@@ -473,16 +496,25 @@ export const useStudioStore = create<StudioUIState>((set) => ({
       // Sync active effects item tracking when switching project or selecting item
       const selectedFxID =
         proj &&
-        proj.effects.selectedItemID &&
-        proj.effects.items.some((i) => i.id === proj.effects.selectedItemID)
+        proj.effects?.selectedItemID &&
+        projFxItems.some((i) => i.id === proj.effects.selectedItemID)
           ? proj.effects.selectedItemID
-          : proj?.effects.items[0]?.id ?? null;
+          : projFxItems[0]?.id ?? null;
       const fxChanged = projectChanged || selectedFxID !== state.effectsRuntime.activeItemID;
+
+      // Cancel any lingering confirm dialog from the previous project so it can never act on the new project (CHAOS-12)
+      let nextConfirmDialog = state.confirmDialog;
+      if (projectChanged && state.confirmDialog) {
+        const staleConfirm = state.confirmDialog;
+        queueMicrotask(() => staleConfirm.resolve(false));
+        nextConfirmDialog = null;
+      }
 
       return {
         snapshot,
+        confirmDialog: nextConfirmDialog,
         liveJobProgress:
-          snapshot.taskQueue.length === 0 && !snapshot.whisperDownload && !snapshot.importPhase
+          (snapshot.taskQueue?.length ?? 0) === 0 && !snapshot.whisperDownload && !snapshot.importPhase
             ? null
             : state.liveJobProgress
               ? {
@@ -722,8 +754,9 @@ export const useStudioStore = create<StudioUIState>((set) => ({
   setEffectsModal: (effectsModal) => set({ effectsModal }),
   openConfirmDialog: (confirmDialog) =>
     set((state) => {
-      // Settle any previous pending confirm dialog safely as cancelled before opening a new one
-      state.confirmDialog?.resolve(false);
+      // Settle any previous pending confirm dialog asynchronously as cancelled before opening a new one
+      const prev = state.confirmDialog;
+      if (prev) queueMicrotask(() => prev.resolve(false));
       return { confirmDialog };
     }),
   resolveConfirmDialog: (confirmed) =>

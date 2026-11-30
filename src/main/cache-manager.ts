@@ -232,6 +232,25 @@ export function inspectStorageCache(storageRoot = getStorageRoot()): StorageCach
   };
 }
 
+const CACHE_BOOT_WALL_MS = Date.now();
+const CACHE_BOOT_MONO_MS = performance.now();
+
+/**
+ * Computes a clock-jump-resilient reference timestamp for protecting active in-flight `.tmp` files:
+ * if system wall clock jumps forward suddenly (>60s ahead of monotonic elapsed time since boot),
+ * cap the `.tmp` age clock at `CACHE_BOOT_WALL_MS + monotonicElapsed` so freshly created active
+ * temp files are not mistakenly purged mid-export (CHAOS-08).
+ */
+function safeTmpReferenceNowMs(explicitNowMs?: number): number {
+  if (explicitNowMs !== undefined) return explicitNowMs;
+  const wallNow = Date.now();
+  const monoExpectedWall = CACHE_BOOT_WALL_MS + (performance.now() - CACHE_BOOT_MONO_MS);
+  if (wallNow - monoExpectedWall > 60_000) {
+    return monoExpectedWall;
+  }
+  return wallNow;
+}
+
 export function clearStorageCache(options?: {
   storageRoot?: string;
   categories?: CacheCategoryKey[];
@@ -249,7 +268,7 @@ export function clearStorageCache(options?: {
   let deletedFiles = 0;
   let skippedFiles = 0;
 
-  const nowMs = Date.now();
+  const nowMs = safeTmpReferenceNowMs();
   for (const key of requested) {
     for (const file of byCategory[key]) {
       if (!isPathStrictlyInside(file.fullPath, storageRoot)) {
@@ -320,6 +339,7 @@ export function pruneStalePreviewCache(options?: {
   const staleTmpMaxAgeMs = options?.staleTmpMaxAgeMs ?? DEFAULT_STALE_TMP_MAX_AGE_MS;
   const staleOsTmpMaxAgeMs = options?.staleOsTmpMaxAgeMs ?? DEFAULT_STALE_OS_TMP_DIR_MAX_AGE_MS;
   const nowMs = options?.nowMs ?? Date.now();
+  const tmpNowMs = safeTmpReferenceNowMs(options?.nowMs);
 
   let freedBytes = 0;
   let deletedFiles = 0;
@@ -367,7 +387,7 @@ export function pruneStalePreviewCache(options?: {
         CACHE_TMP_FILE_RE.test(file.name) ||
         (allowHiddenStaging && HIDDEN_PROXY_TMP_RE.test(file.name));
       if (!isTmp) continue;
-      if (nowMs - file.mtimeMs > staleTmpMaxAgeMs) {
+      if (tmpNowMs - file.mtimeMs > staleTmpMaxAgeMs) {
         tryDelete(file);
       }
     }
@@ -420,7 +440,7 @@ export function pruneStalePreviewCache(options?: {
       try {
         const st = fs.lstatSync(fullPath);
         if (!st.isFile() || st.isSymbolicLink()) continue;
-        if (nowMs - st.mtimeMs > staleTmpMaxAgeMs) {
+        if (tmpNowMs - st.mtimeMs > staleTmpMaxAgeMs) {
           tryDelete({ fullPath, name: entry.name, size: st.size, mtimeMs: st.mtimeMs });
         }
       } catch {
@@ -442,7 +462,7 @@ export function pruneStalePreviewCache(options?: {
         try {
           const st = fs.lstatSync(fullDir);
           if (!st.isDirectory() || st.isSymbolicLink()) continue;
-          if (nowMs - st.mtimeMs <= staleOsTmpMaxAgeMs) continue;
+          if (tmpNowMs - st.mtimeMs <= staleOsTmpMaxAgeMs) continue;
           const innerFiles = walkFilesSafe(fullDir);
           const dirBytes = sumBytes(innerFiles);
           fs.rmSync(fullDir, { recursive: true, force: true });
@@ -459,7 +479,7 @@ export function pruneStalePreviewCache(options?: {
         for (const fbName of ['DramaCutEffectsOverlayProxyCache', 'DramaCutEffectsSFXCache']) {
           const fbDir = path.join(base, fbName);
           for (const f of walkFilesSafe(fbDir)) {
-            if (nowMs - f.mtimeMs > DEFAULT_PROXY_CACHE_MAX_AGE_MS) {
+            if (tmpNowMs - f.mtimeMs > DEFAULT_PROXY_CACHE_MAX_AGE_MS) {
               try {
                 fs.unlinkSync(f.fullPath);
                 freedBytes += f.size;

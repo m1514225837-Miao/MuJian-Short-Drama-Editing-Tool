@@ -75,7 +75,15 @@ export function ensureBuiltinSFXFile(
     targetDir,
     `sfx_v1_${soundPackKey(pack)}_${sfxSlotFileKey(slot)}.wav`
   );
-  if (!fs.existsSync(filePath)) {
+  let validCached = false;
+  if (fs.existsSync(filePath)) {
+    try {
+      validCached = fs.statSync(filePath).size > 44;
+    } catch {
+      validCached = false;
+    }
+  }
+  if (!validCached) {
     const wav = synthesizeBuiltinSFX(pack, slot);
     const tmp = `${filePath}.${crypto.randomUUID()}.tmp`;
     try {
@@ -221,7 +229,12 @@ export async function detectActiveSoundSpans(
 // Cross-Platform Overlay Preview Proxy Cache (WebM VP9-Alpha / H.264 MP4)
 // ============================================================================
 
-const inFlightProxyTasks = new Map<string, Promise<string>>();
+interface SharedProxyTaskEntry {
+  promise: Promise<string>;
+  controller: AbortController;
+  activeCallers: number;
+}
+const inFlightProxyTasks = new Map<string, SharedProxyTaskEntry>();
 const MAX_CONCURRENT_PROXY_TRANSCODES = 2;
 let activeProxyTranscodes = 0;
 const proxyWaitQueue: Array<() => void> = [];
@@ -242,15 +255,61 @@ async function withProxyTranscodeSlot<T>(fn: () => Promise<T>, signal?: AbortSig
       proxyWaitQueue.push(onAcquire);
       signal?.addEventListener('abort', onAbort, { once: true });
     });
+  } else {
+    activeProxyTranscodes += 1;
   }
-  activeProxyTranscodes += 1;
   try {
+    if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
     return await fn();
   } finally {
-    activeProxyTranscodes = Math.max(0, activeProxyTranscodes - 1);
+    // Transfer slot ownership atomically to next queued waiter to prevent microtask-gap overflow
     const next = proxyWaitQueue.shift();
-    if (next) next();
+    if (next) {
+      next();
+    } else {
+      activeProxyTranscodes = Math.max(0, activeProxyTranscodes - 1);
+    }
   }
+}
+
+function attachCallerToSharedProxyTask(
+  entry: SharedProxyTaskEntry,
+  signal?: AbortSignal
+): Promise<string> {
+  if (signal?.aborted) {
+    return Promise.reject(new DOMException('已取消', 'AbortError'));
+  }
+  entry.activeCallers += 1;
+  let detached = false;
+  const detach = (wasAborted: boolean) => {
+    if (detached) return;
+    detached = true;
+    entry.activeCallers = Math.max(0, entry.activeCallers - 1);
+    // Only abort the shared FFmpeg transcode when ALL attached callers have aborted (CHAOS-10)
+    if (wasAborted && entry.activeCallers === 0) {
+      entry.controller.abort();
+    }
+  };
+
+  return new Promise<string>((resolve, reject) => {
+    const onAbort = () => {
+      detach(true);
+      reject(new DOMException('已取消', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    entry.promise.then(
+      (res) => {
+        signal?.removeEventListener('abort', onAbort);
+        detach(false);
+        if (!signal?.aborted) resolve(res);
+      },
+      (err) => {
+        signal?.removeEventListener('abort', onAbort);
+        detach(false);
+        if (!signal?.aborted) reject(err);
+      }
+    );
+  });
 }
 
 export async function resolvePlayableOverlayProxy(
@@ -259,12 +318,13 @@ export async function resolvePlayableOverlayProxy(
   cacheDir = getOverlayProxyCacheFolder(),
   signal?: AbortSignal
 ): Promise<string> {
+  if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
   const resolved = fs.existsSync(sourcePath) ? fs.realpathSync(sourcePath) : sourcePath;
   if (!fs.existsSync(resolved)) {
     throw new Error(`特效视频文件不存在：${pathBasename(sourcePath)}`);
   }
 
-  const info = await inspectEffectOverlay(resolved);
+  const info = await inspectEffectOverlay(resolved, signal);
   const ext = path.extname(resolved).slice(1).toLowerCase();
   const codec = info.codecName.toLowerCase();
   const hasAlpha = hasAlphaHint ?? info.hasAlpha;
@@ -297,8 +357,12 @@ export async function resolvePlayableOverlayProxy(
   }
 
   const existing = inFlightProxyTasks.get(proxyPath);
-  if (existing) return existing;
+  if (existing) {
+    return attachCallerToSharedProxyTask(existing, signal);
+  }
 
+  const sharedCtrl = new AbortController();
+  const sharedSignal = sharedCtrl.signal;
   const task = withProxyTranscodeSlot(async () => {
     if (fs.existsSync(proxyPath)) {
       return proxyPath;
@@ -341,7 +405,7 @@ export async function resolvePlayableOverlayProxy(
             ...audioArgs,
             tmpOut
           ],
-          { signal }
+          { signal: sharedSignal }
         );
       } else {
         const hwArgs = await getPreferredHardwareVideoArgs();
@@ -366,13 +430,13 @@ export async function resolvePlayableOverlayProxy(
               '+faststart',
               tmpOut
             ],
-            { signal }
+            { signal: sharedSignal }
           );
         };
         try {
           await runMP4(Boolean(hwArgs));
         } catch (err) {
-          if ((err as Error)?.name === 'AbortError' || signal?.aborted) throw err;
+          if ((err as Error)?.name === 'AbortError' || sharedSignal.aborted) throw err;
           if (hwArgs) {
             try {
               fs.rmSync(tmpOut, { force: true });
@@ -388,6 +452,9 @@ export async function resolvePlayableOverlayProxy(
           }
         }
       }
+      if (sharedSignal.aborted) {
+        throw new DOMException('已取消', 'AbortError');
+      }
       renameFileWithRetrySync(tmpOut, proxyPath);
       return proxyPath;
     } catch (err) {
@@ -398,12 +465,19 @@ export async function resolvePlayableOverlayProxy(
       }
       throw err;
     }
-  }, signal);
+  }, sharedSignal);
 
-  inFlightProxyTasks.set(proxyPath, task);
-  try {
-    return await task;
-  } finally {
-    inFlightProxyTasks.delete(proxyPath);
-  }
+  const entry: SharedProxyTaskEntry = {
+    promise: task,
+    controller: sharedCtrl,
+    activeCallers: 0
+  };
+  inFlightProxyTasks.set(proxyPath, entry);
+  task.finally(() => {
+    if (inFlightProxyTasks.get(proxyPath) === entry) {
+      inFlightProxyTasks.delete(proxyPath);
+    }
+  }).catch(() => undefined);
+
+  return attachCallerToSharedProxyTask(entry, signal);
 }

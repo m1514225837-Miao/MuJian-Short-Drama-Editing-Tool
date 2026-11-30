@@ -6,6 +6,7 @@ import { renameFileWithRetrySync } from './disk-and-secrets';
 import { assetKindFromPath } from './media-library-fs';
 import { probeFileJSON, runTool } from './media-engine';
 import { getStorageRoot } from './paths';
+import { isPathUnderRoot } from './security-utils';
 
 const ALPHA_PIXEL_MARKERS = ['argb', 'rgba', 'abgr', 'bgra', 'yuva', 'gbrap', 'ayuv', 'pal8', 'ya'];
 const CACHE_SCHEMA_VERSION = 'v1';
@@ -73,6 +74,11 @@ export function disposeThumbnails(): void {
   const previous = shutdownController;
   shutdownController = new AbortController();
   previous.abort();
+  // Synchronously clear all dedup maps so fresh post-dispose requests never reuse dead promises (CHAOS-10)
+  inFlight.clear();
+  inFlightWaveforms.clear();
+  inFlightDetailedWaveforms.clear();
+  inFlightFilmstrips.clear();
   const drained = waitQueue.splice(0, waitQueue.length);
   for (const waiter of drained) {
     waiter.resolve(false);
@@ -129,15 +135,17 @@ async function withConcurrencySlot<T>(
       batchSignal.addEventListener('abort', onAbort, { once: true });
       waitQueue.push(waiter);
     });
-    if (!acquired || batchSignal.aborted) return abortedValue;
+    if (!acquired) return abortedValue;
+  } else {
+    activeWorkers += 1;
   }
 
-  activeWorkers += 1;
   try {
     if (batchSignal.aborted) return abortedValue;
     return await fn(batchSignal);
   } finally {
-    activeWorkers -= 1;
+    // Transfer slot ownership atomically to the next live waiter to prevent microtask-gap concurrency overflow
+    let handedOff = false;
     while (waitQueue.length > 0) {
       const next = waitQueue.shift()!;
       if (next.signal.aborted) {
@@ -145,7 +153,11 @@ async function withConcurrencySlot<T>(
         continue;
       }
       next.resolve(true);
+      handedOff = true;
       break;
+    }
+    if (!handedOff) {
+      activeWorkers = Math.max(0, activeWorkers - 1);
     }
   }
 }
@@ -570,19 +582,44 @@ export async function getMediaAssetThumbMeta(
     try {
       const cached = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as CachedMetaDisk;
       if (cached.version === CACHE_SCHEMA_VERSION && cached.fingerprint === fingerprint) {
-        const thumbPath = cached.thumbFileName
-          ? path.join(cacheDir, cached.thumbFileName)
-          : cached.useOriginalAsThumb
-            ? realPath
-            : null;
-        if (!cached.thumbFileName || (thumbPath && fs.existsSync(thumbPath))) {
+        // Guard against tampered .meta.json path traversal (CHAOS-12)
+        let safeThumbName: string | null = null;
+        let thumbPath: string | null = null;
+        if (typeof cached.thumbFileName === 'string' && cached.thumbFileName.length > 0) {
+          const rawName = cached.thumbFileName;
+          const isSingleSegment =
+            path.basename(rawName) === rawName &&
+            !rawName.includes('/') &&
+            !rawName.includes('\\') &&
+            !rawName.includes('..') &&
+            !rawName.includes('\0');
+          if (!isSingleSegment) {
+            throw new Error('invalid cached thumbFileName');
+          }
+          const candidate = path.resolve(cacheDir, rawName);
+          if (!isPathUnderRoot(candidate, cacheDir)) {
+            throw new Error('escaped cached thumbPath');
+          }
+          safeThumbName = rawName;
+          thumbPath = candidate;
+        } else if (cached.useOriginalAsThumb) {
+          thumbPath = realPath;
+        }
+        const dimsValid =
+          Number.isFinite(cached.width) &&
+          cached.width >= 0 &&
+          Number.isFinite(cached.height) &&
+          cached.height >= 0 &&
+          Number.isFinite(cached.duration) &&
+          cached.duration >= 0;
+        if (dimsValid && (!safeThumbName || (thumbPath && fs.existsSync(thumbPath)))) {
           // Throttled LRU mtime touch so actively viewed thumbnails aren't evicted by TTL (BUG-055)
           try {
             const metaStat = fs.statSync(metaPath);
             if (Date.now() - metaStat.mtimeMs > 12 * 3600 * 1000) {
               const now = new Date();
               void fs.promises.utimes(metaPath, now, now).catch(() => undefined);
-              if (cached.thumbFileName && thumbPath) {
+              if (safeThumbName && thumbPath) {
                 void fs.promises.utimes(thumbPath, now, now).catch(() => undefined);
               }
             }
@@ -617,7 +654,7 @@ export async function getMediaAssetThumbMeta(
       buildAndCacheThumbMeta(realPath, fingerprint, stat.size, storageRoot, batchSignal),
     null
   ).finally(() => {
-    inFlight.delete(dedupKey);
+    if (inFlight.get(dedupKey) === task) inFlight.delete(dedupKey);
   });
 
   inFlight.set(dedupKey, task);
@@ -743,7 +780,7 @@ export async function getTimelineAudioWaveform(
     }
     return peaks;
   }, []).finally(() => {
-    inFlightWaveforms.delete(dedupKey);
+    if (inFlightWaveforms.get(dedupKey) === task) inFlightWaveforms.delete(dedupKey);
   });
 
   inFlightWaveforms.set(dedupKey, task);
@@ -892,7 +929,9 @@ export async function getDetailedAudioWaveform(
     }
     return result;
   }, null).finally(() => {
-    inFlightDetailedWaveforms.delete(dedupKey);
+    if (inFlightDetailedWaveforms.get(dedupKey) === task) {
+      inFlightDetailedWaveforms.delete(dedupKey);
+    }
   });
 
   inFlightDetailedWaveforms.set(dedupKey, task);
@@ -1093,7 +1132,7 @@ export async function getVideoFilmstrip(
     }
     return info;
   }, null).finally(() => {
-    inFlightFilmstrips.delete(dedupKey);
+    if (inFlightFilmstrips.get(dedupKey) === task) inFlightFilmstrips.delete(dedupKey);
   });
 
   inFlightFilmstrips.set(dedupKey, task);

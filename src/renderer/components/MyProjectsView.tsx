@@ -81,7 +81,12 @@ import {
   summarizeProjectExports
 } from '@shared/project-review';
 import { projectDuration } from '@shared/montage-engine';
-import { requestConfirm, runStudioAction, useStudioStore } from '../store/useStudioStore';
+import {
+  hasBlockingIssue,
+  requestConfirm,
+  runStudioAction,
+  useStudioStore
+} from '../store/useStudioStore';
 import { MediaCover, preloadMediaThumbMetaBatch } from './MediaCover';
 import { VerticalSplitHandle, loadSplitNum, saveSplitNum } from './SplitHandles';
 
@@ -1187,8 +1192,9 @@ export const MyProjectsView: React.FC = () => {
         ui.showAnalysisModal ||
         ui.renameProjectTarget ||
         ui.exportPlayerRecord ||
+        ui.confirmDialog ||
         ui.snapshot?.pendingImportConflict ||
-        ui.snapshot?.issue
+        hasBlockingIssue(ui)
       ) {
         return;
       }

@@ -4,6 +4,7 @@ export interface ActiveWorkSummary {
   count: number;
   phase: string;
   progressFraction: number | null;
+  hasFailure?: boolean;
 }
 
 export interface TrayStatusState {
@@ -206,7 +207,7 @@ export class DesktopLifecycleCoordinator {
   private prevActiveWorkCount = 0;
 
   private lastMenuSignature = '';
-  private lastMenuSyncAt = 0;
+  private lastMenuSyncAt = -Infinity;
   private pendingSyncTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
 
@@ -357,8 +358,13 @@ export class DesktopLifecycleCoordinator {
     const summary = this.host.getActiveWorkSummary();
     const ws = this.host.getWindowState();
 
-    // Detect transition from busy -> idle while hidden in tray
-    if (this.prevActiveWorkCount > 0 && summary.count === 0 && (this.hiddenToTray || (ws.exists && !ws.visible))) {
+    // Detect transition from busy -> idle while hidden in tray (do NOT notify success if background work failed - CHAOS-12)
+    if (
+      this.prevActiveWorkCount > 0 &&
+      summary.count === 0 &&
+      !summary.hasFailure &&
+      (this.hiddenToTray || (ws.exists && !ws.visible))
+    ) {
       this.host.notifyBackgroundWorkCompleted?.();
     }
     this.prevActiveWorkCount = summary.count;
@@ -386,9 +392,11 @@ export class DesktopLifecycleCoordinator {
 
     if (sig === this.lastMenuSignature) return;
 
-    const now = Date.now();
+    // Use monotonic clock & clamp waitMs so backward clock jumps never freeze tray updates (CHAOS-08)
+    const now = performance.now();
+    const elapsed = now - this.lastMenuSyncAt;
     const forceNow = Boolean(options?.immediate) || this.menuThrottleMs <= 0;
-    if (forceNow || now - this.lastMenuSyncAt >= this.menuThrottleMs) {
+    if (forceNow || elapsed < 0 || elapsed >= this.menuThrottleMs) {
       if (this.pendingSyncTimer) {
         clearTimeout(this.pendingSyncTimer);
         this.pendingSyncTimer = null;
@@ -400,7 +408,7 @@ export class DesktopLifecycleCoordinator {
     }
 
     if (!this.pendingSyncTimer) {
-      const waitMs = Math.max(20, this.menuThrottleMs - (now - this.lastMenuSyncAt));
+      const waitMs = Math.max(20, Math.min(this.menuThrottleMs, this.menuThrottleMs - elapsed));
       this.pendingSyncTimer = setTimeout(() => {
         this.pendingSyncTimer = null;
         this.syncStatus({ immediate: true });
@@ -469,6 +477,9 @@ export class DesktopLifecycleCoordinator {
       // 'stay' / cancelled
       this.isQuitting = false;
       this.syncStatus({ immediate: true });
+    } catch {
+      // Never leak unhandled rejection or leave isQuitting permanently stuck if native dialog fails (CHAOS-05)
+      this.isQuitting = false;
     } finally {
       this.confirmDialogOpen = false;
     }

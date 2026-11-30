@@ -38,8 +38,10 @@ export function resolveExportDimensions(
 ): { width: number; height: number } {
   if (res === '1080×1920 高清竖屏') return { width: 1080, height: 1920 };
   if (res === '720×1280 标准竖屏') return { width: 720, height: 1280 };
-  const evenW = Math.max(2, Math.floor(Math.max(2, fallbackWidth) / 2) * 2);
-  const evenH = Math.max(2, Math.floor(Math.max(2, fallbackHeight) / 2) * 2);
+  const safeW = Number.isFinite(fallbackWidth) && fallbackWidth > 0 ? fallbackWidth : 1080;
+  const safeH = Number.isFinite(fallbackHeight) && fallbackHeight > 0 ? fallbackHeight : 1920;
+  const evenW = Math.max(2, Math.floor(Math.max(2, safeW) / 2) * 2);
+  const evenH = Math.max(2, Math.floor(Math.max(2, safeH) / 2) * 2);
   return { width: evenW, height: evenH };
 }
 
@@ -1661,6 +1663,7 @@ export interface SectionMediaSnapshot {
   rootExists: boolean;
   folders: LocalMediaFolder[];
   files: LocalMediaFile[];
+  truncated?: boolean;
 }
 
 export interface UnifiedMediaLibrarySnapshot {
@@ -1814,6 +1817,7 @@ export interface TemplateBundleImportResult {
 
 export interface StudioStateSnapshot {
   stateVersion?: number;
+  controllerSessionID?: string;
   platform: NodeJS.Platform;
   storageRoot: string;
   crashLogsDir: string;

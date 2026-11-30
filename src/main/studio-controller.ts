@@ -519,6 +519,7 @@ export class StudioController {
   private reconnectPromise: Promise<void> | null = null;
   private effectsBatchEnqueueChain: Promise<unknown> = Promise.resolve();
   private stateVersion = 0;
+  private readonly controllerSessionID = makeUUID();
   private disposed = false;
   private whisperReadyCache = new Map<string, { size: number; ready: boolean }>();
 
@@ -527,6 +528,7 @@ export class StudioController {
   pendingImportConflict: ImportConflictSession | null = null;
   whisperDownload: WhisperDownloadProgress | null = null;
   private whisperAbortController: AbortController | null = null;
+  private lastBackgroundWorkFailed = false;
 
   message = '';
   issue = '';
@@ -717,12 +719,13 @@ export class StudioController {
   }
 
   private isDuplicateExportSubmit(sigKey: string, windowMs = 1200): boolean {
-    const now = Date.now();
+    // Use monotonic clock so system clock rollbacks never silently swallow exports (CHAOS-08)
+    const now = performance.now();
     for (const [k, ts] of this.recentExportSubmits.entries()) {
-      if (now - ts > 5000) this.recentExportSubmits.delete(k);
+      if (now < ts || now - ts > 5000) this.recentExportSubmits.delete(k);
     }
     const prev = this.recentExportSubmits.get(sigKey);
-    if (prev !== undefined && now - prev < windowMs) {
+    if (prev !== undefined && now >= prev && now - prev < windowMs) {
       return true;
     }
     this.recentExportSubmits.set(sigKey, now);
@@ -762,6 +765,25 @@ export class StudioController {
   private readonly activeAuxiliaryDestinations = new Set<string>();
   private readonly activeAuxiliaryAbortControllers = new Set<AbortController>();
   private readonly activeAuxiliaryProjectIDs = new Set<string>();
+  private readonly activeAuxiliaryProjectCounts = new Map<string, number>();
+
+  private acquireAuxiliaryProjectLock(projectID: string): () => void {
+    const prev = this.activeAuxiliaryProjectCounts.get(projectID) ?? 0;
+    this.activeAuxiliaryProjectCounts.set(projectID, prev + 1);
+    this.activeAuxiliaryProjectIDs.add(projectID);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const cur = (this.activeAuxiliaryProjectCounts.get(projectID) ?? 1) - 1;
+      if (cur <= 0) {
+        this.activeAuxiliaryProjectCounts.delete(projectID);
+        this.activeAuxiliaryProjectIDs.delete(projectID);
+      } else {
+        this.activeAuxiliaryProjectCounts.set(projectID, cur);
+      }
+    };
+  }
   private mediaProtocolCacheKey = '';
   private mediaProtocolTrustedRoots: string[] = [];
   private mediaProtocolAllowedFiles = new Set<string>();
@@ -817,6 +839,7 @@ export class StudioController {
     this.queueRunner = new DualLaneQueueCoordinator({
       getQueue: () => this.taskQueue,
       onBeforeJob: async (_job, _lane, signal) => {
+        this.lastBackgroundWorkFailed = false;
         await this.reconnectIfNeeded(signal);
       },
       executeJob: async (job, lane, signal, reportPhase) => {
@@ -948,6 +971,7 @@ export class StudioController {
     count: number;
     phase: string;
     progressFraction: number | null;
+    hasFailure?: boolean;
   } {
     const count = this.getActiveBackgroundWorkCount();
     const jobPhase = this.activeJobPhase.trim();
@@ -974,7 +998,8 @@ export class StudioController {
       }
     }
 
-    return { count, phase, progressFraction };
+    const base = { count, phase, progressFraction };
+    return this.lastBackgroundWorkFailed ? { ...base, hasFailure: true } : base;
   }
 
   /**
@@ -1303,6 +1328,7 @@ export class StudioController {
 
     return {
       stateVersion: this.stateVersion,
+      controllerSessionID: this.controllerSessionID,
       platform: process.platform,
       storageRoot: this.storageRoot,
       crashLogsDir: getCrashLogsFolder(),
@@ -1390,20 +1416,46 @@ export class StudioController {
     return reserved;
   }
 
+  private getProjectExportFolderKey(projectName: string): string {
+    return path.basename(this.getProjectExportDir({ name: projectName })).toLowerCase();
+  }
+
   private deduplicateProjectNameSafe(desired: string, excludeName?: string): string {
     const existingNames = this.library.projects.map((p) => p.name);
     const takenFolders = new Set(
       this.library.projects
         .filter((p) => p.name !== excludeName)
-        .map((p) => sanitizeProjectFolderName(p.name).toLowerCase())
+        .map((p) => this.getProjectExportFolderKey(p.name))
     );
     let candidate = deduplicateProjectName(desired, existingNames, excludeName);
-    let n = 2;
-    while (takenFolders.has(sanitizeProjectFolderName(candidate).toLowerCase())) {
-      candidate = deduplicateProjectName(`${desired} ${n}`, existingNames, excludeName);
-      n += 1;
+    if (!takenFolders.has(this.getProjectExportFolderKey(candidate))) {
+      return candidate;
     }
-    return candidate;
+
+    // Reserve character budget inside the effective export folder name limit so the numeric suffix
+    // is NEVER chopped off by truncation (prevents infinite while-loop when desired >= 48 chars - CHAOS-01)
+    const maxProjDir = computeSafeExportNameBudget(
+      path.resolve(this.displaySettings.exportFolderPath),
+      100,
+      48
+    );
+    const baseChars = Array.from(desired.trim() || DEFAULT_PROJECT_NAME);
+    const MAX_DEDUP_ATTEMPTS = 500;
+    for (let n = 2; n <= MAX_DEDUP_ATTEMPTS; n += 1) {
+      const suffix = ` ${n}`;
+      const headBudget = Math.max(1, maxProjDir - suffix.length);
+      const trimmedBase = baseChars.slice(0, headBudget).join('').trim() || DEFAULT_PROJECT_NAME;
+      candidate = deduplicateProjectName(`${trimmedBase}${suffix}`, existingNames, excludeName);
+      if (!takenFolders.has(this.getProjectExportFolderKey(candidate))) {
+        return candidate;
+      }
+    }
+
+    // Hard fallback with random 6-char tag if >500 colliding prefixes exist
+    const tag = makeUUID().slice(0, 6);
+    const headBudget = Math.max(1, maxProjDir - tag.length - 1);
+    const trimmedBase = baseChars.slice(0, headBudget).join('').trim() || '项目';
+    return deduplicateProjectName(`${trimmedBase}_${tag}`, existingNames, excludeName);
   }
 
   private setLastExportTarget(
@@ -1964,7 +2016,7 @@ export class StudioController {
       effects: structuredClone(proj.effects),
       actionName,
       coalesceKey,
-      capturedAt: Date.now()
+      capturedAt: performance.now()
     };
   }
 
@@ -2044,8 +2096,8 @@ export class StudioController {
     if (coalesceKey) {
       const stack = this.effectsUndoStacks.get(projectID);
       const top = stack && stack.length > 0 ? stack[stack.length - 1] : undefined;
-      const now = Date.now();
-      if (top && top.coalesceKey === coalesceKey && now - top.capturedAt < 650) {
+      const now = performance.now();
+      if (top && top.coalesceKey === coalesceKey && now >= top.capturedAt && now - top.capturedAt < 650) {
         mutate(proj);
         let revertedToTop = false;
         if (coalesceKey.startsWith('updateLayer:')) {
@@ -2205,6 +2257,10 @@ export class StudioController {
     const clean = Array.from(typeof name === 'string' ? name.trim() : '').slice(0, 120).join('').trim();
     const proj = this.projectByID(id);
     if (!clean || !proj) return this.emitState();
+    if (this.importingProjectID === proj.id) {
+      this.issue = '当前项目正在导入视频素材，请等待导入完成后再重命名。';
+      return this.emitState();
+    }
     if (clean === proj.name) return this.emitState();
 
     const existingNames = this.library.projects.map((p) => p.name);
@@ -2212,11 +2268,11 @@ export class StudioController {
       this.issue = `已存在同名项目「${clean}」，请换一个项目名称。`;
       return this.emitState();
     }
-    const targetFolderKey = sanitizeProjectFolderName(clean).toLowerCase();
+    const targetFolderKey = this.getProjectExportFolderKey(clean);
     const folderConflict = this.library.projects.find(
       (p) =>
         p.id !== proj.id &&
-        sanitizeProjectFolderName(p.name).toLowerCase() === targetFolderKey
+        this.getProjectExportFolderKey(p.name) === targetFolderKey
     );
     if (folderConflict) {
       this.issue = `新名称对应的导出文件夹名与项目「${folderConflict.name}」冲突，请换一个名称。`;
@@ -2226,7 +2282,7 @@ export class StudioController {
     const oldName = proj.name;
     const shouldRenameFolder = options?.renameExportFolder ?? true;
     const oldDir = this.getProjectExportDir(proj);
-    const newDir = path.join(this.displaySettings.exportFolderPath, sanitizeProjectFolderName(clean));
+    const newDir = this.getProjectExportDir({ name: clean });
     let folderNotice = '';
 
     if (shouldRenameFolder && oldDir !== newDir && fs.existsSync(oldDir)) {
@@ -3125,6 +3181,10 @@ export class StudioController {
   removeSources(sourceIDs: string[]): StudioStateSnapshot {
     const proj = this.project;
     if (!proj || this.locked || sourceIDs.length === 0) return this.emitState();
+    if (this.importingProjectID === proj.id) {
+      this.issue = '当前项目正在导入视频素材，请等待导入完成后再移除剧集。';
+      return this.emitState();
+    }
     if (
       this.isProjectAnalyzing(proj.id) ||
       this.isProjectDirecting(proj.id) ||
@@ -3531,6 +3591,7 @@ export class StudioController {
       this.message = `已取消任务：${job.projectName} · ${job.title}`;
       return;
     }
+    this.lastBackgroundWorkFailed = true;
     const p = this.projectByID(job.projectID);
     if (p) {
       p.lastError = msg;
@@ -5323,6 +5384,7 @@ export class StudioController {
     const newItems: StitchItem[] = [];
     const failedFiles: Array<{ name: string; reason: string }> = [];
     this.activeAsyncImports += 1;
+    const releaseProjLock = this.acquireAuxiliaryProjectLock(projectID);
     try {
       for (const filePath of expanded) {
         try {
@@ -5350,6 +5412,7 @@ export class StudioController {
         }
       }
     } finally {
+      releaseProjLock();
       this.activeAsyncImports = Math.max(0, this.activeAsyncImports - 1);
     }
     if (failedFiles.length > 0) {
@@ -5383,6 +5446,7 @@ export class StudioController {
     const newItems: StitchItem[] = [];
     const failedFiles: Array<{ name: string; reason: string }> = [];
     this.activeAsyncImports += 1;
+    const releaseProjLock = this.acquireAuxiliaryProjectLock(projectID);
     try {
       for (const file of files) {
         try {
@@ -5412,6 +5476,7 @@ export class StudioController {
         }
       }
     } finally {
+      releaseProjLock();
       this.activeAsyncImports = Math.max(0, this.activeAsyncImports - 1);
     }
     if (failedFiles.length > 0) {
@@ -5445,30 +5510,37 @@ export class StudioController {
     const slot = this.project.stitch.slots.find((s) => s.id === slotID);
     if (!slot) return this.emitState();
     const newItems: StitchItem[] = [];
-    for (const rec of records) {
-      if (!fs.existsSync(rec.path)) continue;
-      try {
-        const info = await inspectVideo(rec.path);
-        newItems.push({
-          id: makeUUID(),
-          name: rec.title,
-          sourceBadge: '已导出成品',
-          payload: {
-            kind: 'videoFile',
-            path: rec.path,
-            width: info.width,
-            height: info.height,
-            rawDuration: info.duration,
-            audioTrack: info.audio ?? null
-          },
-          trimStart: 0,
-          trimEnd: info.duration,
-          muted: false,
-          enabled: true
-        });
-      } catch {
-        // skip
+    this.activeAsyncImports += 1;
+    const releaseProjLock = this.acquireAuxiliaryProjectLock(projectID);
+    try {
+      for (const rec of records) {
+        if (!fs.existsSync(rec.path)) continue;
+        try {
+          const info = await inspectVideo(rec.path);
+          newItems.push({
+            id: makeUUID(),
+            name: rec.title,
+            sourceBadge: '已导出成品',
+            payload: {
+              kind: 'videoFile',
+              path: rec.path,
+              width: info.width,
+              height: info.height,
+              rawDuration: info.duration,
+              audioTrack: info.audio ?? null
+            },
+            trimStart: 0,
+            trimEnd: info.duration,
+            muted: false,
+            enabled: true
+          });
+        } catch {
+          // skip
+        }
       }
+    } finally {
+      releaseProjLock();
+      this.activeAsyncImports = Math.max(0, this.activeAsyncImports - 1);
     }
     if (newItems.length > 0) {
       let slotName = slot.name;
@@ -5972,6 +6044,7 @@ export class StudioController {
     const inspectedItems: EffectsVideoItem[] = [];
     const failedFiles: Array<{ name: string; reason: string }> = [];
     this.activeAsyncImports += 1;
+    const releaseProjLock = this.acquireAuxiliaryProjectLock(projectID);
     try {
       for (const filePath of expanded) {
         try {
@@ -5994,6 +6067,7 @@ export class StudioController {
         }
       }
     } finally {
+      releaseProjLock();
       this.activeAsyncImports = Math.max(0, this.activeAsyncImports - 1);
     }
     if (failedFiles.length > 0) {
@@ -6019,25 +6093,32 @@ export class StudioController {
     if (this.locked) return this.emitState();
     const projectID = explicitProjectID ?? this.project.id;
     const inspectedItems: EffectsVideoItem[] = [];
-    for (const rec of records) {
-      if (!fs.existsSync(rec.path)) continue;
-      try {
-        const info = await inspectEffectOverlay(rec.path);
-        inspectedItems.push({
-          id: makeUUID(),
-          name: rec.title,
-          path: rec.path,
-          width: info.width,
-          height: info.height,
-          duration: info.duration,
-          audioTrack: info.audioTrackOrdinal,
-          sourceBadge: '成品库',
-          selectedForBatch: true,
-          customEvents: null
-        });
-      } catch {
-        // skip
+    this.activeAsyncImports += 1;
+    const releaseProjLock = this.acquireAuxiliaryProjectLock(projectID);
+    try {
+      for (const rec of records) {
+        if (!fs.existsSync(rec.path)) continue;
+        try {
+          const info = await inspectEffectOverlay(rec.path);
+          inspectedItems.push({
+            id: makeUUID(),
+            name: rec.title,
+            path: rec.path,
+            width: info.width,
+            height: info.height,
+            duration: info.duration,
+            audioTrack: info.audioTrackOrdinal,
+            sourceBadge: '成品库',
+            selectedForBatch: true,
+            customEvents: null
+          });
+        } catch {
+          // skip
+        }
       }
+    } finally {
+      releaseProjLock();
+      this.activeAsyncImports = Math.max(0, this.activeAsyncImports - 1);
     }
     if (inspectedItems.length > 0) {
       this.recordEffectsMutation(projectID, '从成品库导入视频到特效台', '', (liveProj) => {
@@ -6110,6 +6191,7 @@ export class StudioController {
     const inspectedOverlays: EffectsOverlayVideoItem[] = [];
     const failedFiles: Array<{ name: string; reason: string }> = [];
     this.activeAsyncImports += 1;
+    const releaseProjLock = this.acquireAuxiliaryProjectLock(projectID);
     try {
       for (const filePath of expanded) {
         try {
@@ -6135,6 +6217,7 @@ export class StudioController {
         }
       }
     } finally {
+      releaseProjLock();
       this.activeAsyncImports = Math.max(0, this.activeAsyncImports - 1);
     }
     if (failedFiles.length > 0) {
@@ -6171,6 +6254,7 @@ export class StudioController {
     }> = [];
 
     this.activeAsyncImports += 1;
+    const releaseProjLock = this.acquireAuxiliaryProjectLock(projectID);
     try {
       for (const file of files) {
         if (!fs.existsSync(file.path)) continue;
@@ -6219,6 +6303,7 @@ export class StudioController {
         }
       }
     } finally {
+      releaseProjLock();
       this.activeAsyncImports = Math.max(0, this.activeAsyncImports - 1);
     }
 
@@ -10656,23 +10741,34 @@ export class StudioController {
     if (this.locked) {
       throw new Error('数据文件处于只读锁定保护状态，暂无法修改素材库文件。');
     }
-    const moves = moveFilesInMediaLibrary({
-      filePaths,
-      rootPath: this.displaySettings.mediaLibraryFolderPath,
-      section,
-      targetRelPath
-    });
-    if (moves.length > 0 && rewriteLibraryPaths(this.library, moves)) {
-      this.invalidateAllUndoStacksForPathMove();
-      this.persist();
+    const committedMoves: Array<[string, string]> = [];
+    try {
+      moveFilesInMediaLibrary({
+        filePaths,
+        rootPath: this.displaySettings.mediaLibraryFolderPath,
+        section,
+        targetRelPath,
+        onMoveCommitted: (pair) => committedMoves.push(pair)
+      });
+    } finally {
+      // Always synchronize library references, metadata & UI snapshot for any moves that already hit disk (CHAOS-07)
+      if (committedMoves.length > 0) {
+        if (rewriteLibraryPaths(this.library, committedMoves)) {
+          this.invalidateAllUndoStacksForPathMove();
+          this.persist();
+        }
+        if (section === 'effects') {
+          this.remapEffectsMetaForMoves(committedMoves);
+        } else if (section === 'fonts') {
+          this.remapEffectsFontIdsForMoves(committedMoves);
+        }
+        this.refreshMediaLibrary(false);
+      }
     }
-    if (section === 'effects' && moves.length > 0) {
-      this.remapEffectsMetaForMoves(moves);
-    } else if (section === 'fonts' && moves.length > 0) {
-      this.remapEffectsFontIdsForMoves(moves);
+    if (committedMoves.length === 0) {
+      this.refreshMediaLibrary(false);
     }
-    this.refreshMediaLibrary(false);
-    this.message = `已移动 ${moves.length} ${section === 'fonts' ? '款字体' : '项素材'}。`;
+    this.message = `已移动 ${committedMoves.length} ${section === 'fonts' ? '款字体' : '项素材'}。`;
     return this.emitState();
   }
 
@@ -10723,9 +10819,12 @@ export class StudioController {
       return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
     };
 
-    let removedCount = 0;
-    let touchedFonts = false;
-    const deletedEffectsKeys: string[] = [];
+    // Phase 1: Validate every file path BEFORE deleting anything so invalid entries never trigger partial deletion (CHAOS-07)
+    const validatedTargets: Array<{
+      safePath: string;
+      isFont: boolean;
+      effectsRelKey: string | null;
+    }> = [];
     for (const p of filePaths) {
       if (isSymlinkPath(p)) {
         throw new Error('出于安全限制，不允许通过符号链接移除文件。');
@@ -10748,44 +10847,60 @@ export class StudioController {
         if (st.isSymbolicLink() || !st.isFile() || !assetKindFromPath(safePath)) {
           throw new Error(`仅允许移除受支持的媒体或字体文件：「${baseName}」。`);
         }
-        if (isStrictlyInsideDir(safePath, fontsRoot)) {
-          touchedFonts = true;
-        }
-        if (isStrictlyInsideDir(safePath, effectsRoot)) {
-          const relKey = path.relative(effectsRoot, safePath).replace(/\\/g, '/');
-          if (relKey) deletedEffectsKeys.push(relKey);
-        }
-        await moveToTrashOrDelete(safePath);
+        const isFont = isStrictlyInsideDir(safePath, fontsRoot);
+        const effectsRelKey = isStrictlyInsideDir(safePath, effectsRoot)
+          ? path.relative(effectsRoot, safePath).replace(/\\/g, '/') || null
+          : null;
+        validatedTargets.push({ safePath, isFont, effectsRelKey });
+      }
+    }
+
+    // Phase 2: Delete validated targets and ALWAYS reconcile metadata + UI snapshot in finally for any deleted files
+    let removedCount = 0;
+    let touchedFonts = false;
+    const deletedEffectsKeys: string[] = [];
+    try {
+      for (const target of validatedTargets) {
+        if (!fs.existsSync(target.safePath)) continue;
+        await moveToTrashOrDelete(target.safePath);
         removedCount += 1;
+        if (target.isFont) touchedFonts = true;
+        if (target.effectsRelKey) deletedEffectsKeys.push(target.effectsRelKey);
       }
-    }
-    // Remove assetTags & verifiedAssets for deleted effects files (prevents compliance leak on same-name re-import - BUG-010)
-    if (deletedEffectsKeys.length > 0) {
-      const meta = this.ensureEffectsPoolMeta();
-      let metaChanged = false;
-      for (const relKey of deletedEffectsKeys) {
-        const prefix = `${relKey}/`;
-        for (const k of Object.keys(meta.assetTags)) {
-          if (k === relKey || k.startsWith(prefix)) {
-            delete meta.assetTags[k];
-            metaChanged = true;
+    } finally {
+      // Remove assetTags & verifiedAssets for all deleted effects files even if a later file fails (prevents compliance leak - CHAOS-07)
+      if (deletedEffectsKeys.length > 0) {
+        const meta = this.ensureEffectsPoolMeta();
+        let metaChanged = false;
+        for (const relKey of deletedEffectsKeys) {
+          const prefix = `${relKey}/`;
+          for (const k of Object.keys(meta.assetTags)) {
+            if (k === relKey || k.startsWith(prefix)) {
+              delete meta.assetTags[k];
+              metaChanged = true;
+            }
+          }
+          for (const k of Object.keys(meta.verifiedAssets)) {
+            if (k === relKey || k.startsWith(prefix)) {
+              delete meta.verifiedAssets[k];
+              metaChanged = true;
+            }
           }
         }
-        for (const k of Object.keys(meta.verifiedAssets)) {
-          if (k === relKey || k.startsWith(prefix)) {
-            delete meta.verifiedAssets[k];
-            metaChanged = true;
-          }
+        if (metaChanged) {
+          this.persistEffectsPoolMeta();
         }
       }
-      if (metaChanged) {
-        this.persistEffectsPoolMeta();
+      if (touchedFonts) {
+        prunePortableFontAliases(root);
+      }
+      if (removedCount > 0) {
+        this.refreshMediaLibrary(false);
       }
     }
-    if (touchedFonts) {
-      prunePortableFontAliases(root);
+    if (removedCount === 0) {
+      this.refreshMediaLibrary(false);
     }
-    this.refreshMediaLibrary(false);
     this.message = `已移除 ${removedCount} 项文件。`;
     return this.emitState();
   }
@@ -11158,6 +11273,7 @@ export class StudioController {
     }
     const ctrl = new AbortController();
     this.whisperAbortController = ctrl;
+    this.lastBackgroundWorkFailed = false;
     const meta = WHISPER_MODELS.find((m) => m.id === model);
     this.whisperDownload = {
       model,
@@ -11197,6 +11313,7 @@ export class StudioController {
         if (cancelled) {
           this.message = '已取消 Whisper 模型下载。';
         } else {
+          this.lastBackgroundWorkFailed = true;
           this.setIssueIfUnlocked(err instanceof Error ? err.message : String(err));
         }
         this.emitState();
@@ -11215,6 +11332,10 @@ export class StudioController {
     const isKnownModel = WHISPER_MODELS.some((m) => m.id === model && m.id !== 'custom');
     if (!isKnownModel) {
       throw new Error('无效的 Whisper 模型标识，操作已拒绝。');
+    }
+    if (this.whisperDownload?.model === model) {
+      this.issue = '该 Whisper 模型正在下载中，请先取消下载后再删除。';
+      return this.emitState();
     }
     const mp = path.join(defaultWhisperModelsFolder(this.storageRoot), model);
     fs.rmSync(mp, { force: true });
@@ -11545,7 +11666,8 @@ export class StudioController {
   authorizeSavePath(filePath: string): void {
     const trimmed = String(filePath ?? '').trim();
     if (!trimmed || trimmed.includes('\0') || isUncPath(trimmed)) return;
-    const now = Date.now();
+    // Use monotonic clock so system clock forward jumps never revoke a valid user save grant (CHAOS-08)
+    const now = performance.now();
     for (const [k, v] of this.authorizedSavePaths.entries()) {
       if (v.expiresAt <= now) this.authorizedSavePaths.delete(k);
     }
@@ -11607,7 +11729,7 @@ export class StudioController {
       const exportRoot = resolveCanonicalPathAllowMissing(this.displaySettings.exportFolderPath);
       const inExportDir = isPathUnderRoot(canonical, exportRoot);
       const grant = this.authorizedSavePaths.get(normCanon);
-      const granted = Boolean(grant && grant.expiresAt > Date.now());
+      const granted = Boolean(grant && grant.expiresAt > performance.now());
       if (!inExportDir && !granted) {
         if (grant) this.authorizedSavePaths.delete(normCanon);
         throw new Error(`请通过系统保存对话框选择${label}的导出目标路径。`);
@@ -11749,7 +11871,13 @@ export class StudioController {
     const cacheKey = `${this.mediaPathRevision}|${this.displaySettings.mediaLibraryFolderPath}|${this.displaySettings.exportFolderPath}|${this.lastExportTarget?.path ?? ''}`;
     if (this.mediaProtocolCacheKey === cacheKey) return;
 
-    const canonical = (p: string): string => resolveCanonicalPathAllowMissing(p);
+    const canonical = (p: string): string => {
+      try {
+        return resolveCanonicalPathAllowMissing(p);
+      } catch {
+        return '';
+      }
+    };
     const norm = (p: string): string =>
       process.platform === 'win32' || process.platform === 'darwin' ? p.toLowerCase() : p;
 
@@ -11767,14 +11895,16 @@ export class StudioController {
       ...(bundledPresets ? [bundledPresets] : [])
     ]
       .filter(Boolean)
-      .map((r) => canonical(r));
+      .map((r) => canonical(r))
+      .filter(Boolean);
 
     const allowed = new Set<string>();
     const seenRaw = new Set<string>();
     const addRef = (candidate?: string | null): void => {
       if (!candidate || seenRaw.has(candidate)) return;
       seenRaw.add(candidate);
-      allowed.add(norm(canonical(candidate)));
+      const resolved = canonical(candidate);
+      if (resolved) allowed.add(norm(resolved));
     };
 
     addRef(this.lastExportTarget?.path);
@@ -11807,21 +11937,23 @@ export class StudioController {
         for (const p of Object.values(proj.effects.config.customSFXPaths)) addRef(p);
       }
       for (const slot of proj.stitch.slots) {
-        for (const it of slot.items) {
+        for (const it of slot.items ?? []) {
+          if (!it?.payload) continue;
           if (it.payload.kind === 'videoFile') {
             addRef(it.payload.path);
-          } else {
-            for (const ref of it.payload.sourceRefs) addRef(ref.path);
+          } else if (Array.isArray(it.payload.sourceRefs)) {
+            for (const ref of it.payload.sourceRefs) addRef(ref?.path);
           }
         }
       }
       for (const combo of proj.stitch.combinations) {
-        for (const seg of combo.segments) {
-          const it = seg.item;
+        for (const seg of combo.segments ?? []) {
+          const it = seg?.item;
+          if (!it?.payload) continue;
           if (it.payload.kind === 'videoFile') {
             addRef(it.payload.path);
-          } else {
-            for (const ref of it.payload.sourceRefs) addRef(ref.path);
+          } else if (Array.isArray(it.payload.sourceRefs)) {
+            for (const ref of it.payload.sourceRefs) addRef(ref?.path);
           }
         }
       }

@@ -43,6 +43,7 @@ import {
 } from '@shared/shortcuts';
 import {
   getCurrentProject,
+  hasBlockingIssue,
   runStudioAction,
   useStudioStore,
   type TrimModalTarget
@@ -195,6 +196,7 @@ export const TrimModal: React.FC = () => {
   const speedRef = useRef(speed);
   const snapEnabledRef = useRef(snapEnabled);
   const breathPadRef = useRef(breathPad);
+  const currentSourcePathRef = useRef(source?.path ?? '');
   const altPressedRef = useRef(false);
   const draggingRef = useRef<DragKind>(null);
   const dragOriginRef = useRef<{ offsetTime: number; origStart: number; origEnd: number }>({
@@ -216,6 +218,7 @@ export const TrimModal: React.FC = () => {
   speedRef.current = speed;
   snapEnabledRef.current = snapEnabled;
   breathPadRef.current = breathPad;
+  currentSourcePathRef.current = source?.path ?? '';
 
   const segments: Dialogue[] = source?.segments ?? [];
 
@@ -674,9 +677,10 @@ export const TrimModal: React.FC = () => {
       if (isComposingEvent(e)) return;
       if (isEditableKeyboardTarget(e.target)) return;
 
+      const st = useStudioStore.getState();
+      if (st.confirmDialog || st.showSettingsModal || hasBlockingIssue(st)) return;
+
       if (e.code === 'Escape' || e.key === 'Escape') {
-        const st = useStudioStore.getState();
-        if (st.confirmDialog || st.snapshot?.issue || st.showSettingsModal) return;
         e.preventDefault();
         if (submitting) return;
         if (guardAction) {
@@ -786,23 +790,33 @@ export const TrimModal: React.FC = () => {
     const waveH = Math.max(20, waveBottom - waveTop);
     const midY = waveTop + waveH * 0.5;
 
-    // 1. Adaptive Time Ruler Ticks
+    // 1. Adaptive Time Ruler Ticks (dynamically scaled & bounded against extreme tampered durations)
     let majorStep = 1;
     if (span > 180) majorStep = 30;
     else if (span > 90) majorStep = 15;
     else if (span > 45) majorStep = 10;
     else if (span > 20) majorStep = 5;
     else if (span > 10) majorStep = 2;
-    const minorStep = majorStep / 5;
+    if (Number.isFinite(span) && span / majorStep > 40) {
+      const targetStep = span / 20;
+      const pow10 = Math.pow(10, Math.floor(Math.log10(Math.max(1, targetStep))));
+      const norm = targetStep / pow10;
+      majorStep = (norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 5 ? 5 : 10) * pow10;
+    }
+    const minorStep = Math.max(0.05, majorStep / 5);
 
-    const firstTick = Math.floor(viewMin / minorStep) * minorStep;
+    const safeViewMin = Number.isFinite(viewMin) ? viewMin : 0;
+    const safeViewMax = Number.isFinite(viewMax) ? viewMax : safeViewMin + 1;
+    const firstTick = Math.floor(safeViewMin / minorStep) * minorStep;
     ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace';
     ctx.textBaseline = 'top';
 
-    for (let t = firstTick; t <= viewMax + 0.001; t += minorStep) {
+    const maxTicks = 4000;
+    let tickCount = 0;
+    for (let t = firstTick; t <= safeViewMax + 0.001 && tickCount < maxTicks; t += minorStep, tickCount += 1) {
       if (t < 0 || t > duration) continue;
       const x = Math.round(timeToX(t)) + 0.5;
-      const isMajor = Math.abs(Math.round(t / majorStep) * majorStep - t) < 0.01;
+      const isMajor = Math.abs(Math.round(t / majorStep) * majorStep - t) < Math.max(0.01, minorStep * 0.05);
       ctx.strokeStyle = isMajor ? palette.textTertiary : cBorder;
       ctx.beginPath();
       ctx.moveTo(x, isMajor ? RULER_H - 10 : RULER_H - 5);
@@ -879,7 +893,7 @@ export const TrimModal: React.FC = () => {
       ctx.stroke();
 
       if (dw > 32) {
-        const label = (showTrans ? seg.translations[transTarget] : undefined) || seg.text;
+        const label = (showTrans ? seg.translations?.[transTarget] : undefined) || seg.text;
         ctx.save();
         ctx.beginPath();
         ctx.rect(dx0 + 4, waveBottom + 3, dw - 8, DIALOGUE_BAND_H - 5);
@@ -1165,7 +1179,7 @@ export const TrimModal: React.FC = () => {
         if (seg.end < start - 15 || seg.start > end + 15) continue;
       }
       if (q) {
-        const trans = (seg.translations[transTarget] ?? '').toLowerCase();
+        const trans = (seg.translations?.[transTarget] ?? '').toLowerCase();
         if (!seg.text.toLowerCase().includes(q) && !trans.includes(q)) continue;
       }
       items.push({ seg, origIndex: i });
@@ -1421,7 +1435,7 @@ export const TrimModal: React.FC = () => {
                     void window.dramacut
                       .resolvePlayableOverlayProxy(originPath, false)
                       .then((resolved) => {
-                        if (source?.path !== originPath) return;
+                        if (currentSourcePathRef.current !== originPath) return;
                         if (resolved && resolved !== originPath) {
                           setFallbackSrc(
                             resolved.startsWith('dramacut-media://')
@@ -1433,7 +1447,7 @@ export const TrimModal: React.FC = () => {
                         }
                       })
                       .catch(() => {
-                        if (source?.path !== originPath) return;
+                        if (currentSourcePathRef.current !== originPath) return;
                         setPreviewError('当前视频编码暂无法在内置预览窗口播放（仍可通过时间轴与台词调整入出点）');
                       });
                   } else {
@@ -1526,9 +1540,9 @@ export const TrimModal: React.FC = () => {
                   }}
                 >
                   {project.showTranslation &&
-                    activeDialogue.translations[project.translationTarget] && (
+                    activeDialogue.translations?.[project.translationTarget] && (
                       <div style={{ fontSize: 11.5, fontWeight: 600 }}>
-                        {activeDialogue.translations[project.translationTarget]}
+                        {activeDialogue.translations?.[project.translationTarget]}
                       </div>
                     )}
                   <div
@@ -1537,7 +1551,7 @@ export const TrimModal: React.FC = () => {
                       color: 'rgba(255,255,255,0.78)',
                       marginTop:
                         project.showTranslation &&
-                        activeDialogue.translations[project.translationTarget]
+                        activeDialogue.translations?.[project.translationTarget]
                           ? 2
                           : 0,
                       display: '-webkit-box',
@@ -1798,7 +1812,7 @@ export const TrimModal: React.FC = () => {
                   const inSelected = seg.end >= start + 0.04 && seg.start <= end - 0.04;
                   const isCurrent = activeDialogueIndex === origIndex;
                   const transText = project.showTranslation
-                    ? seg.translations[project.translationTarget]
+                    ? seg.translations?.[project.translationTarget]
                     : undefined;
                   const roseColor = isDark ? '#FB7185' : '#E11D48';
 

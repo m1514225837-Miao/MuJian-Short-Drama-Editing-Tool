@@ -332,23 +332,43 @@ const KIND_ALIASES: Record<MediaAssetKind, string[]> = {
   font: ['font', 'fonts', '字体', '字库', 'zt', 'ziti', 'ttf', 'otf', 'woff', 'woff2']
 };
 
+const MAX_SEARCH_QUERY_CHARS = 400;
+const MAX_SEARCH_TOKENS = 16;
+const MAX_SINGLE_TOKEN_CHARS = 64;
+
 export function parseSearchTokens(rawQuery: string): {
   tagTokens: string[];
   textTokens: string[];
 } {
-  const parts = rawQuery
-    .trim()
+  if (typeof rawQuery !== 'string' || !rawQuery) {
+    return { tagTokens: [], textTokens: [] };
+  }
+  // Cap & deduplicate pasted search input to prevent O(|tokens|*|items|) clipboard-paste freezes (CHAOS-09)
+  const bounded = rawQuery.slice(0, MAX_SEARCH_QUERY_CHARS).trim();
+  if (!bounded) return { tagTokens: [], textTokens: [] };
+  const parts = bounded
     .split(/\s+/)
     .map((p) => p.trim())
     .filter(Boolean);
 
   const tagTokens: string[] = [];
   const textTokens: string[] = [];
+  const seenTags = new Set<string>();
+  const seenText = new Set<string>();
   for (const part of parts) {
+    if (tagTokens.length + textTokens.length >= MAX_SEARCH_TOKENS) break;
     if (part.startsWith('#') && part.length > 1) {
-      tagTokens.push(part.slice(1).toLowerCase());
+      const tok = part.slice(1, 1 + MAX_SINGLE_TOKEN_CHARS).toLowerCase();
+      if (tok && !seenTags.has(tok)) {
+        seenTags.add(tok);
+        tagTokens.push(tok);
+      }
     } else if (part !== '#') {
-      textTokens.push(part.toLowerCase());
+      const tok = part.slice(0, MAX_SINGLE_TOKEN_CHARS).toLowerCase();
+      if (tok && !seenText.has(tok)) {
+        seenText.add(tok);
+        textTokens.push(tok);
+      }
     }
   }
   return { tagTokens, textTokens };
@@ -379,7 +399,7 @@ function matchesParsedMediaSearch(
       matchesTextOrPinyin(entry.file.folderRelativePath, tok);
     const hitExt = ext === tok || (tok.length >= 2 && ext.startsWith(tok));
     const hitTag = entry.tags.some((tag) => matchesTextOrPinyin(tag, tok));
-    const hitKind = KIND_ALIASES[entry.file.kind].includes(tok);
+    const hitKind = (KIND_ALIASES[entry.file.kind] ?? []).includes(tok);
 
     if (!hitFile && !hitDisplay && !hitExtra && !hitFolder && !hitExt && !hitTag && !hitKind) {
       return false;

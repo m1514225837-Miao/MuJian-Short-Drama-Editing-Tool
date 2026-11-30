@@ -82,9 +82,11 @@ export function normalizeRestoredWindowBounds(
   const isFullScreen = Boolean(saved?.isFullScreen);
 
   if (validDisplays.length === 0) {
+    // Clamp absurd tampered dimensions even in headless / disconnected-display environments (CHAOS-10)
+    const MAX_FALLBACK_WINDOW_DIM = 8192;
     return {
-      width: Math.max(minW, rawW),
-      height: Math.max(minH, rawH),
+      width: Math.max(minW, Math.min(MAX_FALLBACK_WINDOW_DIM, rawW)),
+      height: Math.max(minH, Math.min(MAX_FALLBACK_WINDOW_DIM, rawH)),
       isMaximized,
       isFullScreen
     };

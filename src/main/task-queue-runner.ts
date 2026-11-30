@@ -236,8 +236,10 @@ export class DualLaneQueueCoordinator {
   ): void {
     if (this.disposed || !this.cb.onProgressEvent) return;
     this.lastProgressMeta = meta;
-    const now = Date.now();
-    if (force || this.throttleMs <= 0 || now - this.lastProgressEmitAt >= this.throttleMs) {
+    // Use monotonic clock & clamp waitMs so backward clock jumps never freeze progress or overflow 32-bit timer (CHAOS-08)
+    const now = performance.now();
+    const elapsed = now - this.lastProgressEmitAt;
+    if (force || this.throttleMs <= 0 || elapsed < 0 || elapsed >= this.throttleMs) {
       if (this.pendingProgressTimer) {
         clearTimeout(this.pendingProgressTimer);
         this.pendingProgressTimer = null;
@@ -247,7 +249,7 @@ export class DualLaneQueueCoordinator {
     }
 
     if (!this.pendingProgressTimer) {
-      const waitMs = Math.max(10, this.throttleMs - (now - this.lastProgressEmitAt));
+      const waitMs = Math.max(10, Math.min(this.throttleMs, this.throttleMs - elapsed));
       this.pendingProgressTimer = setTimeout(() => {
         this.pendingProgressTimer = null;
         this.emitProgressNow();
@@ -258,7 +260,7 @@ export class DualLaneQueueCoordinator {
 
   private emitProgressNow(): void {
     if (this.disposed || !this.cb.onProgressEvent) return;
-    this.lastProgressEmitAt = Date.now();
+    this.lastProgressEmitAt = performance.now();
     this.cb.onProgressEvent({
       jobID: this.lastProgressMeta.jobID,
       lane: this.lastProgressMeta.lane,

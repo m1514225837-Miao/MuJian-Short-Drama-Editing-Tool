@@ -71,6 +71,7 @@ export const SequencePlayer: React.FC<SequencePlayerProps> = ({
       for (const el of [videoARef.current, videoBRef.current]) {
         if (!el) continue;
         el.onloadedmetadata = null;
+        el.onerror = null;
         el.pause();
         el.removeAttribute('src');
         el.load();
@@ -330,7 +331,7 @@ export const SequencePlayer: React.FC<SequencePlayerProps> = ({
   }, [isPlaying, effectiveSegmentsKey]);
 
   const triggerActiveMediaError = () => {
-    if (isGeneratingProxyRef.current) return;
+    if (!mountedRef.current || isGeneratingProxyRef.current) return;
     if (!onRequestFallbackProxy || proxyAttemptedRef.current) {
       setPlaybackError('该视频片段编码不兼容或文件损坏，预览解码失败');
       onEndedRef.current();

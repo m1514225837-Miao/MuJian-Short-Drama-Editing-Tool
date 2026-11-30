@@ -268,13 +268,14 @@ export class AnalysisRunner {
     allow: (cost: number) => Promise<void>,
     signal?: AbortSignal
   ) {
-    const deadline = Date.now() + 300_000;
+    // Use monotonic clock so NTP/system clock jumps never prematurely abort or infinitely loop polling (CHAOS-08)
+    const deadline = performance.now() + 300_000;
     while (true) {
       if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
       await allow(0);
       const res = await client.pollASRResult(taskID, signal);
       if (res) return res;
-      if (Date.now() >= deadline) break;
+      if (performance.now() >= deadline) break;
       await new Promise<void>((resolve, reject) => {
         if (signal?.aborted) {
           reject(new DOMException('已取消', 'AbortError'));
@@ -401,7 +402,7 @@ export class AnalysisRunner {
       const length = pendingMatchesWorkspace
         ? pendingBailianTask!.length
         : await computeSilenceChunkLength(pseudoSource, cursor, signal);
-      if (length <= 0.05) break;
+      if (!Number.isFinite(length) || length <= 0.05) break;
 
       onProgress?.(`正在 AI 识别字幕（${clock(cursor)} / ${clock(duration)}）`);
       let result;
@@ -552,16 +553,31 @@ export class AnalysisRunner {
       throw new Error(bailianVision ? '请在「接口设置」填写阿里云百炼 API Key。' : '请在「接口设置」填写 OpenAI 密钥。');
     }
 
+    // Normalize non-finite cursor/duration fields from tampered library.json so Stage A/B never skip silently or infinite-loop
+    if (!Number.isFinite(source.duration) || source.duration <= 0) {
+      throw new Error('剧集时长无效，无法执行 AI 分析。');
+    }
+    if (!Number.isFinite(source.through) || source.through < 0) source.through = 0;
+    if (!Number.isFinite(source.visualThrough) || source.visualThrough < 0) source.visualThrough = 0;
+
     // Stage A: Audio Transcription
     while (source.audio != null && source.through < source.duration - 0.001) {
       if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
       const start = source.through;
       let length: number;
-      if (source.bailianTask && bailian &&
+      const validBailianTask = Boolean(
+        source.bailianTask &&
+          bailian &&
           source.bailianTask.workspace.region === bailian.region &&
-          source.bailianTask.workspace.id === bailian.id) {
-        length = source.bailianTask.length;
+          source.bailianTask.workspace.id === bailian.id &&
+          Number.isFinite(source.bailianTask.length) &&
+          source.bailianTask.length > 0.05 &&
+          source.bailianTask.length <= Math.max(60, source.duration - start + 1)
+      );
+      if (validBailianTask) {
+        length = source.bailianTask!.length;
       } else {
+        source.bailianTask = null;
         length = await computeSilenceChunkLength(source, start, signal);
       }
       if (!Number.isFinite(length) || length <= 0.05) {

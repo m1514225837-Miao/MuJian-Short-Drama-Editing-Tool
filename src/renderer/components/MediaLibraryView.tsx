@@ -59,6 +59,7 @@ import { LayoutMetrics } from '@shared/episode-parser';
 import {
   formatIPCError,
   getCurrentProject,
+  hasBlockingIssue,
   requestConfirm,
   runStudioAction,
   useStudioStore
@@ -1024,8 +1025,9 @@ export const MediaLibraryView: React.FC = () => {
           ui.trimTarget ||
           ui.editEpisodeSourceID ||
           ui.exportPlayerRecord ||
+          ui.confirmDialog ||
           ui.snapshot?.pendingImportConflict ||
-          ui.snapshot?.issue
+          hasBlockingIssue(ui)
       );
       if (hasGlobalModal) return;
 

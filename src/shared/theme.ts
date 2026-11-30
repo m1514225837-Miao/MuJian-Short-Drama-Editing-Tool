@@ -134,8 +134,8 @@ export function formatFileSize(bytes: number): string {
 }
 
 export function formatShortDate(ms: number): string {
-  const safeMs = Number.isFinite(ms) && ms > 0 ? ms : Date.now();
-  const d = new Date(safeMs);
+  const candidate = Number.isFinite(ms) && ms > 0 ? new Date(ms) : new Date();
+  const d = Number.isNaN(candidate.getTime()) ? new Date() : candidate;
   const y = d.getFullYear();
   const m = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');

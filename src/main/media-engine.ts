@@ -1298,7 +1298,11 @@ export async function renderTimeline(params: {
     }
     onProgress?.(1.0, '导出完成');
   } finally {
-    fs.rmSync(tempDir, { recursive: true, force: true });
+    try {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    } catch {
+      // non-fatal cleanup error (Windows EBUSY/AV)
+    }
   }
 }
 
@@ -1843,6 +1847,10 @@ export async function renderStitchBatch(params: {
       { signal }
     );
   } finally {
-    fs.rmSync(tempDir, { recursive: true, force: true });
+    try {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    } catch {
+      // non-fatal cleanup error (Windows EBUSY/AV)
+    }
   }
 }

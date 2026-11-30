@@ -550,17 +550,20 @@ function hydrateEffectsLayer(raw: Record<string, unknown>): Project['effects']['
 }
 
 function hydrateEffectsVideoItem(raw: Record<string, unknown>): Project['effects']['items'][number] {
-  const duration = safeFiniteNumber(raw.duration, 0, 0, 86400);
+  // Cap duration at 4 hours (14400s) to block 24h+ audio-mix OOM bombs from tampered library.json (CHAOS-03)
+  const duration = safeFiniteNumber(raw.duration, 0, 0, 14400);
   const cues = Array.isArray(raw.subtitleCues)
     ? raw.subtitleCues.filter(isPlainObject).map((c) => {
-        const start = safeFiniteNumber(c.start, 0, 0, 86400);
-        const end = safeFiniteNumber(c.end, start + 0.5, start + 0.05, 86400);
+        const start = safeFiniteNumber(c.start, 0, 0, 14400);
+        const end = safeFiniteNumber(c.end, start + 0.5, start + 0.05, 14400);
         return {
           ...(c as unknown as NonNullable<Project['effects']['items'][number]['subtitleCues']>[number]),
           id: typeof c.id === 'string' && c.id.trim() ? c.id : makeUUID(),
           start,
           end,
           text: typeof c.text === 'string' ? c.text : '',
+          translation: typeof c.translation === 'string' ? c.translation : '',
+          ...(c.originalText !== undefined ? { originalText: typeof c.originalText === 'string' ? c.originalText : '' } : {}),
           enabled: c.enabled !== undefined ? Boolean(c.enabled) : true,
           coverOriginal: Boolean(c.coverOriginal)
         };
@@ -578,14 +581,96 @@ function hydrateEffectsVideoItem(raw: Record<string, unknown>): Project['effects
   };
 }
 
+function hydrateStitchItemSafe(raw: Record<string, unknown>): Project['stitch']['slots'][number]['items'][number] | null {
+  const payload = raw.payload;
+  if (!isPlainObject(payload)) return null;
+  if (payload.kind === 'videoFile') {
+    if (typeof payload.path !== 'string' || !payload.path.trim()) return null;
+    const rawDuration = safeFiniteNumber(payload.rawDuration, 0, 0, 14400);
+    return {
+      ...(raw as unknown as Project['stitch']['slots'][number]['items'][number]),
+      id: typeof raw.id === 'string' && raw.id.trim() ? raw.id : makeUUID(),
+      name: typeof raw.name === 'string' ? raw.name : '未命名片段',
+      trimStart: safeFiniteNumber(raw.trimStart, 0, 0, rawDuration),
+      trimEnd: safeFiniteNumber(raw.trimEnd, rawDuration, 0, rawDuration),
+      muted: Boolean(raw.muted),
+      enabled: raw.enabled !== undefined ? Boolean(raw.enabled) : true,
+      payload: {
+        kind: 'videoFile',
+        path: payload.path,
+        width: Math.round(safeFiniteNumber(payload.width, 1080, 0, 16384)),
+        height: Math.round(safeFiniteNumber(payload.height, 1920, 0, 16384)),
+        rawDuration,
+        audioTrack:
+          typeof payload.audioTrack === 'number' && Number.isInteger(payload.audioTrack) && payload.audioTrack >= 0
+            ? payload.audioTrack
+            : null
+      }
+    };
+  }
+  if (payload.kind === 'montage') {
+    const clips = Array.isArray(payload.clips)
+      ? payload.clips.filter(isPlainObject).map((c) => hydrateClipEntry(c))
+      : [];
+    const sourceRefs = Array.isArray(payload.sourceRefs)
+      ? payload.sourceRefs.filter(isPlainObject).map((r) => ({
+          id: typeof r.id === 'string' && r.id.trim() ? r.id : makeUUID(),
+          path: typeof r.path === 'string' ? r.path : '',
+          hash: typeof r.hash === 'string' ? r.hash : '',
+          width: Math.round(safeFiniteNumber(r.width, 1080, 0, 16384)),
+          height: Math.round(safeFiniteNumber(r.height, 1920, 0, 16384)),
+          duration: safeFiniteNumber(r.duration, 0, 0, 14400),
+          episode: Math.max(0, Math.round(safeFiniteNumber(r.episode, 0, 0, 100000)))
+        }))
+      : [];
+    const rawDuration = safeFiniteNumber(raw.trimEnd, 0, 0, 14400);
+    return {
+      ...(raw as unknown as Project['stitch']['slots'][number]['items'][number]),
+      id: typeof raw.id === 'string' && raw.id.trim() ? raw.id : makeUUID(),
+      name: typeof raw.name === 'string' ? raw.name : '混剪片段',
+      trimStart: safeFiniteNumber(raw.trimStart, 0, 0, 14400),
+      trimEnd: rawDuration,
+      muted: Boolean(raw.muted),
+      enabled: raw.enabled !== undefined ? Boolean(raw.enabled) : true,
+      payload: {
+        kind: 'montage',
+        clips,
+        sourceRefs,
+        candidateTitle: typeof payload.candidateTitle === 'string' ? payload.candidateTitle : ''
+      }
+    };
+  }
+  return null;
+}
+
+function hydrateEffectsOverlayItemSafe(raw: Record<string, unknown>): Project['effects']['overlayItems'][number] | null {
+  if (typeof raw.path !== 'string' || !raw.path.trim()) return null;
+  return {
+    ...(raw as unknown as Project['effects']['overlayItems'][number]),
+    id: typeof raw.id === 'string' && raw.id.trim() ? raw.id : makeUUID(),
+    name: typeof raw.name === 'string' ? raw.name : '未命名特效',
+    path: raw.path,
+    width: Math.round(safeFiniteNumber(raw.width, 1080, 0, 16384)),
+    height: Math.round(safeFiniteNumber(raw.height, 1920, 0, 16384)),
+    duration: safeFiniteNumber(raw.duration, 0, 0, 14400),
+    hasAlpha: Boolean(raw.hasAlpha),
+    codecName: typeof raw.codecName === 'string' ? raw.codecName : '',
+    selectedForBatch: raw.selectedForBatch !== undefined ? Boolean(raw.selectedForBatch) : true
+  };
+}
+
 function hydrateProject(raw: Record<string, unknown>): Project {
-  const def = createDefaultProject(String(raw.name ?? DEFAULT_PROJECT_NAME));
+  const safeProjName = typeof raw.name === 'string' && raw.name.trim() ? raw.name : DEFAULT_PROJECT_NAME;
+  const def = createDefaultProject(safeProjName);
   const rawEffects = isPlainObject(raw.effects) ? raw.effects : {};
   const rawItems = Array.isArray(rawEffects.items)
     ? rawEffects.items.filter(isPlainObject).map((it) => hydrateEffectsVideoItem(it))
     : [];
   const rawOverlays = Array.isArray(rawEffects.overlayItems)
-    ? rawEffects.overlayItems.filter(isPlainObject)
+    ? rawEffects.overlayItems
+        .filter(isPlainObject)
+        .map((ov) => hydrateEffectsOverlayItemSafe(ov))
+        .filter((ov): ov is NonNullable<typeof ov> => ov !== null)
     : [];
 
   let effectsMode = rawEffects.mode as Project['effects']['mode'] | undefined;
@@ -597,16 +682,25 @@ function hydrateProject(raw: Record<string, unknown>): Project {
   const rawStitchSlots = Array.isArray(rawStitch.slots)
     ? rawStitch.slots.filter(isPlainObject).map((slot) => ({
         ...(slot as unknown as Project['stitch']['slots'][number]),
+        id: typeof slot.id === 'string' && slot.id.trim() ? slot.id : makeUUID(),
+        name: typeof slot.name === 'string' && slot.name.trim() ? slot.name : '槽位',
         items: Array.isArray(slot.items)
-          ? (slot.items.filter(isPlainObject) as unknown as Project['stitch']['slots'][number]['items'])
+          ? slot.items
+              .filter(isPlainObject)
+              .map((it) => hydrateStitchItemSafe(it))
+              .filter((it): it is NonNullable<typeof it> => it !== null)
           : []
       }))
     : [];
 
+  const normalizedSubCfg = normalizeEffectsSubtitleConfig(
+    rawEffects.subtitleConfig as Partial<Project['effects']['subtitleConfig']> | null | undefined
+  );
+
   return {
     ...def,
-    id: String(raw.id ?? def.id),
-    name: String(raw.name ?? def.name),
+    id: typeof raw.id === 'string' && raw.id.trim() ? raw.id : def.id,
+    name: safeProjName,
     sources: Array.isArray(raw.sources)
       ? raw.sources.filter(isPlainObject).map((s) => hydrateSource(s))
       : [],
@@ -687,12 +781,28 @@ function hydrateProject(raw: Record<string, unknown>): Project {
             : def.stitch.activeTemplateKind,
       slots: rawStitchSlots.length > 0 ? rawStitchSlots : def.stitch.slots,
       combinations: Array.isArray(rawStitch.combinations)
-        ? rawStitch.combinations.filter(isPlainObject).map((combo) => ({
-            ...(combo as unknown as Project['stitch']['combinations'][number]),
-            segments: Array.isArray(combo.segments)
-              ? (combo.segments.filter(isPlainObject) as unknown as Project['stitch']['combinations'][number]['segments'])
-              : []
-          }))
+        ? rawStitch.combinations
+            .filter(isPlainObject)
+            .map((combo) => ({
+              ...(combo as unknown as Project['stitch']['combinations'][number]),
+              id: typeof combo.id === 'string' && combo.id.trim() ? combo.id : makeUUID(),
+              segments: Array.isArray(combo.segments)
+                ? combo.segments
+                    .filter(isPlainObject)
+                    .map((seg) => {
+                      const safeItem = isPlainObject(seg.item) ? hydrateStitchItemSafe(seg.item) : null;
+                      if (!safeItem) return null;
+                      return {
+                        ...(seg as unknown as Project['stitch']['combinations'][number]['segments'][number]),
+                        slotID: typeof seg.slotID === 'string' ? seg.slotID : '',
+                        slotName: typeof seg.slotName === 'string' ? seg.slotName : '',
+                        item: safeItem
+                      };
+                    })
+                    .filter((seg): seg is NonNullable<typeof seg> => seg !== null)
+                : []
+            }))
+            .filter((combo) => combo.segments.length > 0)
         : []
     },
     effects: {
@@ -726,9 +836,7 @@ function hydrateProject(raw: Record<string, unknown>): Project {
         typeof rawEffects.selectedLayerID === 'string' ? rawEffects.selectedLayerID : null,
       activeTemplateName:
         typeof rawEffects.activeTemplateName === 'string' ? rawEffects.activeTemplateName : null,
-      subtitleConfig: normalizeEffectsSubtitleConfig(
-        rawEffects.subtitleConfig as Partial<Project['effects']['subtitleConfig']> | null | undefined
-      ),
+      subtitleConfig: normalizedSubCfg,
       originalVolume: safeFiniteNumber(rawEffects.originalVolume, 1.0, 0, 4),
       smartDucking: rawEffects.smartDucking !== undefined ? Boolean(rawEffects.smartDucking) : true,
       duckingFloorRatio: safeFiniteNumber(rawEffects.duckingFloorRatio, 0.68, 0, 1),

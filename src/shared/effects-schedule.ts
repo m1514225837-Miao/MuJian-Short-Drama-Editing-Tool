@@ -663,10 +663,13 @@ export const EffectsBatchPairPlanner = {
       return out;
     }
 
+    // Hard safety cap against unbounded Cartesian OOM (e.g. 1000 x 1000 = 1,000,000 pairs - CHAOS-09)
+    const MAX_CROSS_PAIRS = 5000;
     const cross: Array<{ base: EffectsVideoItem; overlay: EffectsOverlayVideoItem }> = [];
     for (const base of baseItems) {
       for (const overlay of overlayItems) {
         cross.push({ base, overlay });
+        if (cross.length >= MAX_CROSS_PAIRS) return cross;
       }
     }
     return cross;

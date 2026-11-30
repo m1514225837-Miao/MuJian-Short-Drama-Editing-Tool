@@ -295,11 +295,16 @@ export function computeAnalysisWindowSpans(
 ): Array<{ start: number; end: number }> {
   const spans: Array<{ start: number; end: number }> = [];
   if (!Number.isFinite(duration) || duration <= 0) return spans;
-  let cursor = Math.max(0, Math.min(duration, visualThrough));
-  while (cursor < duration - 0.001) {
-    const end = Math.min(cursor + ANALYSIS_WINDOW_LENGTH, duration);
+  // Cap extreme tampered durations & total windows to prevent OOM / UI hangs (CHAOS-09)
+  const MAX_ANALYSIS_DURATION_SEC = 24 * 3600;
+  const MAX_ANALYSIS_WINDOWS = 1000;
+  const safeDuration = Math.min(duration, MAX_ANALYSIS_DURATION_SEC);
+  const safeThrough = Number.isFinite(visualThrough) ? visualThrough : 0;
+  let cursor = Math.max(0, Math.min(safeDuration, safeThrough));
+  while (cursor < safeDuration - 0.001 && spans.length < MAX_ANALYSIS_WINDOWS) {
+    const end = Math.min(cursor + ANALYSIS_WINDOW_LENGTH, safeDuration);
     spans.push({ start: cursor, end });
-    if (end >= duration - 0.001) break;
+    if (end >= safeDuration - 0.001) break;
     const next = Math.max(cursor + ANALYSIS_WINDOW_OVERLAP, end - ANALYSIS_WINDOW_OVERLAP);
     if (next <= cursor) break;
     cursor = next;

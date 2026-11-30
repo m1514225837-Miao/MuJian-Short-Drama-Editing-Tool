@@ -2281,16 +2281,47 @@ export class WhisperDownloader {
 
         let written = 0;
 
+        // Race reader.read() against attemptCtrl.signal so half-open TCP hangs abort immediately (CHAOS-02)
+        const readChunkWithAbort = async (
+          reader: ReadableStreamDefaultReader<Uint8Array>
+        ): Promise<{ done: boolean; value?: Uint8Array }> => {
+          if (attemptCtrl.signal.aborted) {
+            throw attemptCtrl.signal.reason ?? new DOMException('已取消', 'AbortError');
+          }
+          let onAbortRead: (() => void) | null = null;
+          const abortPromise = new Promise<never>((_res, rej) => {
+            onAbortRead = () => {
+              void reader.cancel().catch(() => undefined);
+              rej(attemptCtrl.signal.reason ?? new DOMException('已取消', 'AbortError'));
+            };
+            attemptCtrl.signal.addEventListener('abort', onAbortRead, { once: true });
+          });
+          try {
+            return await Promise.race([reader.read(), abortPromise]);
+          } finally {
+            if (onAbortRead) {
+              attemptCtrl.signal.removeEventListener('abort', onAbortRead);
+            }
+          }
+        };
+
         if (resp.body) {
           const reader = resp.body.getReader();
+          const attemptStartMono = performance.now();
+          const MAX_ATTEMPT_DURATION_MS = 2 * 60 * 60 * 1000; // 2 hours hard cap against 1-byte trickle stalls
           try {
             while (true) {
-              if (signal?.aborted) {
-                await reader.cancel().catch(() => undefined);
-                throw new DOMException('已取消', 'AbortError');
+              if (signal?.aborted || attemptCtrl.signal.aborted) {
+                void reader.cancel().catch(() => undefined);
+                throw signal?.aborted
+                  ? new DOMException('已取消', 'AbortError')
+                  : attemptCtrl.signal.reason ?? new DOMException('已取消', 'AbortError');
+              }
+              if (performance.now() - attemptStartMono > MAX_ATTEMPT_DURATION_MS) {
+                throw new Error('模型下载耗时过长（疑似慢速卡顿连接），已中止并切换源。');
               }
               resetIdleTimer();
-              const { done, value } = await reader.read();
+              const { done, value } = await readChunkWithAbort(reader);
               if (done) break;
               if (value && value.byteLength > 0) {
                 if (written + value.byteLength > MAX_WHISPER_DOWNLOAD_BYTES) {
@@ -2302,12 +2333,29 @@ export class WhisperDownloader {
               }
             }
           } catch (readErr) {
-            await reader.cancel().catch(() => undefined);
+            void reader.cancel().catch(() => undefined);
             throw readErr;
           }
         } else {
           resetIdleTimer();
-          const buf = Buffer.from(await resp.arrayBuffer());
+          const rawArr = await Promise.race([
+            resp.arrayBuffer(),
+            new Promise<never>((_res, rej) => {
+              if (attemptCtrl.signal.aborted) {
+                rej(attemptCtrl.signal.reason ?? new DOMException('已取消', 'AbortError'));
+                return;
+              }
+              attemptCtrl.signal.addEventListener(
+                'abort',
+                () => rej(attemptCtrl.signal.reason ?? new DOMException('已取消', 'AbortError')),
+                { once: true }
+              );
+            })
+          ]);
+          if (rawArr.byteLength > MAX_WHISPER_DOWNLOAD_BYTES) {
+            throw new Error('模型下载体积超过安全上限（3.5 GB），已中止。');
+          }
+          const buf = Buffer.from(rawArr);
           await writeWithBackpressure(buf);
           written = buf.length;
           onProgress(written, expected, entry.source);
@@ -2316,6 +2364,10 @@ export class WhisperDownloader {
         if (idleTimer) {
           clearTimeout(idleTimer);
           idleTimer = null;
+        }
+
+        if (signal?.aborted) {
+          throw new DOMException('已取消', 'AbortError');
         }
 
         await new Promise<void>((res, rej) => {
@@ -2328,6 +2380,10 @@ export class WhisperDownloader {
           out!.end();
         });
         out = null;
+
+        if (signal?.aborted) {
+          throw new DOMException('已取消', 'AbortError');
+        }
 
         if (Number.isFinite(totalHeader) && totalHeader > 0 && written !== totalHeader) {
           throw new Error(`模型下载不完整（已接收 ${written} / ${totalHeader} 字节）。`);
@@ -2352,6 +2408,9 @@ export class WhisperDownloader {
               `模型文件 SHA-256 完整性校验失败（${model}），文件可能损坏或被篡改，已自动丢弃。`
             );
           }
+        }
+        if (signal?.aborted) {
+          throw new DOMException('已取消', 'AbortError');
         }
         renameFileWithRetrySync(staging, destination);
         signal?.removeEventListener('abort', onExtAbort);
@@ -2513,7 +2572,11 @@ export class WhisperService {
       }
       return { language: detectedLanguage, segments };
     } finally {
-      fs.rmSync(temp, { recursive: true, force: true });
+      try {
+        fs.rmSync(temp, { recursive: true, force: true });
+      } catch {
+        // Ignore temp cleanup errors (e.g. Windows file locks) so transcription result/error is preserved
+      }
     }
   }
 }

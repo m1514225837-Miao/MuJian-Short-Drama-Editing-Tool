@@ -27,7 +27,13 @@ import {
   isDefaultProjectName,
   sanitizeNameSegment
 } from '@shared/export-naming';
-import { formatIPCError, getCurrentProject, runStudioAction, useStudioStore } from '../store/useStudioStore';
+import {
+  formatIPCError,
+  getCurrentProject,
+  hasBlockingIssue,
+  runStudioAction,
+  useStudioStore
+} from '../store/useStudioStore';
 import { clearRendererMediaCaches } from './MediaCover';
 
 function pickPulledModel(list: string[], currentModel: string): string {
@@ -118,7 +124,7 @@ export const SettingsModal: React.FC = () => {
       setClearingCacheMode(null);
       return;
     }
-    if (!snapshot) return;
+    if (!snapshot || !snapshot.voiceSettings || !snapshot.displaySettings) return;
     const clonedVoice = JSON.parse(JSON.stringify(snapshot.voiceSettings)) as VoiceSettings;
     setVoiceSettings(clonedVoice);
     setDisplaySettings(JSON.parse(JSON.stringify(snapshot.displaySettings)));
@@ -175,7 +181,8 @@ export const SettingsModal: React.FC = () => {
   useEffect(() => {
     if (!showSettingsModal) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (useStudioStore.getState().snapshot?.issue) return;
+      const st = useStudioStore.getState();
+      if (st.confirmDialog || hasBlockingIssue(st)) return;
       if (e.code === 'Escape' && !saving) {
         e.preventDefault();
         closeSettings();
@@ -461,7 +468,9 @@ export const SettingsModal: React.FC = () => {
     }
   };
 
-  const selectedBailianSaved = secrets.bailianRegions.includes(voiceSettings.workspace.region);
+  const selectedBailianSaved = Boolean(
+    voiceSettings.workspace?.region && secrets.bailianRegions.includes(voiceSettings.workspace.region)
+  );
 
   return (
     <div

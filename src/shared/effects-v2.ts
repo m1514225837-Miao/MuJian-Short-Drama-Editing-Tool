@@ -571,11 +571,40 @@ export function isAssetUsingAutoTags(
   return !Object.prototype.hasOwnProperty.call(meta.assetTags, key);
 }
 
+const DEFAULT_BUILTIN_TAG_BY_NAME = new Map(
+  DEFAULT_EFFECTS_TAG_CATALOG.map((b) => [b.defaultName ?? b.name, b.id])
+);
+const DEFAULT_BUILTIN_TAG_BY_ID = new Map(DEFAULT_EFFECTS_TAG_CATALOG.map((b) => [b.id, b]));
+
+function resolveTagCatalogIndex(rawMeta?: EffectsPoolMeta | null): {
+  byId: Map<string, EffectsTagDef>;
+  deletedSet: Set<string>;
+} {
+  if (!rawMeta || (!rawMeta.tagCatalog && !rawMeta.deletedBuiltinTagIds)) {
+    return { byId: DEFAULT_BUILTIN_TAG_BY_ID, deletedSet: new Set<string>() };
+  }
+  const deletedSet = new Set(Array.isArray(rawMeta.deletedBuiltinTagIds) ? rawMeta.deletedBuiltinTagIds : []);
+  if (!Array.isArray(rawMeta.tagCatalog) || rawMeta.tagCatalog.length === 0) {
+    return { byId: DEFAULT_BUILTIN_TAG_BY_ID, deletedSet };
+  }
+  const byId = new Map<string, EffectsTagDef>();
+  for (const b of DEFAULT_EFFECTS_TAG_CATALOG) {
+    if (!deletedSet.has(b.id)) byId.set(b.id, b);
+  }
+  for (const t of rawMeta.tagCatalog) {
+    if (t && typeof t.id === 'string' && t.id && !deletedSet.has(t.id)) {
+      byId.set(t.id, t);
+    }
+  }
+  return { byId, deletedSet };
+}
+
 /**
  * Resolves effective display tags for an effects media file:
  * - If the user has explicitly saved tags for this asset key (even []), return them directly (full user control).
  * - Otherwise derive smart initial tags from folder, filename keywords, and optional media probe hints,
  *   respecting custom renames & deletions of built-in tags in tagCatalog.
+ * O(1) with respect to assetTags size (avoids O(N^2) normalizeEffectsPoolMeta per file - CHAOS-05).
  */
 export function resolveAssetTags(
   file: Pick<LocalMediaFile, 'folderRelativePath' | 'folderLabel' | 'fileName' | 'kind' | 'path'> & {
@@ -584,18 +613,17 @@ export function resolveAssetTags(
   rawMeta?: EffectsPoolMeta | null,
   extraHint?: { hasAlpha?: boolean }
 ): string[] {
-  const meta = normalizeEffectsPoolMeta(rawMeta);
   const key = effectsPoolAssetKey(file);
-  if (Object.prototype.hasOwnProperty.call(meta.assetTags, key)) {
-    return Array.from(new Set((meta.assetTags[key] ?? []).map((t) => t.trim()).filter(Boolean)));
+  const rawAssetTags = rawMeta?.assetTags;
+  if (rawAssetTags && typeof rawAssetTags === 'object' && Object.prototype.hasOwnProperty.call(rawAssetTags, key)) {
+    const list = rawAssetTags[key];
+    return Array.from(
+      new Set((Array.isArray(list) ? list : []).map((t) => String(t ?? '').trim()).filter(Boolean))
+    );
   }
 
-  const catalog = meta.tagCatalog ?? DEFAULT_EFFECTS_TAG_CATALOG;
-  const deletedSet = new Set(meta.deletedBuiltinTagIds ?? []);
-  const byId = new Map(catalog.map((t) => [t.id, t]));
-  const byDefaultName = new Map(
-    DEFAULT_EFFECTS_TAG_CATALOG.map((b) => [b.defaultName ?? b.name, b.id])
-  );
+  const { byId, deletedSet } = resolveTagCatalogIndex(rawMeta);
+  const byDefaultName = DEFAULT_BUILTIN_TAG_BY_NAME;
 
   const tags = new Set<string>();
   const addBuiltin = (builtinId: string) => {
@@ -970,13 +998,23 @@ export function normalizeEffectsLayerZIndices(layers: EffectsLayer[]): void {
     else trackMap.set(tid, [l]);
   }
 
+  // Iterative min/max avoids spread-operator call stack overflow (`RangeError`) on large tracks (CHAOS-09)
+  const trackBounds = new Map<EffectsLayer[], { minZ: number; maxZ: number }>();
+  for (const list of trackMap.values()) {
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    for (let i = 0; i < list.length; i += 1) {
+      const z = list[i].zIndex;
+      if (z < minZ) minZ = z;
+      if (z > maxZ) maxZ = z;
+    }
+    trackBounds.set(list, { minZ, maxZ });
+  }
   const orderedTracks = Array.from(trackMap.values()).sort((a, b) => {
-    const minA = Math.min(...a.map((l) => l.zIndex));
-    const minB = Math.min(...b.map((l) => l.zIndex));
-    if (minA !== minB) return minA - minB;
-    const maxA = Math.max(...a.map((l) => l.zIndex));
-    const maxB = Math.max(...b.map((l) => l.zIndex));
-    return maxA - maxB;
+    const ba = trackBounds.get(a)!;
+    const bb = trackBounds.get(b)!;
+    if (ba.minZ !== bb.minZ) return ba.minZ - bb.minZ;
+    return ba.maxZ - bb.maxZ;
   });
 
   let z = 0;
@@ -2106,7 +2144,11 @@ export function groupVisualLayersIntoTracks(
     const lowestZClip = [...rawClips].sort((a, b) => a.zIndex - b.zIndex)[0];
     const displayName =
       clips.length === 1 ? clips[0].name : getTrackDisplayBaseName(lowestZClip.name);
-    const maxZ = Math.max(...rawClips.map((c) => c.zIndex));
+    let maxZ = -Infinity;
+    for (let i = 0; i < rawClips.length; i += 1) {
+      if (rawClips[i].zIndex > maxZ) maxZ = rawClips[i].zIndex;
+    }
+    if (!Number.isFinite(maxZ)) maxZ = 0;
 
     rows.push({
       trackID,
@@ -2557,9 +2599,13 @@ export function cloneEffectsLayerForPaste(options: CloneEffectsLayerOptions): Ef
 
   if (slotStart !== null) {
     cloned.trackID = sourceTrackID;
+    let maxSameTrackZ = -Infinity;
+    for (let i = 0; i < sameTrackLayers.length; i += 1) {
+      if (sameTrackLayers[i].zIndex > maxSameTrackZ) maxSameTrackZ = sameTrackLayers[i].zIndex;
+    }
     cloned.zIndex =
-      sameTrackLayers.length > 0
-        ? Math.max(...sameTrackLayers.map((l) => l.zIndex)) + 1
+      sameTrackLayers.length > 0 && Number.isFinite(maxSameTrackZ)
+        ? maxSameTrackZ + 1
         : nextLayerZIndex(existingLayers);
     applyTimelineStart(slotStart, scopeStart, scopeEnd);
     return cloned;
@@ -4780,12 +4826,19 @@ export const BUILTIN_SUBTITLE_PRESETS: BuiltinSubtitlePreset[] = [
 ];
 
 export function isSubtitleCueModified(cue: SubtitleCue): boolean {
-  if (cue.originalText === undefined) return true;
-  return cue.text.trim() !== cue.originalText.trim();
+  if (!cue || cue.originalText === undefined || cue.originalText === null) return true;
+  return String(cue.text ?? '').trim() !== String(cue.originalText ?? '').trim();
 }
 
 export function sortSubtitleCues(cues: ReadonlyArray<SubtitleCue>): SubtitleCue[] {
-  return [...cues].sort((a, b) => a.start - b.start || a.end - b.end);
+  return [...cues].sort((a, b) => {
+    const sa = Number.isFinite(a?.start) ? a.start : 0;
+    const sb = Number.isFinite(b?.start) ? b.start : 0;
+    if (sa !== sb) return sa - sb;
+    const ea = Number.isFinite(a?.end) ? a.end : 0;
+    const eb = Number.isFinite(b?.end) ? b.end : 0;
+    return ea - eb;
+  });
 }
 
 export function createSubtitleCue(params: {

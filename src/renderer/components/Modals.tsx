@@ -42,6 +42,7 @@ import {
   formatIPCError,
   getCheckedSourceIDs,
   getCurrentProject,
+  hasBlockingIssue,
   requestConfirm,
   runStudioAction,
   useStudioStore
@@ -79,7 +80,7 @@ const NewProjectModal: React.FC = () => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
       const st = useStudioStore.getState();
-      if (st.showSettingsModal || st.snapshot?.issue) return;
+      if (st.confirmDialog || st.showSettingsModal || hasBlockingIssue(st)) return;
       if (e.key === 'Escape' && !submitting) setOpen(false);
     };
     window.addEventListener('keydown', onKey);
@@ -160,7 +161,7 @@ const RenameProjectModal: React.FC = () => {
     if (!target) return;
     const onKey = (e: KeyboardEvent) => {
       const st = useStudioStore.getState();
-      if (st.showSettingsModal || st.snapshot?.issue) return;
+      if (st.confirmDialog || st.showSettingsModal || hasBlockingIssue(st)) return;
       if (e.key === 'Escape' && !submitting) setTarget(null);
     };
     window.addEventListener('keydown', onKey);
@@ -426,7 +427,7 @@ const AnalysisModal: React.FC = () => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
       const st = useStudioStore.getState();
-      if (st.showSettingsModal || st.snapshot?.issue) return;
+      if (st.confirmDialog || st.showSettingsModal || hasBlockingIssue(st)) return;
       if (e.key === 'Escape' && !submitting && !polishing) setOpen(false);
     };
     window.addEventListener('keydown', onKey);
@@ -1228,6 +1229,23 @@ const ImportConflictModal: React.FC = () => {
     }
   }, [conflict?.id]);
 
+  useEffect(() => {
+    if (!session) return;
+    const onKey = (e: KeyboardEvent) => {
+      const st = useStudioStore.getState();
+      if (st.confirmDialog || st.showSettingsModal || hasBlockingIssue(st)) return;
+      if (e.key === 'Escape' && !submitting) {
+        e.preventDefault();
+        setSubmitting(true);
+        void runStudioAction(() => window.dramacut.cancelImportConflicts()).finally(() => {
+          setSubmitting(false);
+        });
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [session, submitting]);
+
   if (!session) return null;
 
   const setAllAction = (action: ImportConflictAction) => {
@@ -1261,7 +1279,7 @@ const ImportConflictModal: React.FC = () => {
 
         {(session.alreadyImportedCount > 0 || session.reusedUnchangedCount > 0) && (
           <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
-            已自动跳过同文件重复：{session.alreadyImportedCount} 个；复用未改动文件分析缓存：
+            本批已直接导入无冲突新集：{session.alreadyImportedCount} 个；已自动跳过同文件重复：
             {session.reusedUnchangedCount} 个。
           </div>
         )}
@@ -1380,7 +1398,7 @@ const ExportPlayerModal: React.FC = () => {
     if (!target) return;
     const onKey = (e: KeyboardEvent) => {
       const st = useStudioStore.getState();
-      if (st.showSettingsModal || st.snapshot?.issue) return;
+      if (st.confirmDialog || st.showSettingsModal || hasBlockingIssue(st)) return;
       if (e.key === 'Escape' && !sending) setTarget(null);
     };
     window.addEventListener('keydown', onKey);
@@ -1569,20 +1587,44 @@ const IssueAlertModal: React.FC = () => {
 const GlobalConfirmModal: React.FC = () => {
   const dialog = useStudioStore((s) => s.confirmDialog);
   const resolveConfirmDialog = useStudioStore((s) => s.resolveConfirmDialog);
+  const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
   const confirmBtnRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     if (!dialog) return;
-    // Focus safely after paint so keyboard Escape/Enter work predictably without blocking rendering
+    // Focus safely after paint: destructive confirmations default to Cancel to prevent accidental Enter deletion
     const raf = requestAnimationFrame(() => {
-      confirmBtnRef.current?.focus();
+      if (dialog.danger) {
+        cancelBtnRef.current?.focus();
+      } else {
+        confirmBtnRef.current?.focus();
+      }
     });
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
+        e.stopImmediatePropagation();
         resolveConfirmDialog(false);
+        return;
+      }
+      if (e.key === 'Tab') {
+        const focusables = [cancelBtnRef.current, confirmBtnRef.current].filter(
+          (btn): btn is HTMLButtonElement => Boolean(btn && !btn.disabled)
+        );
+        if (focusables.length > 0) {
+          e.preventDefault();
+          e.stopPropagation();
+          const idx = focusables.indexOf(document.activeElement as HTMLButtonElement);
+          const nextIdx =
+            idx === -1
+              ? e.shiftKey
+                ? focusables.length - 1
+                : 0
+              : (idx + (e.shiftKey ? -1 : 1) + focusables.length) % focusables.length;
+          focusables[nextIdx]?.focus();
+        }
       }
     };
     window.addEventListener('keydown', onKey, true);
@@ -1637,6 +1679,7 @@ const GlobalConfirmModal: React.FC = () => {
         )}
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
           <button
+            ref={cancelBtnRef}
             type="button"
             className="dc-btn dc-btn-sm"
             onClick={() => resolveConfirmDialog(false)}

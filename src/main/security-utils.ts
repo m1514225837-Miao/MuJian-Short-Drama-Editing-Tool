@@ -52,12 +52,17 @@ export function redactSensitiveText(text: string): string {
   if (!text) return '';
   return (
     text
+      // URL embedded credentials https://user:pass@host (CHAOS-12)
+      .replace(/(https?:\/\/[^/\s:@]+:)([^@\s/]+)(@)/gi, '$1***$3')
       // Authorization / Bearer headers
       .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, '$1***')
-      // OpenAI / Anthropic / Bailian DashScope / Groq / Aliyun AccessKey patterns
+      // OpenAI / Anthropic / Bailian DashScope / Groq / Aliyun / Google Gemini API keys
       .replace(/\b(sk-[A-Za-z0-9_-]{6,})/g, 'sk-***')
       .replace(/\b(gsk_[A-Za-z0-9_-]{6,})/g, 'gsk_***')
       .replace(/\b(LTAI[A-Za-z0-9]{8,})/g, 'LTAI***')
+      .replace(/\b(AIza[0-9A-Za-z_-]{16,})/g, 'AIza***')
+      // URL query parameters ?key=... / &token=... / &api_key=...
+      .replace(/([?&](?:key|api[_-]?key|token|access[_-]?token|secret|signature)=)([^&#\s]{4,})/gi, '$1***')
       // JSON / query / header key-value credentials (OSS, API keys, tokens, signatures)
       .replace(
         /(["']?(?:api[_-]?key|x-api-key|authorization|access[_-]?token|security[_-]?token|x-oss-security-token|x-oss-signature|ossaccesskeyid|signature|secret|password|token)["']?\s*[:=]\s*["']?)([^"'\s&;,\r\n]{4,})/gi,
@@ -147,7 +152,9 @@ export function isOwnedSecureTempDir(dirPath: string): boolean {
 
 export function normalizePathForCompare(targetPath: string): string {
   const resolved = path.resolve(targetPath);
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  return process.platform === 'win32' || process.platform === 'darwin'
+    ? resolved.toLowerCase()
+    : resolved;
 }
 
 /**
@@ -181,7 +188,11 @@ export function resolveCanonicalPathAllowMissing(filePath: string): string {
   const resolved = path.resolve(filePath);
   try {
     return fs.realpathSync(resolved);
-  } catch {
+  } catch (err) {
+    // Do NOT silently swallow cyclic symlink loops (ELOOP) as non-existent paths (CHAOS-08)
+    if ((err as NodeJS.ErrnoException)?.code === 'ELOOP') {
+      throw new Error(`路径包含循环符号链接，已拒绝访问：${resolved}`);
+    }
     // Walk upwards until an existing ancestor is found so symlinks on parent
     // directories are still resolved before security checks.
     const trailing: string[] = [];
@@ -196,7 +207,10 @@ export function resolveCanonicalPathAllowMissing(filePath: string): string {
       try {
         const realParent = fs.realpathSync(current);
         return path.join(realParent, ...trailing.reverse());
-      } catch {
+      } catch (innerErr) {
+        if ((innerErr as NodeJS.ErrnoException)?.code === 'ELOOP') {
+          throw new Error(`父目录路径包含循环符号链接，已拒绝访问：${current}`);
+        }
         // keep walking up
       }
     }
@@ -642,8 +656,42 @@ export function normalizeUrlOrigin(rawUrl: string): string | null {
   }
 }
 
+function expandIPv6ToGroups(rawIp: string): number[] | null {
+  const clean = rawIp.split('%')[0].toLowerCase();
+  // Convert trailing embedded IPv4 dotted quad (e.g. ::ffff:127.0.0.1 or 0:0:0:0:0:ffff:127.0.0.1) to two 16-bit hex groups
+  const v4TailMatch = /^(.*:)(\d+\.\d+\.\d+\.\d+)$/.exec(clean);
+  let normalized = clean;
+  if (v4TailMatch) {
+    const parts = v4TailMatch[2].split('.').map((p) => Number.parseInt(p, 10));
+    if (parts.length !== 4 || parts.some((p) => !Number.isFinite(p) || p < 0 || p > 255)) return null;
+    const hi = ((parts[0] << 8) | parts[1]).toString(16);
+    const lo = ((parts[2] << 8) | parts[3]).toString(16);
+    normalized = `${v4TailMatch[1]}${hi}:${lo}`;
+  }
+  const halves = normalized.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = 8 - (left.length + right.length);
+  if (halves.length === 1 && missing !== 0) return null;
+  if (halves.length === 2 && missing < 0) return null;
+  const full = [...left, ...new Array<string>(Math.max(0, missing)).fill('0'), ...right];
+  if (full.length !== 8) return null;
+  const nums: number[] = [];
+  for (const g of full) {
+    if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+    nums.push(Number.parseInt(g, 16));
+  }
+  return nums;
+}
+
 export function isPrivateOrLoopbackHost(hostname: string): boolean {
-  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  // Strip brackets and trailing DNS root dots (e.g. `localhost.` -> `localhost` - CHAOS-12)
+  const host = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.+$/, '');
   if (!host) return true;
   if (
     host === 'localhost' ||
@@ -654,9 +702,10 @@ export function isPrivateOrLoopbackHost(hostname: string): boolean {
   ) {
     return true;
   }
-  const ipVer = net.isIP(host);
+  const hostNoZone = host.split('%')[0];
+  const ipVer = net.isIP(hostNoZone);
   if (ipVer === 4) {
-    const parts = host.split('.').map((p) => Number.parseInt(p, 10));
+    const parts = hostNoZone.split('.').map((p) => Number.parseInt(p, 10));
     if (parts.length !== 4 || parts.some((p) => !Number.isFinite(p))) return true;
     const [a, b] = parts;
     if (a === 0 || a === 10 || a === 127) return true;
@@ -664,21 +713,38 @@ export function isPrivateOrLoopbackHost(hostname: string): boolean {
     if (a === 172 && b >= 16 && b <= 31) return true;
     if (a === 192 && b === 168) return true;
     if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+    if (a >= 224) return true; // Multicast (224.0.0.0/4), Reserved (240.0.0.0/4) & Broadcast (255.255.255.255)
     return false;
   }
   if (ipVer === 6) {
-    if (host === '::' || host === '::1') return true;
-    // Unique local (fc00::/7), link-local (fe80::/10), NAT64 well-known (64:ff9b::/96)
-    if (/^(?:fc|fd)[0-9a-f]{2}:/i.test(host) || /^fe[89ab][0-9a-f]:/i.test(host)) return true;
-    if (host.startsWith('64:ff9b::') || host.startsWith('64:ff9b:1::')) return true;
-    // IPv4-mapped / IPv4-compatible IPv6 in dotted-quad form (e.g. ::ffff:127.0.0.1, ::127.0.0.1)
-    const v4Match = /^::(?:ffff:)?(\d+\.\d+\.\d+\.\d+)$/i.exec(host);
-    if (v4Match) return isPrivateOrLoopbackHost(v4Match[1]);
-    // Node WHATWG URL normalizes ::ffff:127.0.0.1 into hex pairs ::ffff:7f00:1 (BUG-064)
-    const v4HexMatch = /^::(?:ffff:)?([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(host);
-    if (v4HexMatch) {
-      const hi = Number.parseInt(v4HexMatch[1], 16);
-      const lo = Number.parseInt(v4HexMatch[2], 16);
+    const groups = expandIPv6ToGroups(hostNoZone);
+    if (!groups) return true;
+    const isAllZeroPrefix6 =
+      groups[0] === 0 &&
+      groups[1] === 0 &&
+      groups[2] === 0 &&
+      groups[3] === 0 &&
+      groups[4] === 0 &&
+      groups[5] === 0;
+    // Unspecified (::) and loopback (::1, 0:0:0:0:0:0:0:1)
+    if (isAllZeroPrefix6 && groups[6] === 0 && (groups[7] === 0 || groups[7] === 1)) return true;
+    // Unique local (fc00::/7), link-local (fe80::/10), multicast (ff00::/8)
+    if ((groups[0] & 0xfe00) === 0xfc00) return true;
+    if ((groups[0] & 0xffc0) === 0xfe80) return true;
+    if ((groups[0] & 0xff00) === 0xff00) return true;
+    // NAT64 well-known (64:ff9b::/96 & 64:ff9b:1::/48)
+    if (groups[0] === 0x0064 && groups[1] === 0xff9b) return true;
+    // IPv4-mapped (::ffff:a.b.c.d / 0:0:0:0:0:ffff:a.b.c.d), IPv4-translated (::ffff:0:a.b.c.d), IPv4-compatible (::a.b.c.d)
+    const isV4Mapped =
+      groups[0] === 0 &&
+      groups[1] === 0 &&
+      groups[2] === 0 &&
+      groups[3] === 0 &&
+      ((groups[4] === 0 && (groups[5] === 0xffff || groups[5] === 0)) ||
+        (groups[4] === 0xffff && groups[5] === 0));
+    if (isV4Mapped) {
+      const hi = groups[6];
+      const lo = groups[7];
       const dotted = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
       return isPrivateOrLoopbackHost(dotted);
     }

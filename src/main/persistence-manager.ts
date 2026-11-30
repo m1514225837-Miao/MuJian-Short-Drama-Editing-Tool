@@ -40,12 +40,13 @@ export class DiskExistenceCache {
   private probe(filePath: string): StatCacheEntry {
     const trimmed = filePath.trim();
     if (!trimmed) {
-      return { exists: false, isDirectory: false, size: 0, checkedAt: Date.now() };
+      return { exists: false, isDirectory: false, size: 0, checkedAt: performance.now() };
     }
     const key = this.normalizeKey(trimmed);
-    const now = Date.now();
+    // Use monotonic clock so system clock rollbacks never pin stale filesystem cache entries (CHAOS-08)
+    const now = performance.now();
     const cached = this.cache.get(key);
-    if (cached && now - cached.checkedAt <= this.ttlMs) {
+    if (cached && now >= cached.checkedAt && now - cached.checkedAt <= this.ttlMs) {
       return cached;
     }
 

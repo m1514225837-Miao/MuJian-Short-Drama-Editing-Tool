@@ -115,7 +115,13 @@ export function loadSingleEffectsFont(
   }
 
   const mediaUrl = `${toMediaURL(font.path)}&v=${Math.round(font.modifiedAt)}`;
-  const face = new FontFace(font.cssFamily, `url("${mediaUrl}")`);
+  let face: FontFace;
+  try {
+    const safeUrl = mediaUrl.replace(/["\\]/g, encodeURIComponent);
+    face = new FontFace(font.cssFamily, `url("${safeUrl}")`);
+  } catch {
+    return Promise.resolve(false);
+  }
 
   let resolveLoad!: (ok: boolean) => void;
   const promise = new Promise<boolean>((resolve) => {

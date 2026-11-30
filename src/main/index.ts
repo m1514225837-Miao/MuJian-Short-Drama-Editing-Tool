@@ -69,12 +69,14 @@ const ALLOWED_PROTOCOL_EXTS = new Set([
   'jpeg',
   'webp',
   'gif',
+  'bmp',
   'heic',
   'wav',
   'mp3',
   'm4a',
   'aac',
   'flac',
+  'ogg',
   'ttf',
   'otf',
   'woff',
@@ -104,6 +106,8 @@ function mimeTypeForPath(filePath: string): string {
       return 'image/webp';
     case 'gif':
       return 'image/gif';
+    case 'bmp':
+      return 'image/bmp';
     case 'heic':
       return 'image/heic';
     case 'svg':
@@ -117,6 +121,8 @@ function mimeTypeForPath(filePath: string): string {
       return 'audio/mp4';
     case 'flac':
       return 'audio/flac';
+    case 'ogg':
+      return 'audio/ogg';
     case 'ttf':
       return 'font/ttf';
     case 'otf':
@@ -931,10 +937,10 @@ function scheduleStateBroadcast(snapshot: import('../shared/types').StudioStateS
     pendingBroadcastSnapshot = null;
     const ver = typeof snap?.stateVersion === 'number' ? snap.stateVersion : -1;
     if (!snap || (ver >= 0 && ver <= lastDeliveredStateVersion)) return;
-    if (ver >= 0) {
-      lastDeliveredStateVersion = ver;
-    }
     if (mainWindow && !mainWindow.isDestroyed()) {
+      if (ver >= 0) {
+        lastDeliveredStateVersion = ver;
+      }
       mainWindow.webContents.send('studio:stateUpdated', snap);
     }
   });
@@ -1551,7 +1557,7 @@ function registerIPC(ctrl: StudioController): void {
 }
 
 const rendererCrashTimestamps: number[] = [];
-let lastFocusRefreshAt = 0;
+let lastFocusRefreshAt = -Infinity;
 let activePowerSaveBlockerId: number | null = null;
 
 function syncPowerSaveBlocker(): void {
@@ -1760,9 +1766,11 @@ function createWindow(): void {
     }
   });
 
-  win.webContents.on('did-start-navigation', (_event, _url, _isInPlace, isMainFrame) => {
-    if (isMainFrame) {
+  win.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
+    // Ignore in-place hash/history navigations so active render sessions & menu readiness never deadlock (CHAOS-12)
+    if (isMainFrame && !isInPlace) {
       rendererReadyForMenuCommands = false;
+      lastDeliveredStateVersion = -1;
       settleAllRenderSessions();
     }
   });
@@ -1806,9 +1814,9 @@ function createWindow(): void {
   });
 
   win.on('focus', () => {
-    const now = Date.now();
-    // Non-blocking async refresh with 10s throttle so Alt-Tab never stalls main thread (BUG-048)
-    if (now - lastFocusRefreshAt < 10_000) return;
+    const now = performance.now();
+    // Non-blocking async refresh with 10s monotonic throttle so Alt-Tab & clock rollbacks never stall (BUG-048, CHAOS-08)
+    if (now >= lastFocusRefreshAt && now - lastFocusRefreshAt < 10_000) return;
     lastFocusRefreshAt = now;
     void studio?.refreshMediaLibraryIfChangedAsync();
   });
@@ -1833,8 +1841,8 @@ function createWindow(): void {
     );
     if (details.reason === 'clean-exit' || win.isDestroyed()) return;
 
-    const now = Date.now();
-    while (rendererCrashTimestamps.length > 0 && now - rendererCrashTimestamps[0] > 60_000) {
+    const now = performance.now();
+    while (rendererCrashTimestamps.length > 0 && (now < rendererCrashTimestamps[0] || now - rendererCrashTimestamps[0] > 60_000)) {
       rendererCrashTimestamps.shift();
     }
     rendererCrashTimestamps.push(now);
@@ -1868,11 +1876,6 @@ function createWindow(): void {
 }
 
 process.on('uncaughtException', (err) => {
-  try {
-    studio?.flushSyncNow();
-  } catch {
-    // best-effort state flush before crash logging
-  }
   appendCrashLog('MAIN_UNCAUGHT_EXCEPTION', err.stack || err.message || String(err));
 });
 

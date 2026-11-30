@@ -774,7 +774,7 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
       segCursor += segmentEffectiveDuration(seg);
     }
     if (extraAnchors && extraAnchors.length > 0) {
-      anchors.push(...extraAnchors);
+      for (const a of extraAnchors) anchors.push(a);
     }
     let bestAnchor: number | null = null;
     let bestDist = threshold;
@@ -980,7 +980,10 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
       layer: l,
       rng: resolveLayerTimeRange(l, baseItem)
     }));
-    const minStart = Math.min(...ranges.map((r) => r.rng.start));
+    let minStart = Infinity;
+    for (const r of ranges) {
+      if (r.rng.start < minStart) minStart = r.rng.start;
+    }
     const shift = playhead - minStart;
     const updates: Array<{ layerID: string; patch: EffectsLayerOverride }> = [];
     for (const { layer: l, rng } of ranges) {
@@ -1326,14 +1329,16 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
             maxAllowedDt: maxStart - mRng.start
           };
         });
-      const sharedMinDt =
-        groupMembers.length > 0
-          ? Math.max(...groupMembers.map((m) => m.minAllowedDt))
-          : -origRng.start;
-      const sharedMaxDt =
-        groupMembers.length > 0
-          ? Math.min(...groupMembers.map((m) => m.maxAllowedDt))
-          : totalDuration - origRng.start;
+      let sharedMinDt = -origRng.start;
+      let sharedMaxDt = totalDuration - origRng.start;
+      if (groupMembers.length > 0) {
+        sharedMinDt = -Infinity;
+        sharedMaxDt = Infinity;
+        for (const m of groupMembers) {
+          if (m.minAllowedDt > sharedMinDt) sharedMinDt = m.minAllowedDt;
+          if (m.maxAllowedDt < sharedMaxDt) sharedMaxDt = m.maxAllowedDt;
+        }
+      }
       let latestUpdates: Array<{ layerID: string; patch: EffectsLayerOverride }> = [];
       let latestGroupInsertIndex: number | null = null;
 

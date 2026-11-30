@@ -357,7 +357,13 @@ const api: DramaCutAPI = {
   openStorageFolder: () => ipcRenderer.invoke('studio:openStorageFolder'),
   resetCorruptLibrary: () => ipcRenderer.invoke('studio:resetCorruptLibrary'),
 
-  getPathForDroppedFile: (file) => webUtils.getPathForFile(file),
+  getPathForDroppedFile: (file) => {
+    try {
+      return webUtils.getPathForFile(file);
+    } catch {
+      return '';
+    }
+  },
   onStateUpdated: (listener) => {
     const handler = (_: Electron.IpcRendererEvent, state: Parameters<typeof listener>[0]) =>
       listener(state);

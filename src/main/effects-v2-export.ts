@@ -358,6 +358,9 @@ function applyDucking(
 function writeSoftLimitedWAV(mixBuf: Float32Array, totalFrames: number, destWAV: string): void {
   const sr = EFFECTS_SFX_SAMPLE_RATE;
   const dataSize = totalFrames * 4;
+  if (!Number.isFinite(dataSize) || dataSize < 0 || 36 + dataSize > 0xffffffff) {
+    throw new Error('音频混音时长超出 WAV 格式 4GB 安全上限，请缩短单段导出时长后重试。');
+  }
   const buf = Buffer.alloc(44 + dataSize);
   buf.write('RIFF', 0, 'ascii');
   buf.writeUInt32LE(36 + dataSize, 4);
@@ -548,6 +551,13 @@ export async function exportEffectsV2MultiLayer(params: {
     // 1. Mix 48kHz stereo audio (base track along segments + media audio + SFX audio + smart ducking)
     onProgress?.(0.06, '正在混音与计算智能人声闪避…');
     const sr = EFFECTS_SFX_SAMPLE_RATE;
+    // Guard against OOM / 32-bit WAV overflow from corrupted or extreme durations (CHAOS-03)
+    const MAX_AUDIO_MIX_DURATION_SEC = 7200; // 2 hours (~2.7 GB peak avoided; <= 2h safe ceiling)
+    if (!Number.isFinite(totalDuration) || totalDuration <= 0 || totalDuration > MAX_AUDIO_MIX_DURATION_SEC) {
+      throw new Error(
+        `视频有效时长异常或超出单次特效混音上限（最多 ${Math.round(MAX_AUDIO_MIX_DURATION_SEC / 60)} 分钟），请分段导出。`
+      );
+    }
     const totalFrames = Math.max(1, Math.ceil(totalDuration * sr));
     const baseMix = new Float32Array(totalFrames * 2);
     const fxMix = new Float32Array(totalFrames * 2);
@@ -1258,10 +1268,11 @@ export async function exportEffectsV2MultiLayer(params: {
         let mediaHasAlpha = Boolean(l.mediaHasAlpha);
         if ((mediaExtLower === '.webm' || mediaExtLower === '.mkv') && (!codecLower || !mediaHasAlpha)) {
           try {
-            const inspected = await inspectEffectOverlay(l.mediaPath);
+            const inspected = await inspectEffectOverlay(l.mediaPath, signal);
             if (!codecLower) codecLower = inspected.codecName.toLowerCase();
             mediaHasAlpha = mediaHasAlpha || inspected.hasAlpha;
-          } catch {
+          } catch (err) {
+            if ((err as Error)?.name === 'AbortError' || signal?.aborted) throw err;
             // Fall back to metadata stored on layer
           }
         }
@@ -1347,7 +1358,9 @@ export async function exportEffectsV2MultiLayer(params: {
         let minYPct = 100;
         let maxYPct = 0;
         for (const s of cueSegs) {
-          const yp = Math.max(0, Math.min(100, Number(s.cue!.yOverride ?? subCfg.y) || 82));
+          // Use Number.isFinite instead of `|| 82` so top-aligned y=0 subtitles are NOT cropped out (CHAOS-12)
+          const rawY = Number(s.cue!.yOverride ?? subCfg.y);
+          const yp = Math.max(0, Math.min(100, Number.isFinite(rawY) ? rawY : 82));
           if (yp < minYPct) minYPct = yp;
           if (yp > maxYPct) maxYPct = yp;
         }
@@ -1561,6 +1574,10 @@ export async function exportEffectsV2MultiLayer(params: {
     }
     onProgress?.(1.0, '导出完成');
   } finally {
-    fs.rmSync(tempDir, { recursive: true, force: true });
+    try {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    } catch {
+      // non-fatal cleanup error (e.g. Windows AV / transient EBUSY handle)
+    }
   }
 }
