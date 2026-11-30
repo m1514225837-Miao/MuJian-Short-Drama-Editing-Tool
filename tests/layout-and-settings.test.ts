@@ -2,7 +2,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { LayoutMetrics } from '@shared/episode-parser';
-import { resolveSettingsOpenState } from '@shared/theme';
+import {
+  buildMontageCandidates,
+  candidateDuration,
+  clampTargetSeconds,
+  parseCustomTargetSeconds
+} from '@shared/montage-engine';
+import { normalizeWheelDeltaY, resolveSettingsOpenState } from '@shared/theme';
+import { MONTAGE_TARGET_PRESETS } from '@shared/types';
+import { createDefaultProject } from '../src/main/disk-and-secrets';
 
 describe('LayoutMetrics resizable module boundaries & video floor protection', () => {
   it('protects full-height portrait video display width as center pane floor', () => {
@@ -340,5 +348,123 @@ describe('Settings modal mode separation', () => {
       settingsMode: 'center',
       settingsTab: 'display'
     });
+  });
+
+  it('normalizes wheel deltas across pixel, line, and page modes and wires SettingsModal wheel scrolling', () => {
+    expect(normalizeWheelDeltaY(42, 0, 450)).toBe(42);
+    expect(normalizeWheelDeltaY(-3, 1, 450)).toBe(-84);
+    expect(normalizeWheelDeltaY(1, 2, 400)).toBe(340);
+    expect(normalizeWheelDeltaY(1, 2, 100)).toBe(120);
+    expect(normalizeWheelDeltaY(0, 0, 450)).toBe(0);
+    expect(normalizeWheelDeltaY(Number.NaN, 0, 450)).toBe(0);
+
+    const modalSrc = fs.readFileSync(path.resolve('src/renderer/components/SettingsModal.tsx'), 'utf8');
+    expect(modalSrc).toContain("backdrop.addEventListener('wheel', onWheel, { passive: false })");
+    expect(modalSrc).toContain("overscrollBehavior: 'contain'");
+    expect(modalSrc).toContain('normalizeWheelDeltaY(');
+    expect(modalSrc).toContain('bodyRef.current.scrollTop = 0');
+
+    const cssSrc = fs.readFileSync(path.resolve('src/renderer/styles/global.css'), 'utf8');
+    expect(cssSrc).toContain('.dc-modal-backdrop::before');
+    expect(cssSrc).toContain('.dc-modal-backdrop > .dc-modal');
+  });
+});
+
+describe('Montage target duration presets & small-duration packing', () => {
+  it('offers short-duration presets without 90s/120s and wires MontageWorkbench to shared presets', () => {
+    expect(MONTAGE_TARGET_PRESETS).toEqual([5, 10, 15, 20, 30, 45, 60]);
+    expect(MONTAGE_TARGET_PRESETS).not.toContain(90);
+    expect(MONTAGE_TARGET_PRESETS).not.toContain(120);
+
+    const workbenchSrc = fs.readFileSync(
+      path.resolve('src/renderer/components/MontageWorkbench.tsx'),
+      'utf8'
+    );
+    expect(workbenchSrc).toContain('MONTAGE_TARGET_PRESETS.map');
+    expect(workbenchSrc).toContain('parseCustomTargetSeconds(customTargetInput)');
+    expect(workbenchSrc).not.toContain('[30, 45, 60, 90, 120]');
+  });
+
+  it('parses and clamps small custom target durations cleanly', () => {
+    expect(parseCustomTargetSeconds('1')).toBe(1);
+    expect(parseCustomTargetSeconds('3')).toBe(3);
+    expect(parseCustomTargetSeconds('5s')).toBe(5);
+    expect(parseCustomTargetSeconds(' 8秒 ')).toBe(8);
+    expect(parseCustomTargetSeconds('12.5S')).toBe(12.5);
+    expect(parseCustomTargetSeconds('600')).toBe(600);
+
+    expect(parseCustomTargetSeconds('')).toBeNull();
+    expect(parseCustomTargetSeconds('0')).toBeNull();
+    expect(parseCustomTargetSeconds('-5')).toBeNull();
+    expect(parseCustomTargetSeconds('601')).toBeNull();
+    expect(parseCustomTargetSeconds('abc')).toBeNull();
+
+    expect(clampTargetSeconds(5)).toBe(5);
+    expect(clampTargetSeconds(0.2)).toBe(1);
+    expect(clampTargetSeconds(999)).toBe(600);
+    expect(clampTargetSeconds(Number.NaN)).toBe(30);
+  });
+
+  it('falls back to shortest highlights instead of much longer clips when target is very small', () => {
+    const proj = createDefaultProject('ShortTargetTest');
+    proj.target = 5;
+    proj.sources = [
+      {
+        id: 'SRC-1',
+        path: '/tmp/ep01.mp4',
+        hash: 'f1-100-1',
+        duration: 90,
+        width: 720,
+        height: 1280,
+        tracks: [{ index: 0, name: 'eng', isDefault: true }],
+        audio: 0,
+        episode: 1,
+        forcedLanguage: '',
+        segments: [],
+        languages: ['en'],
+        through: 90,
+        proposed: null,
+        visualThrough: 90,
+        reviewed: [],
+        highlights: [
+          {
+            id: 'C-LONG',
+            source: 'SRC-1',
+            pick: { start: 0, end: 22, kind: '爽点', reason: '长高能片段', score: 98, role: 'climax' }
+          },
+          {
+            id: 'C-MID',
+            source: 'SRC-1',
+            pick: { start: 30, end: 44, kind: '冲突', reason: '中段冲突', score: 94, role: 'conflict' }
+          },
+          {
+            id: 'C-SHORT',
+            source: 'SRC-1',
+            pick: { start: 50, end: 56, kind: '钩子', reason: '短强钩子', score: 88, role: 'hook' }
+          }
+        ],
+        error: null,
+        voiceCost: 0,
+        bailianTask: null,
+        aiCost: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        analysisRevision: 0,
+        displaySuffix: ''
+      }
+    ];
+
+    const cands5s = buildMontageCandidates(proj, 0, null);
+    expect(cands5s.length).toBeGreaterThan(0);
+    for (const c of cands5s) {
+      expect(candidateDuration(c)).toBeCloseTo(6, 1);
+    }
+
+    proj.target = 15;
+    const cands15s = buildMontageCandidates(proj, 0, null);
+    expect(cands15s.length).toBeGreaterThan(0);
+    for (const c of cands15s) {
+      expect(candidateDuration(c)).toBeLessThanOrEqual(15.05);
+    }
   });
 });

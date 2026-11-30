@@ -11,8 +11,10 @@ import {
   cloneEffectsLayerForPaste,
   computeEdgeAutoScrollDelta,
   computeLayerDurationForSpeedChange,
+  computeLayerStageDragPosition,
   computePlayheadScrubTime,
   computeTimelineRulerTicks,
+  computeVerticalDropInsertIndex,
   createAudioSFXLayer,
   createDynamicBannerLayer,
   createMediaEffectLayer,
@@ -31,6 +33,7 @@ import {
   getEffectiveLayerForVideo,
   getEffectiveVideoDuration,
   getEffectiveVideoSegments,
+  getLayerAnchorPositionPatch,
   getLayerTrackID,
   groupVisualLayersIntoTracks,
   isLayerVisibleOnVideo,
@@ -40,6 +43,7 @@ import {
   remapMontageDialoguesToSubtitleCues,
   remapRawDialoguesToEffectsTimeline,
   removeLayerKeyframeNear,
+  resolveLayerContentPixelRect,
   resolveLayerTimeRange,
   resolvePresetForTags,
   resolveSubtitleCoverBox,
@@ -2112,4 +2116,427 @@ describe('Effects Studio 2.0 real FFmpeg export, Undo/Redo, Persistence & Accept
     expect(overlappedEffect.g).toBeGreaterThan(180);
     expect(overlappedEffect.b).toBeLessThan(50);
   }, 45000);
+
+  it('aligns thin bottom disclaimer stickers flush to the exact canvas bottom without 96% clamp or gap in preview and FFmpeg export', async () => {
+    // 1. Pure geometry: wide disclaimer PNG (1080x123) inside a W=100%, H=9% layer box
+    const disclaimerLayer = createMediaEffectLayer({
+      name: '底部-免责声明',
+      mediaPath: '/tmp/fake_disclaimer.png',
+      mediaKind: 'image',
+      width: 1080,
+      height: 123,
+      duration: 4.5,
+      hasAlpha: true,
+      tags: ['免责声明'],
+      existingLayers: []
+    });
+    disclaimerLayer.width = 100;
+    disclaimerLayer.height = 9;
+    disclaimerLayer.scale = 1;
+
+    // Fitted content height is 61.5px on 540x960 (6.41% of canvas height, NOT 9%)
+    const previewContent = resolveLayerContentPixelRect(disclaimerLayer, 540, 960);
+    expect(previewContent.width).toBeCloseTo(540, 1);
+    expect(previewContent.height).toBeCloseTo(61.5, 1);
+
+    // Clicking 9-grid bottom-center ('bc') computes exact flush y > 96% with zero bottom gap
+    const bcPatch = getLayerAnchorPositionPatch('bc', disclaimerLayer, { canvasW: 540, canvasH: 960 });
+    expect(bcPatch.anchor).toBe('bc');
+    expect(bcPatch.x).toBe(50);
+    expect(bcPatch.y).toBeGreaterThan(96.5);
+    const flushBottomPreview = resolveLayerContentPixelRect(
+      { ...disclaimerLayer, x: bcPatch.x, y: bcPatch.y },
+      540,
+      960
+    );
+    expect(flushBottomPreview.y + flushBottomPreview.height).toBeGreaterThanOrEqual(960);
+    expect(flushBottomPreview.y + flushBottomPreview.height).toBeLessThanOrEqual(960.5);
+
+    // Top-center ('tc') aligns flush to top edge (y < 4%, top <= 0)
+    const tcPatch = getLayerAnchorPositionPatch('tc', disclaimerLayer, { canvasW: 540, canvasH: 960 });
+    expect(tcPatch.y).toBeLessThan(3.5);
+    const flushTopPreview = resolveLayerContentPixelRect(
+      { ...disclaimerLayer, x: tcPatch.x, y: tcPatch.y },
+      540,
+      960
+    );
+    expect(flushTopPreview.y).toBeLessThanOrEqual(0);
+
+    // Corner 9-grid anchors align smaller sticker flush to left/right/top/bottom edges
+    const smallBadge: EffectsLayer = {
+      ...disclaimerLayer,
+      width: 30,
+      height: 10,
+      mediaWidth: 324,
+      mediaHeight: 192
+    };
+    const brPatch = getLayerAnchorPositionPatch('br', smallBadge, { canvasW: 540, canvasH: 960 });
+    const brRect = resolveLayerContentPixelRect({ ...smallBadge, ...brPatch }, 540, 960);
+    expect(brRect.x + brRect.width).toBeGreaterThanOrEqual(540);
+    expect(brRect.y + brRect.height).toBeGreaterThanOrEqual(960);
+
+    // Stage drag: snaps magnetically to exact bottom edge (not capped at 96%), and can drag even further for transparent padding
+    const visHPct = (previewContent.height / 960) * 100;
+    const dragNearBottom = computeLayerStageDragPosition({
+      rawX: 50.4,
+      rawY: 96.4,
+      visualWidthPct: 100,
+      visualHeightPct: visHPct
+    });
+    expect(dragNearBottom.x).toBe(50);
+    expect(dragNearBottom.snappedCenterX).toBe(true);
+    expect(dragNearBottom.snappedBottom).toBe(true);
+    expect(dragNearBottom.y).toBe(bcPatch.y);
+
+    const dragPastBottom = computeLayerStageDragPosition({
+      rawX: 50,
+      rawY: 99.6,
+      visualWidthPct: 100,
+      visualHeightPct: visHPct
+    });
+    expect(dragPastBottom.snappedBottom).toBe(false);
+    expect(dragPastBottom.y).toBe(99.6);
+
+    const dragNearTop = computeLayerStageDragPosition({
+      rawX: 50,
+      rawY: 2.9,
+      visualWidthPct: 100,
+      visualHeightPct: visHPct
+    });
+    expect(dragNearTop.snappedTop).toBe(true);
+    expect(dragNearTop.y).toBe(tcPatch.y);
+
+    // 2. Real FFmpeg pixel verification: thin 720x75 yellow disclaimer on 720x1280 blue video -> ZERO gap at bottom row y=1279
+    const edgeDir = path.join(tmpDir, 'bottom-flush-test');
+    fs.mkdirSync(edgeDir, { recursive: true });
+    const blueBase = path.join(edgeDir, 'blue_base.mp4');
+    const yellowStrip = path.join(edgeDir, 'disclaimer_720x75.png');
+    const outPath = path.join(edgeDir, 'out_bottom_flush.mp4');
+    const frameRaw = path.join(edgeDir, 'frame_720x1280.rgb');
+
+    await runFFmpeg([
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=c=0x1E3A8A:s=720x1280:r=30:d=1.0',
+      '-c:v',
+      'libx264',
+      '-preset',
+      'ultrafast',
+      '-pix_fmt',
+      'yuv420p',
+      blueBase
+    ]);
+    await runFFmpeg([
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=c=0xFACC15:s=720x75:d=0.1',
+      '-frames:v',
+      '1',
+      yellowStrip
+    ]);
+
+    const exportLayer: EffectsLayer = {
+      ...disclaimerLayer,
+      id: 'L_BOTTOM_DISCLAIMER',
+      trackID: 'L_BOTTOM_DISCLAIMER',
+      mediaPath: yellowStrip,
+      mediaWidth: 720,
+      mediaHeight: 75,
+      width: 100,
+      height: 9,
+      scale: 1,
+      opacity: 1,
+      timingMode: 'fullDuration',
+      startOffset: 0,
+      duration: 1
+    };
+    const alignedPatch = getLayerAnchorPositionPatch('bc', exportLayer, { canvasW: 540, canvasH: 960 });
+    exportLayer.anchor = alignedPatch.anchor;
+    exportLayer.x = alignedPatch.x;
+    exportLayer.y = alignedPatch.y;
+    expect(exportLayer.y).toBeGreaterThan(96.9);
+
+    const baseItem: EffectsVideoItem = {
+      id: 'V_FLUSH_BASE',
+      name: 'blue_base',
+      path: blueBase,
+      sourceBadge: '测试',
+      duration: 1.0,
+      width: 720,
+      height: 1280,
+      selectedForBatch: true,
+      segments: null,
+      layerOverrides: {}
+    };
+
+    await exportEffectsV2MultiLayer({
+      videoItem: baseItem,
+      layers: [exportLayer],
+      originalVolume: 0,
+      smartDucking: false,
+      duckingFloorRatio: 0.7,
+      aspectFit: '居中黑边',
+      resolution: '720×1280 标准竖屏',
+      destination: outPath
+    });
+
+    await runFFmpeg([
+      '-y',
+      '-ss',
+      '0.5',
+      '-i',
+      outPath,
+      '-frames:v',
+      '1',
+      '-f',
+      'rawvideo',
+      '-pix_fmt',
+      'rgb24',
+      frameRaw
+    ]);
+
+    const rgb = fs.readFileSync(frameRaw);
+    const sample = (px: number, py: number) => {
+      const idx = (py * 720 + px) * 3;
+      return { r: rgb[idx], g: rgb[idx + 1], b: rgb[idx + 2] };
+    };
+
+    // Above the disclaimer strip -> blue base video untouched
+    const aboveStrip = sample(360, 1180);
+    expect(aboveStrip.b).toBeGreaterThan(100);
+    expect(aboveStrip.r).toBeLessThan(60);
+
+    // Very bottom pixel rows (y = 1279, 1278, 1270) across left/center/right -> solid yellow with ZERO bottom gap!
+    for (const py of [1279, 1278, 1270]) {
+      for (const px of [20, 360, 700]) {
+        const p = sample(px, py);
+        expect(p.r).toBeGreaterThan(200);
+        expect(p.g).toBeGreaterThan(170);
+        expect(p.b).toBeLessThan(60);
+      }
+    }
+  }, 45000);
+
+  it('supports Jianying-style vertical clip drag reordering, multi-clip detachment, atomic timing+z Undo/Redo, and clean track headers', async () => {
+    // 1. Pure vertical hit-test geometry checks
+    const trackRects = [
+      { trackID: 'T0', top: 100, bottom: 130 },
+      { trackID: 'T1', top: 130, bottom: 160 },
+      { trackID: 'T2', top: 160, bottom: 190 }
+    ];
+
+    // Single-clip track T1: own row & no-op adjacent halves return null
+    expect(
+      computeVerticalDropInsertIndex({
+        pointerY: 145,
+        trackRects,
+        sourceTrackIndex: 1,
+        isSoleClipOnSourceTrack: true
+      })
+    ).toBeNull();
+    expect(
+      computeVerticalDropInsertIndex({
+        pointerY: 122, // lower half of T0 -> slot 1 (no-op for T1)
+        trackRects,
+        sourceTrackIndex: 1,
+        isSoleClipOnSourceTrack: true
+      })
+    ).toBeNull();
+    expect(
+      computeVerticalDropInsertIndex({
+        pointerY: 110, // upper half of T0 -> slot 0 (above T0)
+        trackRects,
+        sourceTrackIndex: 1,
+        isSoleClipOnSourceTrack: true
+      })
+    ).toBe(0);
+    expect(
+      computeVerticalDropInsertIndex({
+        pointerY: 182, // lower half of T2 -> slot 3 (below T2)
+        trackRects,
+        sourceTrackIndex: 1,
+        isSoleClipOnSourceTrack: true
+      })
+    ).toBe(3);
+
+    // Multi-clip track T2 (isSoleClipOnSourceTrack = false): middle stays in track, edges detach above/below sibling
+    expect(
+      computeVerticalDropInsertIndex({
+        pointerY: 175,
+        trackRects,
+        sourceTrackIndex: 2,
+        isSoleClipOnSourceTrack: false
+      })
+    ).toBeNull();
+    expect(
+      computeVerticalDropInsertIndex({
+        pointerY: 162, // top edge of T2 -> slot 2 (new layer directly above sibling)
+        trackRects,
+        sourceTrackIndex: 2,
+        isSoleClipOnSourceTrack: false
+      })
+    ).toBe(2);
+    expect(
+      computeVerticalDropInsertIndex({
+        pointerY: 188, // bottom edge of T2 -> slot 3 (new layer directly below sibling)
+        trackRects,
+        sourceTrackIndex: 2,
+        isSoleClipOnSourceTrack: false
+      })
+    ).toBe(3);
+
+    // 2. Controller vertical slot move, partial track detachment, fullDuration, atomic timing+z Undo/Redo, locks & hidden videoOnly layers
+    const { ctrl, storageRoot } = makeIsolatedController(tmpDir, 'vertical-clip-reorder');
+    try {
+      await ctrl.importPathsToEffects([sampleVideoA, sampleVideoB]);
+      const itemA = ctrl.project.effects.items.find((i) => i.name === 'base_drama_A')!;
+      const itemB = ctrl.project.effects.items.find((i) => i.name === 'base_drama_B')!;
+      ctrl.selectEffectsItem(itemA.id);
+
+      // Build 3 distinct visual tracks bottom-to-top: mask (T_bottom, x2) -> text fullDuration (T_mid) -> banner (T_top)
+      ctrl.addEffectsBuiltinLayer('mosaicMask', { startTime: 0.2 });
+      const maskA = ctrl.project.effects.layers[ctrl.project.effects.layers.length - 1];
+      ctrl.updateEffectsLayer(maskA.id, { timingMode: 'fromStart', startOffset: 0.2, duration: 0.6 });
+      // Add a sibling clip on maskA's track (x2 track)
+      ctrl.duplicateEffectsLayer(maskA.id);
+      const maskB = ctrl.project.effects.layers[ctrl.project.effects.layers.length - 1];
+      expect(getLayerTrackID(maskB)).toBe(getLayerTrackID(maskA));
+
+      ctrl.addEffectsBuiltinLayer('text'); // fullDuration
+      const textLayer = ctrl.project.effects.layers[ctrl.project.effects.layers.length - 1];
+      expect(textLayer.timingMode).toBe('fullDuration');
+
+      // Add a videoOnly layer on itemB between text and banner to verify hidden tracks never collide on zIndex
+      ctrl.selectEffectsItem(itemB.id);
+      ctrl.addEffectsBuiltinLayer('mosaicMask', { scope: 'videoOnly', startTime: 0.2 });
+      const hiddenOnA = ctrl.project.effects.layers[ctrl.project.effects.layers.length - 1];
+      ctrl.selectEffectsItem(itemA.id);
+
+      ctrl.addEffectsBuiltinLayer('dynamicBanner', { startTime: 1.0 });
+      const bannerLayer = ctrl.project.effects.layers[ctrl.project.effects.layers.length - 1];
+
+      const visibleTrackOrderOnA = () =>
+        groupVisualLayersIntoTracks(
+          ctrl.project.effects.layers.filter((l) => isLayerVisibleOnVideo(l, itemA)),
+          itemA
+        ).map((t) => t.clips.map((c) => c.id));
+
+      // Initial visible order top-to-bottom: [banner], [text], [maskA, maskB]
+      expect(visibleTrackOrderOnA()).toEqual([
+        [bannerLayer.id],
+        [textLayer.id],
+        [maskA.id, maskB.id]
+      ]);
+
+      // Move fullDuration textLayer to very top (insertIndex = 0)
+      ctrl.moveEffectsLayersToTrackSlot([textLayer.id], 0);
+      expect(visibleTrackOrderOnA()).toEqual([
+        [textLayer.id],
+        [bannerLayer.id],
+        [maskA.id, maskB.id]
+      ]);
+
+      // Dragging ANY clip of an x2 track vertically moves the ENTIRE track [maskA, maskB] together
+      // WITHOUT splitting them apart, while still applying maskA's horizontal startOffset atomically!
+      const origMaskAStart = ctrl.project.effects.layers.find((l) => l.id === maskA.id)!.startOffset;
+      const origMaskBStart = ctrl.project.effects.layers.find((l) => l.id === maskB.id)!.startOffset;
+      ctrl.moveEffectsLayersToTrackSlot([maskA.id], 1, {
+        timingUpdates: [{ layerID: maskA.id, patch: { startOffset: 0.35 } }]
+      });
+      expect(visibleTrackOrderOnA()).toEqual([
+        [textLayer.id],
+        [maskA.id, maskB.id],
+        [bannerLayer.id]
+      ]);
+      const movedMaskA = ctrl.project.effects.layers.find((l) => l.id === maskA.id)!;
+      const movedMaskB = ctrl.project.effects.layers.find((l) => l.id === maskB.id)!;
+      expect(movedMaskA.startOffset).toBe(0.35);
+      expect(movedMaskB.startOffset).toBe(origMaskBStart);
+      expect(getLayerTrackID(movedMaskA)).toBe(getLayerTrackID(movedMaskB));
+      // Hidden layer on itemB still exists cleanly with distinct integer zIndex
+      const allZ = ctrl.project.effects.layers.filter((l) => l.kind !== 'audio').map((l) => l.zIndex);
+      expect(new Set(allZ).size).toBe(allZ.length);
+      expect(ctrl.project.effects.layers.some((l) => l.id === hiddenOnA.id)).toBe(true);
+
+      // ONE Undo reverts BOTH the whole-track z-order AND the horizontal startOffset change atomically!
+      ctrl.undoEffects();
+      expect(visibleTrackOrderOnA()).toEqual([
+        [textLayer.id],
+        [bannerLayer.id],
+        [maskA.id, maskB.id]
+      ]);
+      expect(ctrl.project.effects.layers.find((l) => l.id === maskA.id)!.startOffset).toBe(
+        origMaskAStart
+      );
+
+      // Redo reapplies both cleanly
+      ctrl.redoEffects();
+      expect(visibleTrackOrderOnA()).toEqual([
+        [textLayer.id],
+        [maskA.id, maskB.id],
+        [bannerLayer.id]
+      ]);
+
+      // Locking a sibling on the x2 track protects the entire track from vertical reorder
+      ctrl.updateEffectsLayer(maskB.id, { locked: true });
+      ctrl.moveEffectsLayersToTrackSlot([maskA.id], 0);
+      expect(visibleTrackOrderOnA()).toEqual([
+        [textLayer.id],
+        [maskA.id, maskB.id],
+        [bannerLayer.id]
+      ]);
+      ctrl.updateEffectsLayer(maskB.id, { locked: false });
+
+      // Locked single layer cannot be moved vertically
+      ctrl.updateEffectsLayer(bannerLayer.id, { locked: true });
+      ctrl.moveEffectsLayersToTrackSlot([bannerLayer.id], 0);
+      expect(visibleTrackOrderOnA()).toEqual([
+        [textLayer.id],
+        [maskA.id, maskB.id],
+        [bannerLayer.id]
+      ]);
+
+      // Multi-select vertical move: move [textLayer, maskA] (whole x2 track) together to very bottom
+      ctrl.moveEffectsLayersToTrackSlot([textLayer.id, maskA.id], 3);
+      expect(visibleTrackOrderOnA()).toEqual([
+        [bannerLayer.id],
+        [textLayer.id],
+        [maskA.id, maskB.id]
+      ]);
+
+      // Explicit moveWholeTrack: false still supports single-clip detachment when explicitly requested
+      ctrl.moveEffectsLayersToTrackSlot([maskA.id], 0, { moveWholeTrack: false });
+      expect(visibleTrackOrderOnA()).toEqual([
+        [maskA.id],
+        [bannerLayer.id],
+        [textLayer.id],
+        [maskB.id]
+      ]);
+    } finally {
+      fs.rmSync(storageRoot, { recursive: true, force: true });
+    }
+
+    // 3. UI wiring regression guard on EffectsTimeline.tsx
+    const timelineSrc = fs.readFileSync(
+      path.join(process.cwd(), 'src/renderer/components/EffectsTimeline.tsx'),
+      'utf8'
+    );
+    expect(timelineSrc).not.toContain('ArrowUp');
+    expect(timelineSrc).not.toContain('ArrowDown');
+    expect(timelineSrc).not.toContain('上移一轨');
+    expect(timelineSrc).not.toContain('下移一轨');
+    expect(timelineSrc).not.toContain('onReorderLayerZ');
+    expect(timelineSrc).toContain('onMoveLayersToTrackSlot');
+    expect(timelineSrc).toContain('computeVerticalDropInsertIndex');
+    expect(timelineSrc).toContain('data-visual-track-index');
+    expect(timelineSrc).toContain('data-vertical-insert-indicator');
+    // Track header still keeps Eye / Lock / Trash controls
+    expect(timelineSrc).toContain('隐藏整条轨道');
+    expect(timelineSrc).toContain('锁定整条轨道');
+    expect(timelineSrc).toContain('删除整条轨道');
+  });
 });

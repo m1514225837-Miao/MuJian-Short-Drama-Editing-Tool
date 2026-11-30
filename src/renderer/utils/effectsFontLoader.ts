@@ -9,13 +9,24 @@ interface FontRegistryEntry {
   face: FontFace;
   status: LoadedFontStatus;
   promise: Promise<boolean>;
+  resolveLoad: (ok: boolean) => void;
 }
 
 const registry = new Map<string, FontRegistryEntry>();
 const listeners = new Set<() => void>();
 let fontRevision = 0;
+let notifyTimer: ReturnType<typeof setTimeout> | null = null;
 
-function notifyFontListeners(): void {
+const MAX_CONCURRENT_FONT_LOADS = 6;
+let activeLoadCount = 0;
+const pendingQueue: Array<{
+  fontId: string;
+  entry: FontRegistryEntry;
+  start: () => void;
+}> = [];
+
+function flushFontListeners(): void {
+  notifyTimer = null;
   fontRevision += 1;
   for (const fn of listeners) {
     try {
@@ -23,6 +34,20 @@ function notifyFontListeners(): void {
     } catch {
       // ignore listener error
     }
+  }
+}
+
+function notifyFontListeners(): void {
+  if (notifyTimer !== null) return;
+  notifyTimer = setTimeout(flushFontListeners, 40);
+}
+
+function drainFontLoadQueue(): void {
+  while (activeLoadCount < MAX_CONCURRENT_FONT_LOADS && pendingQueue.length > 0) {
+    const task = pendingQueue.shift();
+    if (!task) break;
+    if (registry.get(task.fontId) !== task.entry) continue;
+    task.start();
   }
 }
 
@@ -48,22 +73,41 @@ function buildFontSignature(font: EffectsFontItem): string {
 function removeRegistryEntry(fontId: string): boolean {
   const existing = registry.get(fontId);
   if (!existing) return false;
+  for (let i = pendingQueue.length - 1; i >= 0; i--) {
+    if (pendingQueue[i].fontId === fontId) {
+      pendingQueue.splice(i, 1);
+    }
+  }
   try {
     document.fonts.delete(existing.face);
   } catch {
     // ignore
   }
   registry.delete(fontId);
+  existing.resolveLoad(false);
   return true;
 }
 
-export function loadSingleEffectsFont(font: EffectsFontItem): Promise<boolean> {
+export function loadSingleEffectsFont(
+  font: EffectsFontItem,
+  options?: { urgent?: boolean; forceRetry?: boolean }
+): Promise<boolean> {
   if (typeof window === 'undefined' || typeof FontFace === 'undefined' || !document?.fonts) {
     return Promise.resolve(false);
   }
+  const urgent = Boolean(options?.urgent);
+  const forceRetry = Boolean(options?.forceRetry);
   const sig = buildFontSignature(font);
   const existing = registry.get(font.id);
-  if (existing && existing.signature === sig && existing.status !== 'error') {
+  // Circuit-breaker for broken fonts (BUG-047): do not infinitely retry an errored font with identical file signature
+  if (existing && existing.signature === sig && !(forceRetry && existing.status === 'error')) {
+    if (urgent && existing.status === 'loading') {
+      const idx = pendingQueue.findIndex((t) => t.fontId === font.id && t.entry === existing);
+      if (idx >= 0) {
+        const [task] = pendingQueue.splice(idx, 1);
+        task.start();
+      }
+    }
     return existing.promise;
   }
   if (existing) {
@@ -73,40 +117,99 @@ export function loadSingleEffectsFont(font: EffectsFontItem): Promise<boolean> {
   const mediaUrl = `${toMediaURL(font.path)}&v=${Math.round(font.modifiedAt)}`;
   const face = new FontFace(font.cssFamily, `url("${mediaUrl}")`);
 
+  let resolveLoad!: (ok: boolean) => void;
+  const promise = new Promise<boolean>((resolve) => {
+    resolveLoad = resolve;
+  });
+
   const entry: FontRegistryEntry = {
     signature: sig,
     cssFamily: font.cssFamily,
     face,
     status: 'loading',
-    promise: Promise.resolve(false)
+    promise,
+    resolveLoad
   };
 
-  entry.promise = face
-    .load()
-    .then((loadedFace) => {
-      // Guard against race if font was removed/replaced while loading
-      if (registry.get(font.id) !== entry) return false;
-      document.fonts.add(loadedFace);
-      entry.status = 'loaded';
-      notifyFontListeners();
-      return true;
-    })
-    .catch(() => {
-      if (registry.get(font.id) !== entry) return false;
-      entry.status = 'error';
-      notifyFontListeners();
-      return false;
-    });
+  let started = false;
+  const startLoad = () => {
+    if (started) return;
+    started = true;
+    if (registry.get(font.id) !== entry) {
+      resolveLoad(false);
+      return;
+    }
+    activeLoadCount += 1;
+    face
+      .load()
+      .then((loadedFace) => {
+        if (registry.get(font.id) !== entry) {
+          resolveLoad(false);
+          return;
+        }
+        document.fonts.add(loadedFace);
+        entry.status = 'loaded';
+        notifyFontListeners();
+        resolveLoad(true);
+      })
+      .catch(() => {
+        if (registry.get(font.id) !== entry) {
+          resolveLoad(false);
+          return;
+        }
+        entry.status = 'error';
+        notifyFontListeners();
+        resolveLoad(false);
+      })
+      .finally(() => {
+        activeLoadCount = Math.max(0, activeLoadCount - 1);
+        drainFontLoadQueue();
+      });
+  };
 
   registry.set(font.id, entry);
+  if (urgent || activeLoadCount < MAX_CONCURRENT_FONT_LOADS) {
+    startLoad();
+  } else {
+    pendingQueue.push({ fontId: font.id, entry, start: startLoad });
+  }
   return entry.promise;
+}
+
+export function prioritizeEffectsFontLoad(font: EffectsFontItem): void {
+  if (typeof window === 'undefined' || typeof FontFace === 'undefined' || !document?.fonts) {
+    return;
+  }
+  const sig = buildFontSignature(font);
+  const existing = registry.get(font.id);
+  if (!existing || existing.signature !== sig) {
+    void loadSingleEffectsFont(font, { urgent: true });
+    return;
+  }
+  if (existing.status === 'loaded' || existing.status === 'error') return;
+  const idx = pendingQueue.findIndex((t) => t.fontId === font.id && t.entry === existing);
+  if (idx > 0) {
+    const [task] = pendingQueue.splice(idx, 1);
+    pendingQueue.unshift(task);
+    drainFontLoadQueue();
+  }
+}
+
+export interface SyncEffectsFontsOptions {
+  /** Font IDs actively referenced by the current project/presets that should be eagerly loaded. */
+  priorityFontIds?: Iterable<string>;
+  /** Cap eager preload count when priorityFontIds is not provided (prevents loading 5,000 unused fonts at startup). */
+  maxEagerLoad?: number;
 }
 
 /**
  * Synchronizes the browser's `document.fonts` FontFaceSet with the current
- * `effectsFontsSnapshot.fonts` from main process.
+ * `effectsFontsSnapshot.fonts` from main process using lazy demand-driven loading (BUG-047).
  */
-export function syncEffectsFontsWithDocument(fonts: ReadonlyArray<EffectsFontItem>): void {
+export function syncEffectsFontsWithDocument(
+  fonts: ReadonlyArray<EffectsFontItem>,
+  options?: SyncEffectsFontsOptions
+): void {
   if (typeof window === 'undefined' || typeof FontFace === 'undefined' || !document?.fonts) {
     return;
   }
@@ -120,8 +223,43 @@ export function syncEffectsFontsWithDocument(fonts: ReadonlyArray<EffectsFontIte
   if (removedAny) {
     notifyFontListeners();
   }
+
+  const prioritySet = options?.priorityFontIds ? new Set(options.priorityFontIds) : null;
+  const maxEager = Math.max(0, options?.maxEagerLoad ?? 12);
+  let eagerCount = 0;
+
   for (const font of fonts) {
-    void loadSingleEffectsFont(font);
+    const existing = registry.get(font.id);
+    const sig = buildFontSignature(font);
+    const isPriority = prioritySet ? prioritySet.has(font.id) : false;
+
+    if (isPriority) {
+      void loadSingleEffectsFont(font, { urgent: true });
+      continue;
+    }
+    if (existing) {
+      // Only refresh already-registered fonts when their on-disk file signature actually changed
+      if (existing.signature !== sig) {
+        void loadSingleEffectsFont(font);
+      }
+      continue;
+    }
+    if (!prioritySet && eagerCount < maxEager) {
+      eagerCount += 1;
+      void loadSingleEffectsFont(font);
+    }
+  }
+}
+
+export function resetEffectsFontLoaderStateForTests(): void {
+  for (const fontId of Array.from(registry.keys())) {
+    removeRegistryEntry(fontId);
+  }
+  pendingQueue.length = 0;
+  activeLoadCount = 0;
+  if (notifyTimer !== null) {
+    clearTimeout(notifyTimer);
+    notifyTimer = null;
   }
 }
 
@@ -139,7 +277,7 @@ export async function ensureFontLoadedForLayer(
   const font = availableFonts.find((f) => f.id === id);
   if (!font) return;
   try {
-    await loadSingleEffectsFont(font);
+    await loadSingleEffectsFont(font, { urgent: true });
     if (typeof document !== 'undefined' && document.fonts?.ready) {
       await document.fonts.ready;
     }

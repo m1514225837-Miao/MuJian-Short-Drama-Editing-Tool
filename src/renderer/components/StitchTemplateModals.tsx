@@ -517,7 +517,7 @@ export const StitchTemplateEditorModal: React.FC<StitchTemplateEditorModalProps>
           </div>
 
           <div style={{ display: 'flex', gap: 7 }}>
-            <button className="dc-btn" onClick={onClose}>
+            <button className="dc-btn" disabled={saving} onClick={onClose}>
               取消
             </button>
             <button

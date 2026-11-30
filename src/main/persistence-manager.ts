@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Library } from '../shared/types';
@@ -158,6 +159,12 @@ export class LibraryPersistenceScheduler {
   private totalWrites = 0;
   private syncEpoch = 0;
   private disposed = false;
+  // Store 64-byte SHA-256 digest instead of pinning a multi-MB formatted JSON copy in V8 heap (BUG-053)
+  private lastCommittedHash: string | null = null;
+
+  private static hashJson(json: string): string {
+    return crypto.createHash('sha256').update(json, 'utf8').digest('hex');
+  }
 
   constructor(options: {
     storageRoot: string;
@@ -182,7 +189,7 @@ export class LibraryPersistenceScheduler {
   }
 
   schedule(): void {
-    if (this.isLocked()) return;
+    if (this.disposed || this.isLocked()) return;
     if (this.debounceMs <= 0) {
       this.writeSyncNow();
       return;
@@ -212,12 +219,35 @@ export class LibraryPersistenceScheduler {
       clearTimeout(this.timer);
       this.timer = null;
     }
-    // Must also flush synchronously if an async write is still in flight (prevents quit data loss)
-    if (!force && !this.dirty && !this.rerunRequested && !this.writeInFlight) return;
+    let currentJson: string | null = null;
+    if (!force && !this.dirty && !this.rerunRequested && !this.writeInFlight) {
+      // Even before first commit, compare against existing library.json on disk so unscheduled in-memory mutations flush on exit (BUG-037)
+      if (this.lastCommittedHash === null) {
+        const libPath = path.join(this.storageRoot, 'library.json');
+        if (!fs.existsSync(libPath)) {
+          return;
+        }
+        try {
+          const onDisk = fs.readFileSync(libPath, 'utf8');
+          this.lastCommittedHash = LibraryPersistenceScheduler.hashJson(onDisk);
+        } catch {
+          return;
+        }
+      }
+      try {
+        currentJson = serializeLibraryForDisk(this.getLibrary());
+      } catch (err) {
+        this.onError?.(err);
+        return;
+      }
+      if (LibraryPersistenceScheduler.hashJson(currentJson) === this.lastCommittedHash) {
+        return;
+      }
+    }
     this.syncEpoch += 1;
     this.dirty = false;
     this.rerunRequested = false;
-    this.writeSyncNow();
+    this.writeSyncNow(currentJson ?? undefined);
   }
 
   async waitForIdle(): Promise<void> {
@@ -249,9 +279,12 @@ export class LibraryPersistenceScheduler {
     this.flushSync(false);
   }
 
-  private writeSyncNow(): void {
+  private writeSyncNow(preSerialized?: string): void {
     try {
-      saveLibraryToDisk(this.getLibrary(), this.storageRoot);
+      const lib = this.getLibrary();
+      const json = preSerialized ?? serializeLibraryForDisk(lib);
+      saveLibraryToDisk(lib, this.storageRoot, json);
+      this.lastCommittedHash = LibraryPersistenceScheduler.hashJson(json);
       this.totalWrites += 1;
     } catch (err) {
       this.onError?.(err);
@@ -280,12 +313,14 @@ export class LibraryPersistenceScheduler {
       this.onError?.(err);
       return;
     }
+    const jsonHash = LibraryPersistenceScheduler.hashJson(json);
 
     const p = saveLibraryJsonToDiskAsync(json, this.storageRoot, {
       shouldCommit: () => this.syncEpoch === capturedEpoch
     })
       .then((committed) => {
         if (committed) {
+          this.lastCommittedHash = jsonHash;
           this.totalWrites += 1;
         }
       })

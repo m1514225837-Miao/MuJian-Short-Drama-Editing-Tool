@@ -16,9 +16,11 @@ import {
   type ExportConcurrencySetting,
   type SecretsAvailability,
   type StorageCacheSummary,
+  type VisionPricingMode,
   type VoiceSettings
 } from '@shared/types';
-import { fileManagerLabel, formatFileSize } from '@shared/theme';
+import { resolveVisionModelPricing } from '@shared/ai-pricing';
+import { fileManagerLabel, formatFileSize, normalizeWheelDeltaY } from '@shared/theme';
 import {
   EXPORT_MODULE_FOLDERS,
   getProjectExportDirPreview,
@@ -77,10 +79,28 @@ export const SettingsModal: React.FC = () => {
   const [loadingCache, setLoadingCache] = useState(false);
   const [clearingCacheMode, setClearingCacheMode] = useState<'all' | 'previews' | null>(null);
   const [cacheNotice, setCacheNotice] = useState('');
+  const [pickingFolder, setPickingFolder] = useState(false);
+  const [inputPriceDraft, setInputPriceDraft] = useState('0.75');
+  const [outputPriceDraft, setOutputPriceDraft] = useState('4.5');
   const openSessionRef = useRef(0);
+  const modelFetchSeqRef = useRef(0);
+  const openAIFetchLoadSeqRef = useRef(0);
+  const magpieFetchLoadSeqRef = useRef(0);
+  const cacheReqSeqRef = useRef(0);
+  const clearCacheSeqRef = useRef(0);
+  const clearingCacheRef = useRef<'all' | 'previews' | null>(null);
+  const backdropRef = useRef<HTMLDivElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const isRendered = Boolean(showSettingsModal && snapshot && voiceSettings && displaySettings);
 
   useEffect(() => {
     openSessionRef.current += 1;
+    modelFetchSeqRef.current += 1;
+    openAIFetchLoadSeqRef.current += 1;
+    magpieFetchLoadSeqRef.current += 1;
+    cacheReqSeqRef.current += 1;
+    clearCacheSeqRef.current += 1;
+    clearingCacheRef.current = null;
     const session = openSessionRef.current;
     if (!showSettingsModal) {
       setVoiceSettings(null);
@@ -91,6 +111,7 @@ export const SettingsModal: React.FC = () => {
       setCacheNotice('');
       setTesting(false);
       setSaving(false);
+      setPickingFolder(false);
       setFetchingOpenAIModels(false);
       setFetchingMagpieModels(false);
       setLoadingCache(false);
@@ -98,8 +119,11 @@ export const SettingsModal: React.FC = () => {
       return;
     }
     if (!snapshot) return;
-    setVoiceSettings(JSON.parse(JSON.stringify(snapshot.voiceSettings)));
+    const clonedVoice = JSON.parse(JSON.stringify(snapshot.voiceSettings)) as VoiceSettings;
+    setVoiceSettings(clonedVoice);
     setDisplaySettings(JSON.parse(JSON.stringify(snapshot.displaySettings)));
+    setInputPriceDraft(String(clonedVoice.customVisionPricing?.inputPerMillionUSD ?? 0.75));
+    setOutputPriceDraft(String(clonedVoice.customVisionPricing?.outputPerMillionUSD ?? 4.5));
     setOpenAIModels([]);
     setMagpieModels([]);
     setModelNotice('');
@@ -110,6 +134,7 @@ export const SettingsModal: React.FC = () => {
     setOpenAIKey('');
     setMagpieKey('');
     setBailianKey('');
+    setPickingFolder(false);
     void window.dramacut
       .getSecretsAvailability()
       .then((res) => {
@@ -122,18 +147,25 @@ export const SettingsModal: React.FC = () => {
 
   useEffect(() => {
     if (!showSettingsModal || activeTab !== 'storage') return;
+    if (clearingCacheRef.current !== null) return;
     let cancelled = false;
+    const session = openSessionRef.current;
+    const reqSeq = ++cacheReqSeqRef.current;
     setLoadingCache(true);
     void window.dramacut
       .getStorageCacheSummary()
       .then((summary) => {
-        if (!cancelled) setCacheSummary(summary);
+        if (!cancelled && openSessionRef.current === session && cacheReqSeqRef.current === reqSeq) {
+          setCacheSummary(summary);
+        }
       })
       .catch(() => {
         // non-fatal cache stats failure
       })
       .finally(() => {
-        if (!cancelled) setLoadingCache(false);
+        if (openSessionRef.current === session && cacheReqSeqRef.current === reqSeq) {
+          setLoadingCache(false);
+        }
       });
     return () => {
       cancelled = true;
@@ -143,26 +175,36 @@ export const SettingsModal: React.FC = () => {
   useEffect(() => {
     if (!showSettingsModal) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.code === 'Escape') {
+      if (useStudioStore.getState().snapshot?.issue) return;
+      if (e.code === 'Escape' && !saving) {
         e.preventDefault();
         closeSettings();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [showSettingsModal, closeSettings]);
+  }, [showSettingsModal, saving, closeSettings]);
 
   useEffect(() => {
     if (!showSettingsModal || activeTab !== 'ai' || !voiceSettings || voiceSettings.vision !== 'Magpie') {
       return;
     }
     let cancelled = false;
+    const session = openSessionRef.current;
+    const reqSeq = ++modelFetchSeqRef.current;
     const baseURL = voiceSettings.magpie.baseURL;
     const mode = voiceSettings.magpie.mode;
     void window.dramacut
       .fetchMagpieModels(baseURL, mode, magpieKey)
       .then((list) => {
-        if (cancelled || list.length === 0) return;
+        if (
+          cancelled ||
+          openSessionRef.current !== session ||
+          modelFetchSeqRef.current !== reqSeq ||
+          list.length === 0
+        ) {
+          return;
+        }
         setMagpieModels(list);
         setVoiceSettings((prev) => {
           if (!prev || prev.vision !== 'Magpie') return prev;
@@ -186,27 +228,104 @@ export const SettingsModal: React.FC = () => {
     };
   }, [showSettingsModal, activeTab, voiceSettings?.vision]);
 
-  if (!showSettingsModal || !snapshot || !voiceSettings || !displaySettings) return null;
+  useEffect(() => {
+    if (!isRendered) return;
+    if (bodyRef.current) {
+      bodyRef.current.scrollTop = 0;
+    }
+  }, [isRendered, activeTab]);
+
+  useEffect(() => {
+    if (!isRendered) return;
+    const backdrop = backdropRef.current;
+    if (!backdrop) return;
+
+    let fractionalCarry = 0;
+    let lastDeltaSign = 0;
+    let lastScrollTop = bodyRef.current?.scrollTop ?? 0;
+
+    const onWheel = (e: WheelEvent) => {
+      const body = bodyRef.current;
+      if (!body) return;
+      if (e.ctrlKey || e.metaKey) return;
+      if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+
+      const rawTarget = e.target as Node | null;
+      const target =
+        rawTarget instanceof HTMLElement ? rawTarget : rawTarget?.parentElement ?? null;
+      if (target && body.contains(target)) {
+        let cur: HTMLElement | null = target;
+        while (cur && cur !== body) {
+          if (cur.scrollHeight > cur.clientHeight + 1) {
+            const overflowY = window.getComputedStyle(cur).overflowY;
+            if (overflowY === 'auto' || overflowY === 'scroll') return;
+          }
+          cur = cur.parentElement;
+        }
+      }
+
+      const maxScroll = Math.max(0, body.scrollHeight - body.clientHeight);
+      if (maxScroll <= 1) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+
+      const dy = normalizeWheelDeltaY(e.deltaY, e.deltaMode, body.clientHeight);
+      if (dy === 0) return;
+
+      e.preventDefault();
+      e.stopPropagation();
+
+      const curTop = body.scrollTop;
+      const curSign = Math.sign(dy);
+      if (Math.abs(curTop - lastScrollTop) > 1.5 || (lastDeltaSign !== 0 && curSign !== lastDeltaSign)) {
+        fractionalCarry = 0;
+      }
+      lastDeltaSign = curSign;
+
+      const desired = Math.max(0, Math.min(maxScroll, curTop + dy + fractionalCarry));
+      body.scrollTop = desired;
+      const actual = body.scrollTop;
+      if (desired <= 0 || desired >= maxScroll) {
+        fractionalCarry = 0;
+      } else {
+        fractionalCarry = desired - actual;
+      }
+      lastScrollTop = actual;
+    };
+
+    backdrop.addEventListener('wheel', onWheel, { passive: false });
+    return () => backdrop.removeEventListener('wheel', onWheel);
+  }, [isRendered]);
+
+  if (!isRendered || !snapshot || !voiceSettings || !displaySettings) return null;
 
   const fmLabel = fileManagerLabel(snapshot.platform);
 
   const refreshCacheSummary = async () => {
     const session = openSessionRef.current;
+    const reqSeq = ++cacheReqSeqRef.current;
     setLoadingCache(true);
     try {
       const summary = await window.dramacut.getStorageCacheSummary();
-      if (openSessionRef.current !== session) return;
+      if (openSessionRef.current !== session || cacheReqSeqRef.current !== reqSeq) return;
       setCacheSummary(summary);
     } catch (err) {
-      if (openSessionRef.current !== session) return;
+      if (openSessionRef.current !== session || cacheReqSeqRef.current !== reqSeq) return;
       setErrorMsg(formatIPCError(err));
     } finally {
-      if (openSessionRef.current === session) setLoadingCache(false);
+      if (openSessionRef.current === session && cacheReqSeqRef.current === reqSeq) setLoadingCache(false);
     }
   };
 
   const handleClearCache = async (mode: 'all' | 'previews') => {
+    if (clearingCacheMode !== null || clearingCacheRef.current !== null) return;
     const session = openSessionRef.current;
+    const clearSeq = ++clearCacheSeqRef.current;
+    // Invalidate any pending read summary request so stale summary cannot overwrite cleared result (BUG-033)
+    cacheReqSeqRef.current += 1;
+    clearingCacheRef.current = mode;
     setClearingCacheMode(mode);
     setCacheNotice('');
     setErrorMsg('');
@@ -216,7 +335,7 @@ export const SettingsModal: React.FC = () => {
       if (mode === 'all') {
         clearRendererMediaCaches();
       }
-      if (openSessionRef.current !== session) return;
+      if (openSessionRef.current !== session || clearCacheSeqRef.current !== clearSeq) return;
       setCacheSummary(res.summary);
       if (res.deletedFiles > 0) {
         const skippedHint = res.skippedFiles > 0 ? `，另有 ${res.skippedFiles} 个占用中已跳过` : '';
@@ -227,22 +346,52 @@ export const SettingsModal: React.FC = () => {
         setCacheNotice(mode === 'previews' ? '当前没有可清理的临时预览视频' : '当前没有可清理的缓存文件');
       }
     } catch (err) {
-      if (openSessionRef.current !== session) return;
+      if (openSessionRef.current !== session || clearCacheSeqRef.current !== clearSeq) return;
       setErrorMsg(formatIPCError(err));
     } finally {
-      if (openSessionRef.current === session) setClearingCacheMode(null);
+      if (openSessionRef.current === session && clearCacheSeqRef.current === clearSeq) {
+        clearingCacheRef.current = null;
+        setClearingCacheMode(null);
+      }
     }
   };
 
   const handleSave = async () => {
     if (saving) return;
     const session = openSessionRef.current;
+    // Validate custom vision pricing drafts before mutating any state (BUG-015)
+    let nextVoiceSettings = voiceSettings;
+    if (voiceSettings.customVisionPricing?.mode === 'custom') {
+      const parsedIn = inputPriceDraft.trim() === '' ? NaN : Number(inputPriceDraft);
+      const parsedOut = outputPriceDraft.trim() === '' ? NaN : Number(outputPriceDraft);
+      if (
+        !Number.isFinite(parsedIn) ||
+        parsedIn < 0 ||
+        parsedIn > 10000 ||
+        !Number.isFinite(parsedOut) ||
+        parsedOut < 0 ||
+        parsedOut > 10000
+      ) {
+        setErrorMsg('自定义单价须填写 0 – 10000 之间的有效数字');
+        return;
+      }
+      nextVoiceSettings = {
+        ...voiceSettings,
+        customVisionPricing: {
+          ...voiceSettings.customVisionPricing,
+          inputPerMillionUSD: Number(parsedIn.toFixed(6)),
+          outputPerMillionUSD: Number(parsedOut.toFixed(6))
+        }
+      };
+      setVoiceSettings(nextVoiceSettings);
+    }
+
     setSaving(true);
     setErrorMsg('');
     try {
       if (isApiOnly) {
         const apiSnap = await window.dramacut.saveAPISettings({
-          settings: voiceSettings,
+          settings: nextVoiceSettings,
           groqKey,
           openAIKey,
           magpieKey,
@@ -253,26 +402,27 @@ export const SettingsModal: React.FC = () => {
         return;
       }
 
-      const displayDirty =
-        JSON.stringify(displaySettings) !== JSON.stringify(snapshot.displaySettings);
-      if (activeTab !== 'ai' || displayDirty) {
-        const dispSnap = await window.dramacut.updateDisplaySettings(displaySettings);
-        useStudioStore.getState().setSnapshot(dispSnap);
-      }
-
       const aiDirty =
-        JSON.stringify(voiceSettings) !== JSON.stringify(snapshot.voiceSettings) ||
+        JSON.stringify(nextVoiceSettings) !== JSON.stringify(snapshot.voiceSettings) ||
         Boolean(groqKey.trim() || openAIKey.trim() || magpieKey.trim() || bailianKey.trim());
 
+      // Validate and save AI settings FIRST so a validation failure never partially commits display settings (BUG-033)
       if (activeTab === 'ai' || aiDirty) {
         const apiSnap = await window.dramacut.saveAPISettings({
-          settings: voiceSettings,
+          settings: nextVoiceSettings,
           groqKey,
           openAIKey,
           magpieKey,
           bailianKey
         });
         useStudioStore.getState().setSnapshot(apiSnap);
+      }
+
+      const displayDirty =
+        JSON.stringify(displaySettings) !== JSON.stringify(snapshot.displaySettings);
+      if (activeTab !== 'ai' || displayDirty) {
+        const dispSnap = await window.dramacut.updateDisplaySettings(displaySettings);
+        useStudioStore.getState().setSnapshot(dispSnap);
       }
       if (openSessionRef.current === session) closeSettings();
     } catch (err) {
@@ -314,7 +464,14 @@ export const SettingsModal: React.FC = () => {
   const selectedBailianSaved = secrets.bailianRegions.includes(voiceSettings.workspace.region);
 
   return (
-    <div className="dc-modal-backdrop" onClick={closeSettings}>
+    <div
+      ref={backdropRef}
+      className="dc-modal-backdrop"
+      style={{ zIndex: 1100 }}
+      onClick={() => {
+        if (!saving) closeSettings();
+      }}
+    >
       <div
         className="dc-modal"
         onClick={(e) => e.stopPropagation()}
@@ -323,6 +480,7 @@ export const SettingsModal: React.FC = () => {
         {/* Header + Optional Tabs */}
         <div
           style={{
+            flexShrink: 0,
             padding: '10px 16px',
             borderBottom: '1px solid var(--border)',
             display: 'flex',
@@ -343,6 +501,7 @@ export const SettingsModal: React.FC = () => {
                 ).map(([tab, label]) => (
                   <button
                     key={tab}
+                    disabled={saving}
                     className={`dc-btn dc-btn-xs ${activeTab === tab ? 'dc-btn-primary' : ''}`}
                     onClick={() => openSettings(tab, 'center')}
                   >
@@ -352,7 +511,7 @@ export const SettingsModal: React.FC = () => {
               </div>
             )}
           </div>
-          <button onClick={closeSettings} style={{ color: 'var(--text-secondary)' }}>
+          <button disabled={saving} onClick={closeSettings} style={{ color: 'var(--text-secondary)' }}>
             <X size={16} />
           </button>
         </div>
@@ -360,6 +519,7 @@ export const SettingsModal: React.FC = () => {
         {errorMsg && (
           <div
             style={{
+              flexShrink: 0,
               margin: '10px 16px 0',
               padding: '8px 10px',
               borderRadius: 7,
@@ -375,7 +535,19 @@ export const SettingsModal: React.FC = () => {
         )}
 
         {/* Tab Body */}
-        <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 16, display: 'flex', flexDirection: 'column', gap: 14 }}>
+        <div
+          ref={bodyRef}
+          tabIndex={-1}
+          style={{
+            flex: 1,
+            minHeight: 0,
+            overflowY: 'auto',
+            overscrollBehavior: 'contain',
+            padding: 16,
+            outline: 'none'
+          }}
+        >
+          <div style={{ display: 'flex', flexDirection: 'column', gap: activeTab === 'ai' ? 14 : 12 }}>
           {activeTab === 'ai' && (
             <>
               {/* Voice Provider Section */}
@@ -431,15 +603,16 @@ export const SettingsModal: React.FC = () => {
                         <select
                           className="dc-select"
                           value={voiceSettings.workspace.region}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            setBailianKey('');
                             setVoiceSettings({
                               ...voiceSettings,
                               workspace: {
                                 ...voiceSettings.workspace,
                                 region: e.target.value as BailianRegion
                               }
-                            })
-                          }
+                            });
+                          }}
                         >
                           <option value="cn-beijing">中国内地（北京）</option>
                           <option value="ap-southeast-1">国际站（新加坡）</option>
@@ -544,6 +717,7 @@ export const SettingsModal: React.FC = () => {
                             ) : (
                               <button
                                 className="dc-btn dc-btn-xs dc-btn-primary"
+                                disabled={Boolean(snapshot.whisperDownload)}
                                 onClick={() => void runStudioAction(() => window.dramacut.startWhisperDownload(m.id))}
                               >
                                 <Download size={11} />
@@ -583,8 +757,11 @@ export const SettingsModal: React.FC = () => {
                       />
                       <button
                         className="dc-btn dc-btn-xs"
+                        disabled={pickingFolder}
                         onClick={async () => {
+                          if (pickingFolder) return;
                           const session = openSessionRef.current;
+                          setPickingFolder(true);
                           try {
                             const paths = await window.dramacut.pickFilesOrFolders({
                               title: '选择 Whisper GGML 模型 (.bin)',
@@ -606,6 +783,8 @@ export const SettingsModal: React.FC = () => {
                             if (openSessionRef.current === session) {
                               setErrorMsg(formatIPCError(err));
                             }
+                          } finally {
+                            if (openSessionRef.current === session) setPickingFolder(false);
                           }
                         }}
                       >
@@ -666,12 +845,13 @@ export const SettingsModal: React.FC = () => {
                         <input
                           className="dc-input"
                           value={voiceSettings.openAI.model}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            modelFetchSeqRef.current += 1;
                             setVoiceSettings({
                               ...voiceSettings,
                               openAI: { ...voiceSettings.openAI, model: e.target.value }
-                            })
-                          }
+                            });
+                          }}
                         />
                       </label>
                       <button
@@ -679,6 +859,8 @@ export const SettingsModal: React.FC = () => {
                         disabled={fetchingOpenAIModels}
                         onClick={async () => {
                           const session = openSessionRef.current;
+                          const reqSeq = ++modelFetchSeqRef.current;
+                          const loadSeq = ++openAIFetchLoadSeqRef.current;
                           setErrorMsg('');
                           setModelNotice('');
                           setFetchingOpenAIModels(true);
@@ -687,7 +869,7 @@ export const SettingsModal: React.FC = () => {
                               voiceSettings.openAI.baseURL,
                               openAIKey
                             );
-                            if (openSessionRef.current !== session) return;
+                            if (openSessionRef.current !== session || modelFetchSeqRef.current !== reqSeq) return;
                             setOpenAIModels(list);
                             const prevModel = voiceSettings.openAI.model.trim();
                             const nextModel = pickPulledModel(list, prevModel);
@@ -700,11 +882,12 @@ export const SettingsModal: React.FC = () => {
                               setModelNotice(`已拉取 ${list.length} 个模型`);
                             }
                           } catch (err) {
-                            if (openSessionRef.current === session) {
+                            if (openSessionRef.current === session && modelFetchSeqRef.current === reqSeq) {
                               setErrorMsg(formatIPCError(err));
                             }
                           } finally {
-                            if (openSessionRef.current === session) {
+                            // Always release spinner using independent loadSeq so typing mid-fetch never locks the button (BUG-033)
+                            if (openSessionRef.current === session && openAIFetchLoadSeqRef.current === loadSeq) {
                               setFetchingOpenAIModels(false);
                             }
                           }
@@ -798,7 +981,10 @@ export const SettingsModal: React.FC = () => {
                             const session = openSessionRef.current;
                             try {
                               const next = await window.dramacut.clearMagpieKey();
-                              if (openSessionRef.current === session) setSecrets(next);
+                              if (openSessionRef.current === session) {
+                                setSecrets(next);
+                                setMagpieKey('');
+                              }
                             } catch (err) {
                               if (openSessionRef.current === session) {
                                 setErrorMsg(formatIPCError(err));
@@ -819,6 +1005,7 @@ export const SettingsModal: React.FC = () => {
                           placeholder="例如 group/auto-gpt-6-1-sol，点击右侧「拉取模型」选择"
                           value={voiceSettings.magpie.model}
                           onChange={(e) => {
+                            modelFetchSeqRef.current += 1;
                             setModelNotice('');
                             setVoiceSettings({
                               ...voiceSettings,
@@ -832,6 +1019,8 @@ export const SettingsModal: React.FC = () => {
                         disabled={fetchingMagpieModels}
                         onClick={async () => {
                           const session = openSessionRef.current;
+                          const reqSeq = ++modelFetchSeqRef.current;
+                          const loadSeq = ++magpieFetchLoadSeqRef.current;
                           setErrorMsg('');
                           setModelNotice('');
                           setFetchingMagpieModels(true);
@@ -841,7 +1030,7 @@ export const SettingsModal: React.FC = () => {
                               voiceSettings.magpie.mode,
                               magpieKey
                             );
-                            if (openSessionRef.current !== session) return;
+                            if (openSessionRef.current !== session || modelFetchSeqRef.current !== reqSeq) return;
                             setMagpieModels(list);
                             const prevModel = voiceSettings.magpie.model.trim();
                             const nextModel = pickPulledModel(list, prevModel);
@@ -854,11 +1043,12 @@ export const SettingsModal: React.FC = () => {
                               setModelNotice(`已拉取 ${list.length} 个模型`);
                             }
                           } catch (err) {
-                            if (openSessionRef.current === session) {
+                            if (openSessionRef.current === session && modelFetchSeqRef.current === reqSeq) {
                               setErrorMsg(formatIPCError(err));
                             }
                           } finally {
-                            if (openSessionRef.current === session) {
+                            // Always release spinner using independent loadSeq so typing mid-fetch never locks the button (BUG-033)
+                            if (openSessionRef.current === session && magpieFetchLoadSeqRef.current === loadSeq) {
                               setFetchingMagpieModels(false);
                             }
                           }
@@ -912,15 +1102,16 @@ export const SettingsModal: React.FC = () => {
                         <select
                           className="dc-select"
                           value={voiceSettings.workspace.region}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            setBailianKey('');
                             setVoiceSettings({
                               ...voiceSettings,
                               workspace: {
                                 ...voiceSettings.workspace,
                                 region: e.target.value as BailianRegion
                               }
-                            })
-                          }
+                            });
+                          }}
                         >
                           <option value="cn-beijing">中国内地（北京）</option>
                           <option value="ap-southeast-1">国际站（新加坡）</option>
@@ -966,6 +1157,178 @@ export const SettingsModal: React.FC = () => {
                     </label>
                   </>
                 )}
+
+                {/* Vision Model Cost Pricing Override (for accurate estimation & billing stats) */}
+                {(() => {
+                  const activeModel =
+                    voiceSettings.vision === '阿里云百炼'
+                      ? voiceSettings.workspace.visualModel || 'qwen3-vl-plus'
+                      : voiceSettings.vision === 'Magpie'
+                        ? voiceSettings.magpie.model || ''
+                        : voiceSettings.openAI.model || 'gpt-5.4-mini';
+                  const curPricing = voiceSettings.customVisionPricing ?? {
+                    mode: 'auto' as VisionPricingMode,
+                    inputPerMillionUSD: 0.75,
+                    outputPerMillionUSD: 4.5
+                  };
+                  const autoRef = resolveVisionModelPricing({
+                    provider: voiceSettings.vision,
+                    model: activeModel,
+                    bailianRegion: voiceSettings.workspace.region,
+                    customPricing: null
+                  });
+                  return (
+                    <div
+                      style={{
+                        marginTop: 2,
+                        paddingTop: 10,
+                        borderTop: '1px dashed var(--border)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 6
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                        <span style={{ fontSize: 11.5, fontWeight: 600 }}>成本单价口径（用于预计成本与花费统计）</span>
+                        <div style={{ display: 'inline-flex', gap: 4 }}>
+                          {(
+                            [
+                              ['auto', '自动匹配参考价'],
+                              ['custom', '自定义单价'],
+                              ['free', '订阅/免费 ($0)']
+                            ] as const
+                          ).map(([mode, label]) => (
+                            <button
+                              key={mode}
+                              type="button"
+                              className={`dc-btn dc-btn-xs ${curPricing.mode === mode ? 'dc-btn-primary' : ''}`}
+                              onClick={() => {
+                                const nextIn =
+                                  mode === 'custom' && curPricing.mode !== 'custom'
+                                    ? Number(autoRef.inputPerMillion.toFixed(3))
+                                    : curPricing.inputPerMillionUSD;
+                                const nextOut =
+                                  mode === 'custom' && curPricing.mode !== 'custom'
+                                    ? Number(autoRef.outputPerMillion.toFixed(3))
+                                    : curPricing.outputPerMillionUSD;
+                                if (mode === 'custom') {
+                                  setInputPriceDraft(String(nextIn));
+                                  setOutputPriceDraft(String(nextOut));
+                                }
+                                setVoiceSettings({
+                                  ...voiceSettings,
+                                  customVisionPricing: {
+                                    ...curPricing,
+                                    mode,
+                                    inputPerMillionUSD: nextIn,
+                                    outputPerMillionUSD: nextOut
+                                  }
+                                });
+                              }}
+                            >
+                              {label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {curPricing.mode === 'auto' && (
+                        <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                          {autoRef.source === 'catalog'
+                            ? `已自动匹配「${autoRef.matchedLabel}」：输入 $${autoRef.inputPerMillion.toFixed(3)} / 输出 $${autoRef.outputPerMillion.toFixed(3)}（每百万 tokens）`
+                            : `未收录模型「${activeModel || '未填'}」，暂按参考价 输入 $${autoRef.inputPerMillion.toFixed(2)} / 输出 $${autoRef.outputPerMillion.toFixed(2)}（每百万 tokens）估算，可切换「自定义单价」校准`}
+                        </div>
+                      )}
+
+                      {curPricing.mode === 'free' && (
+                        <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                          适用于订阅制或本地免费网关：视觉分析、编导与翻译预估和统计将按 $0.000 计算。
+                        </div>
+                      )}
+
+                      {curPricing.mode === 'custom' && (
+                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                          <label style={{ fontSize: 11, display: 'flex', flexDirection: 'column', gap: 3 }}>
+                            <span>输入单价（$ / 1M tokens）</span>
+                            <input
+                              type="text"
+                              inputMode="decimal"
+                              className="dc-input mono"
+                              value={inputPriceDraft}
+                              onChange={(e) => {
+                                const raw = e.target.value;
+                                setInputPriceDraft(raw);
+                                const parsed = raw.trim() === '' ? NaN : Number(raw);
+                                if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 10000) {
+                                  setVoiceSettings({
+                                    ...voiceSettings,
+                                    customVisionPricing: {
+                                      ...curPricing,
+                                      inputPerMillionUSD: parsed
+                                    }
+                                  });
+                                }
+                              }}
+                              onBlur={() => {
+                                const parsed = inputPriceDraft.trim() === '' ? NaN : Number(inputPriceDraft);
+                                const safe =
+                                  Number.isFinite(parsed) && parsed >= 0
+                                    ? Math.min(10000, parsed)
+                                    : curPricing.inputPerMillionUSD;
+                                setInputPriceDraft(String(safe));
+                                setVoiceSettings({
+                                  ...voiceSettings,
+                                  customVisionPricing: {
+                                    ...curPricing,
+                                    inputPerMillionUSD: safe
+                                  }
+                                });
+                              }}
+                            />
+                          </label>
+                          <label style={{ fontSize: 11, display: 'flex', flexDirection: 'column', gap: 3 }}>
+                            <span>输出单价（$ / 1M tokens）</span>
+                            <input
+                              type="text"
+                              inputMode="decimal"
+                              className="dc-input mono"
+                              value={outputPriceDraft}
+                              onChange={(e) => {
+                                const raw = e.target.value;
+                                setOutputPriceDraft(raw);
+                                const parsed = raw.trim() === '' ? NaN : Number(raw);
+                                if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 10000) {
+                                  setVoiceSettings({
+                                    ...voiceSettings,
+                                    customVisionPricing: {
+                                      ...curPricing,
+                                      outputPerMillionUSD: parsed
+                                    }
+                                  });
+                                }
+                              }}
+                              onBlur={() => {
+                                const parsed = outputPriceDraft.trim() === '' ? NaN : Number(outputPriceDraft);
+                                const safe =
+                                  Number.isFinite(parsed) && parsed >= 0
+                                    ? Math.min(10000, parsed)
+                                    : curPricing.outputPerMillionUSD;
+                                setOutputPriceDraft(String(safe));
+                                setVoiceSettings({
+                                  ...voiceSettings,
+                                  customVisionPricing: {
+                                    ...curPricing,
+                                    outputPerMillionUSD: safe
+                                  }
+                                });
+                              }}
+                            />
+                          </label>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
 
               {testReport && (
@@ -1026,14 +1389,23 @@ export const SettingsModal: React.FC = () => {
                 <div style={{ display: 'flex', gap: 6 }}>
                   <button
                     className="dc-btn dc-btn-xs"
+                    disabled={pickingFolder || saving}
                     onClick={async () => {
-                      const snap = await runStudioAction(() => window.dramacut.selectExportFolder());
-                      if (snap) {
-                        setDisplaySettings((prev) =>
-                          prev
-                            ? { ...prev, exportFolderPath: snap.displaySettings.exportFolderPath }
-                            : JSON.parse(JSON.stringify(snap.displaySettings))
-                        );
+                      if (pickingFolder) return;
+                      const session = openSessionRef.current;
+                      setPickingFolder(true);
+                      try {
+                        const snap = await runStudioAction(() => window.dramacut.selectExportFolder());
+                        if (openSessionRef.current !== session) return;
+                        if (snap) {
+                          setDisplaySettings((prev) =>
+                            prev
+                              ? { ...prev, exportFolderPath: snap.displaySettings.exportFolderPath }
+                              : JSON.parse(JSON.stringify(snap.displaySettings))
+                          );
+                        }
+                      } finally {
+                        if (openSessionRef.current === session) setPickingFolder(false);
                       }
                     }}
                   >
@@ -1106,14 +1478,23 @@ export const SettingsModal: React.FC = () => {
                 <div style={{ display: 'flex', gap: 6 }}>
                   <button
                     className="dc-btn dc-btn-xs"
+                    disabled={pickingFolder || saving}
                     onClick={async () => {
-                      const snap = await runStudioAction(() => window.dramacut.selectMediaLibraryFolder());
-                      if (snap) {
-                        setDisplaySettings((prev) =>
-                          prev
-                            ? { ...prev, mediaLibraryFolderPath: snap.displaySettings.mediaLibraryFolderPath }
-                            : JSON.parse(JSON.stringify(snap.displaySettings))
-                        );
+                      if (pickingFolder) return;
+                      const session = openSessionRef.current;
+                      setPickingFolder(true);
+                      try {
+                        const snap = await runStudioAction(() => window.dramacut.selectMediaLibraryFolder());
+                        if (openSessionRef.current !== session) return;
+                        if (snap) {
+                          setDisplaySettings((prev) =>
+                            prev
+                              ? { ...prev, mediaLibraryFolderPath: snap.displaySettings.mediaLibraryFolderPath }
+                              : JSON.parse(JSON.stringify(snap.displaySettings))
+                          );
+                        }
+                      } finally {
+                        if (openSessionRef.current === session) setPickingFolder(false);
                       }
                     }}
                   >
@@ -1398,11 +1779,13 @@ export const SettingsModal: React.FC = () => {
               </div>
             </div>
           )}
+          </div>
         </div>
 
         {/* Footer */}
         <div
           style={{
+            flexShrink: 0,
             padding: '10px 16px',
             borderTop: '1px solid var(--border)',
             display: 'flex',
@@ -1420,7 +1803,7 @@ export const SettingsModal: React.FC = () => {
           )}
 
           <div style={{ display: 'flex', gap: 8 }}>
-            <button className="dc-btn" onClick={closeSettings}>取消</button>
+            <button className="dc-btn" disabled={saving} onClick={closeSettings}>取消</button>
             <button className="dc-btn dc-btn-primary" disabled={saving} onClick={() => void handleSave()}>
               保存并应用
             </button>

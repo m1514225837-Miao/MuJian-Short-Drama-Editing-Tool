@@ -40,9 +40,34 @@ import { formatFileSize } from '@shared/theme';
 import { formatIPCError, runStudioAction, useStudioStore } from '../store/useStudioStore';
 import {
   getEffectsFontLoadStatus,
+  prioritizeEffectsFontLoad,
   subscribeEffectsFontsLoaded
 } from '../utils/effectsFontLoader';
 import { ImeTextarea } from './ImeFields';
+
+/** Relative sRGB luminance (0..1) used to keep custom text-style chips readable on both Light & Dark themes (BUG-073). */
+function getHexLuminance(hex: string | undefined): number {
+  const clean = (hex ?? '').trim().replace(/^#/, '');
+  let r = 255;
+  let g = 255;
+  let b = 255;
+  if (/^[0-9a-f]{3}$/i.test(clean)) {
+    r = parseInt(clean[0] + clean[0], 16);
+    g = parseInt(clean[1] + clean[1], 16);
+    b = parseInt(clean[2] + clean[2], 16);
+  } else if (/^[0-9a-f]{6}$/i.test(clean)) {
+    r = parseInt(clean.slice(0, 2), 16);
+    g = parseInt(clean.slice(2, 4), 16);
+    b = parseInt(clean.slice(4, 6), 16);
+  } else {
+    return 0.5;
+  }
+  const lin = (c: number) => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+}
 
 // ============================================================================
 // 1. Custom Font Picker Dropdown (with live glyph rendering)
@@ -105,6 +130,19 @@ export const EffectsFontPicker: React.FC<EffectsFontPickerProps> = ({
         f.fileName.toLowerCase().includes(q)
     );
   }, [fonts, query]);
+
+  // Lazy-load the active font and first visible batch in the picker dropdown on demand (BUG-047)
+  useEffect(() => {
+    if (activeFont) prioritizeEffectsFontLoad(activeFont);
+  }, [activeFont]);
+
+  useEffect(() => {
+    if (!open) return;
+    const limit = Math.min(filteredFonts.length, 24);
+    for (let i = 0; i < limit; i += 1) {
+      prioritizeEffectsFontLoad(filteredFonts[i]);
+    }
+  }, [open, filteredFonts]);
 
   const missingDisplayName =
     (valueFontLabel || '').trim() ||
@@ -260,7 +298,10 @@ export const EffectsFontPicker: React.FC<EffectsFontPickerProps> = ({
                 <button
                   key={f.id}
                   type="button"
+                  onMouseEnter={() => prioritizeEffectsFontLoad(f)}
+                  onFocus={() => prioritizeEffectsFontLoad(f)}
                   onClick={() => {
+                    prioritizeEffectsFontLoad(f);
                     onSelect(f.id, f.displayName);
                     setOpen(false);
                   }}
@@ -353,6 +394,7 @@ export interface EffectsTextInspectorPanelProps {
   customStylePresets: EffectsTextStylePreset[];
   onPatch: (patch: EffectsLayerOverride) => void;
   onOpenFontManager: () => void;
+  isWide?: boolean;
 }
 
 export const EffectsTextInspectorPanel: React.FC<EffectsTextInspectorPanelProps> = ({
@@ -360,9 +402,11 @@ export const EffectsTextInspectorPanel: React.FC<EffectsTextInspectorPanelProps>
   fonts,
   customStylePresets,
   onPatch,
-  onOpenFontManager
+  onOpenFontManager,
+  isWide = false
 }) => {
   const [savingPreset, setSavingPreset] = useState(false);
+  const [presetSubmitting, setPresetSubmitting] = useState(false);
   const [presetName, setPresetName] = useState('');
   const [showAdvancedLayout, setShowAdvancedLayout] = useState(false);
 
@@ -399,26 +443,32 @@ export const EffectsTextInspectorPanel: React.FC<EffectsTextInspectorPanelProps>
   const fadeOut = Number(layer.fadeOutDuration ?? 0);
 
   const handleSaveStylePreset = async () => {
+    if (presetSubmitting) return;
     const clean = presetName.trim();
     if (!clean) return;
-    const spec = extractTextStyleSpecFromLayer(layer);
-    const snap = await runStudioAction(() =>
-      window.dramacut.saveEffectsTextStylePreset(clean, spec)
-    );
-    if (snap) {
-      setPresetName('');
-      setSavingPreset(false);
+    setPresetSubmitting(true);
+    try {
+      const spec = extractTextStyleSpecFromLayer(layer);
+      const snap = await runStudioAction(() =>
+        window.dramacut.saveEffectsTextStylePreset(clean, spec)
+      );
+      if (snap && !snap.issue) {
+        setPresetName('');
+        setSavingPreset(false);
+      }
+    } finally {
+      setPresetSubmitting(false);
     }
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 9, minWidth: 0 }}>
       {/* Missing Font Warning Banner */}
       {fontMissing && (
         <div
           style={{
             padding: 8,
-            borderRadius: 7,
+            borderRadius: 8,
             background: 'color-mix(in srgb, var(--warning) 14%, var(--card))',
             border: '1px solid var(--warning)',
             display: 'flex',
@@ -452,7 +502,17 @@ export const EffectsTextInspectorPanel: React.FC<EffectsTextInspectorPanelProps>
         </div>
       )}
 
-      {/* 1. Text Content & Font Selector */}
+      <div
+        style={{
+          display: 'grid',
+          gridTemplateColumns: isWide ? '1fr 1fr' : '1fr',
+          gap: 9,
+          alignItems: 'start',
+          minWidth: 0
+        }}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 9, minWidth: 0 }}>
+          {/* 1. Text Content & Font Selector */}
       <div
         style={{
           padding: 8,
@@ -472,6 +532,7 @@ export const EffectsTextInspectorPanel: React.FC<EffectsTextInspectorPanelProps>
         <ImeTextarea
           className="dc-input"
           resetKey={layer.id}
+          maxLength={4000}
           rows={3}
           placeholder="输入标题文案或免责声明…"
           value={layer.text ?? ''}
@@ -615,22 +676,26 @@ export const EffectsTextInspectorPanel: React.FC<EffectsTextInspectorPanelProps>
             <input
               className="dc-input"
               autoFocus
+              maxLength={80}
+              disabled={presetSubmitting}
               placeholder="样式名，如：美区爆款黄字"
               value={presetName}
               onChange={(e) => setPresetName(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.nativeEvent.isComposing) void handleSaveStylePreset();
-                if (e.key === 'Escape') setSavingPreset(false);
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing && !presetSubmitting) {
+                  void handleSaveStylePreset();
+                }
+                if (e.key === 'Escape' && !presetSubmitting) setSavingPreset(false);
               }}
               style={{ flex: 1, padding: '3px 7px', fontSize: 11 }}
             />
             <button
               type="button"
               className="dc-btn dc-btn-xs dc-btn-primary"
-              disabled={!presetName.trim()}
+              disabled={!presetName.trim() || presetSubmitting}
               onClick={() => void handleSaveStylePreset()}
             >
-              保存
+              {presetSubmitting ? '保存中…' : '保存'}
             </button>
           </div>
         )}
@@ -651,7 +716,7 @@ export const EffectsTextInspectorPanel: React.FC<EffectsTextInspectorPanelProps>
                   fontSize: 11,
                   fontWeight: s.fontBold ? 700 : 500,
                   border: '1px solid var(--border)',
-                  background: s.bgEnabled ? s.bgColor : 'var(--surface)',
+                  background: s.bgEnabled ? s.bgColor : 'var(--stage-bg)',
                   color: s.textColor,
                   textShadow: s.strokeEnabled
                     ? `0 0 2px ${s.strokeColor}, 1px 1px 0 ${s.strokeColor}, -1px -1px 0 ${s.strokeColor}`
@@ -674,6 +739,17 @@ export const EffectsTextInspectorPanel: React.FC<EffectsTextInspectorPanelProps>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
               {customStylePresets.map((preset) => {
                 const s = preset.style;
+                // Keep dark unstroked text visible by using a light neutral backdrop; adapt X contrast to chip bg (BUG-073)
+                const useLightBackdrop =
+                  !s.bgEnabled && !s.strokeEnabled && getHexLuminance(s.textColor) < 0.28;
+                const chipBg = s.bgEnabled
+                  ? s.bgColor
+                  : useLightBackdrop
+                    ? '#E2E8F0'
+                    : 'var(--stage-bg)';
+                const chipBgIsLight = s.bgEnabled
+                  ? getHexLuminance(s.bgColor) > 0.55
+                  : useLightBackdrop;
                 return (
                   <div
                     key={preset.id}
@@ -683,7 +759,7 @@ export const EffectsTextInspectorPanel: React.FC<EffectsTextInspectorPanelProps>
                       borderRadius: 6,
                       border: '1px solid color-mix(in srgb, var(--accent) 40%, var(--border))',
                       overflow: 'hidden',
-                      background: s.bgEnabled ? s.bgColor : 'var(--surface)'
+                      background: chipBg
                     }}
                   >
                     <button
@@ -697,7 +773,9 @@ export const EffectsTextInspectorPanel: React.FC<EffectsTextInspectorPanelProps>
                         color: s.textColor,
                         textShadow: s.strokeEnabled
                           ? `1px 1px 0 ${s.strokeColor}, -1px -1px 0 ${s.strokeColor}`
-                          : 'none',
+                          : s.shadowEnabled
+                            ? `0 1px 3px ${s.shadowColor}`
+                            : 'none',
                         cursor: 'pointer'
                       }}
                     >
@@ -713,8 +791,8 @@ export const EffectsTextInspectorPanel: React.FC<EffectsTextInspectorPanelProps>
                       }
                       style={{
                         padding: '3px 4px',
-                        color: 'rgba(255,255,255,0.7)',
-                        background: 'rgba(0,0,0,0.28)',
+                        color: chipBgIsLight ? 'rgba(15,23,42,0.78)' : 'rgba(255,255,255,0.82)',
+                        background: chipBgIsLight ? 'rgba(15,23,42,0.12)' : 'rgba(0,0,0,0.34)',
                         display: 'inline-flex',
                         alignItems: 'center'
                       }}
@@ -729,7 +807,9 @@ export const EffectsTextInspectorPanel: React.FC<EffectsTextInspectorPanelProps>
         )}
       </div>
 
-      {/* 3. Stroke, Shadow & Background Pill */}
+        </div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 9, minWidth: 0 }}>
+          {/* 3. Stroke, Shadow & Background Pill */}
       <div
         style={{
           padding: 8,
@@ -1000,6 +1080,8 @@ export const EffectsTextInspectorPanel: React.FC<EffectsTextInspectorPanelProps>
           </div>
         )}
       </div>
+        </div>
+      </div>
     </div>
   );
 };
@@ -1037,18 +1119,23 @@ export const EffectsFontManagerModal: React.FC<EffectsFontManagerModalProps> = (
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [fontBusy, setFontBusy] = useState(false);
+  const [deletingFontId, setDeletingFontId] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [importNotice, setImportNotice] = useState<{
     kind: 'info' | 'warning';
     text: string;
   } | null>(null);
   const [, setFontRev] = useState(0);
+  const fontListRef = useRef<HTMLDivElement>(null);
+  const modalBusy = fontBusy || deletingFontId !== null;
 
   useEffect(() => subscribeEffectsFontsLoaded(() => setFontRev((n) => n + 1)), []);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
+      if (modalBusy) return;
       if (renamingId) {
         setRenamingId(null);
       } else {
@@ -1057,7 +1144,7 @@ export const EffectsFontManagerModal: React.FC<EffectsFontManagerModalProps> = (
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [renamingId, onClose]);
+  }, [renamingId, modalBusy, onClose]);
 
   const filteredFonts = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -1070,8 +1157,37 @@ export const EffectsFontManagerModal: React.FC<EffectsFontManagerModalProps> = (
     );
   }, [fonts, search]);
 
+  // Lazy-load visible font cards on scroll via IntersectionObserver so 500+ fonts render live glyphs on demand (BUG-047)
+  useEffect(() => {
+    const root = fontListRef.current;
+    if (!root || filteredFonts.length === 0) return;
+    const byId = new Map(filteredFonts.map((f) => [f.id, f]));
+    // Prime first visible batch immediately
+    for (let i = 0; i < Math.min(filteredFonts.length, 12); i += 1) {
+      prioritizeEffectsFontLoad(filteredFonts[i]);
+    }
+    if (typeof IntersectionObserver === 'undefined') return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const fid = (entry.target as HTMLElement).dataset.fontId;
+          if (!fid) continue;
+          const font = byId.get(fid);
+          if (font) prioritizeEffectsFontLoad(font);
+          io.unobserve(entry.target);
+        }
+      },
+      { root, rootMargin: '160px 0px' }
+    );
+    const nodes = root.querySelectorAll<HTMLElement>('[data-font-id]');
+    nodes.forEach((n) => io.observe(n));
+    return () => io.disconnect();
+  }, [filteredFonts]);
+
   const runImportPaths = async (paths: string[]) => {
-    if (paths.length === 0) return;
+    if (paths.length === 0 || fontBusy) return;
+    setFontBusy(true);
     try {
       const res = await window.dramacut.importEffectsFonts(paths);
       setSnapshot(res.snapshot);
@@ -1101,47 +1217,72 @@ export const EffectsFontManagerModal: React.FC<EffectsFontManagerModalProps> = (
     } catch (err) {
       setImportNotice({
         kind: 'warning',
-        text: err instanceof Error ? err.message : String(err)
+        text: formatIPCError(err)
       });
+    } finally {
+      setFontBusy(false);
     }
   };
 
   const handlePickFiles = async () => {
+    if (fontBusy) return;
+    setFontBusy(true);
+    let paths: string[] = [];
     try {
-      const paths = await window.dramacut.pickFilesOrFolders({
+      paths = await window.dramacut.pickFilesOrFolders({
         title: '选择要导入的商用字体文件（.ttf / .otf / .woff / .woff2）',
         multiple: true,
         directories: false,
         filters: [{ name: '字体文件', extensions: ['ttf', 'otf', 'woff', 'woff2'] }]
       });
-      await runImportPaths(paths);
     } catch (err) {
       setImportNotice({ kind: 'warning', text: formatIPCError(err) });
+      setFontBusy(false);
+      return;
     }
+    setFontBusy(false);
+    await runImportPaths(paths);
   };
 
   const handlePickFolder = async () => {
+    if (fontBusy) return;
+    setFontBusy(true);
+    let paths: string[] = [];
     try {
-      const paths = await window.dramacut.pickFilesOrFolders({
+      paths = await window.dramacut.pickFilesOrFolders({
         title: '选择包含字体的文件夹（自动递归导入）',
         multiple: true,
         directories: true
       });
-      await runImportPaths(paths);
     } catch (err) {
       setImportNotice({ kind: 'warning', text: formatIPCError(err) });
+      setFontBusy(false);
+      return;
     }
+    setFontBusy(false);
+    await runImportPaths(paths);
   };
 
   const commitRename = async (fontId: string) => {
-    const snap = await runStudioAction(() =>
-      window.dramacut.renameEffectsFont(fontId, renameDraft)
-    );
-    if (snap) setRenamingId(null);
+    if (fontBusy) return;
+    setFontBusy(true);
+    try {
+      const snap = await runStudioAction(() =>
+        window.dramacut.renameEffectsFont(fontId, renameDraft)
+      );
+      if (snap && !snap.issue) setRenamingId(null);
+    } finally {
+      setFontBusy(false);
+    }
   };
 
   return (
-    <div className="dc-modal-backdrop" onClick={onClose}>
+    <div
+      className="dc-modal-backdrop"
+      onClick={() => {
+        if (!modalBusy) onClose();
+      }}
+    >
       <div
         className="dc-modal"
         onClick={(e) => e.stopPropagation()}
@@ -1186,7 +1327,7 @@ export const EffectsFontManagerModal: React.FC<EffectsFontManagerModalProps> = (
               存储于素材库便携目录：<span className="mono">{fontsRootPath}</span>（换机或团队共享素材库时字体自动跟随）
             </div>
           </div>
-          <button type="button" onClick={onClose}>
+          <button type="button" disabled={modalBusy} onClick={() => { if (!modalBusy) onClose(); }}>
             <X size={16} />
           </button>
         </div>
@@ -1194,11 +1335,11 @@ export const EffectsFontManagerModal: React.FC<EffectsFontManagerModalProps> = (
         {/* Action Toolbar */}
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
-            <button type="button" className="dc-btn dc-btn-xs dc-btn-primary" onClick={() => void handlePickFiles()}>
+            <button type="button" className="dc-btn dc-btn-xs dc-btn-primary" disabled={fontBusy} onClick={() => void handlePickFiles()}>
               <Plus size={12} />
               导入字体文件
             </button>
-            <button type="button" className="dc-btn dc-btn-xs" onClick={() => void handlePickFolder()}>
+            <button type="button" className="dc-btn dc-btn-xs" disabled={fontBusy} onClick={() => void handlePickFolder()}>
               <FolderPlus size={12} />
               导入整个文件夹
             </button>
@@ -1257,6 +1398,7 @@ export const EffectsFontManagerModal: React.FC<EffectsFontManagerModalProps> = (
             <span style={{ fontSize: 11, color: 'var(--text-secondary)', flexShrink: 0 }}>实时预览样字</span>
             <input
               className="dc-input"
+              maxLength={120}
               value={previewSample}
               onChange={(e) => setPreviewSample(e.target.value)}
               placeholder="输入任意中文/英文/数字横向对比所有字体效果…"
@@ -1306,6 +1448,7 @@ export const EffectsFontManagerModal: React.FC<EffectsFontManagerModalProps> = (
 
         {/* Font List */}
         <div
+          ref={fontListRef}
           style={{
             flex: 1,
             minHeight: 220,
@@ -1355,6 +1498,7 @@ export const EffectsFontManagerModal: React.FC<EffectsFontManagerModalProps> = (
               return (
                 <div
                   key={font.id}
+                  data-font-id={font.id}
                   style={{
                     padding: '9px 11px',
                     borderRadius: 8,
@@ -1375,6 +1519,7 @@ export const EffectsFontManagerModal: React.FC<EffectsFontManagerModalProps> = (
                           <input
                             className="dc-input"
                             autoFocus
+                            maxLength={80}
                             value={renameDraft}
                             onChange={(e) => setRenameDraft(e.target.value)}
                             onKeyDown={(e) => {
@@ -1488,14 +1633,21 @@ export const EffectsFontManagerModal: React.FC<EffectsFontManagerModalProps> = (
                         <button
                           type="button"
                           className="dc-btn dc-btn-xs dc-btn-danger"
+                          disabled={deletingFontId === font.id || fontBusy}
                           title="移入系统回收站"
-                          onClick={() => {
+                          onClick={async () => {
+                            if (deletingFontId === font.id || fontBusy) return;
                             if (usedByLayers.length > 0 && !isConfirmingDel) {
                               setConfirmDeleteId(font.id);
                               return;
                             }
                             setConfirmDeleteId(null);
-                            void runStudioAction(() => window.dramacut.trashEffectsFont(font.id));
+                            setDeletingFontId(font.id);
+                            try {
+                              await runStudioAction(() => window.dramacut.trashEffectsFont(font.id));
+                            } finally {
+                              setDeletingFontId(null);
+                            }
                           }}
                         >
                           <Trash2 size={10} />

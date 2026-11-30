@@ -40,6 +40,7 @@ import {
 } from '@shared/effects-v2';
 import { EffectsFontPicker } from './EffectsFontComponents';
 import { ImeInput, ImeTextarea } from './ImeFields';
+import { useVirtualList } from '../hooks/useVirtualWindow';
 
 const QUICK_TEXT_COLORS = ['#FFFFFF', '#FFE047', '#38DEC2', '#FF6B6B', '#60A5FA', '#000000'];
 const QUICK_COVER_COLORS = ['#000000', '#0B101A', '#1E293B', '#18181B', '#FFFFFF'];
@@ -69,7 +70,7 @@ export interface EffectsSubtitleLeftPanelProps {
   onExportSRT: () => void;
 }
 
-export const EffectsSubtitleLeftPanel: React.FC<EffectsSubtitleLeftPanelProps> = ({
+export const EffectsSubtitleLeftPanel: React.FC<EffectsSubtitleLeftPanelProps> = React.memo(({
   baseItem,
   subtitleConfig: rawConfig,
   selectedCueID,
@@ -118,6 +119,13 @@ export const EffectsSubtitleLeftPanel: React.FC<EffectsSubtitleLeftPanelProps> =
       );
     });
   }, [cues, search, onlyPatched]);
+
+  // Virtualize large subtitle lists (1,000+ cues - BUG-049)
+  const cueVirtual = useVirtualList({
+    itemCount: filteredCues.length,
+    estimateItemHeight: 118,
+    overscan: 6
+  });
 
   if (!baseItem) {
     return (
@@ -180,7 +188,7 @@ export const EffectsSubtitleLeftPanel: React.FC<EffectsSubtitleLeftPanelProps> =
                     : 'var(--border)',
                   color: active
                     ? isPatch
-                      ? '#D8B4FE'
+                      ? 'var(--fx-purple)'
                       : 'var(--accent)'
                     : 'var(--text-secondary)'
                 }}
@@ -223,7 +231,7 @@ export const EffectsSubtitleLeftPanel: React.FC<EffectsSubtitleLeftPanelProps> =
             }
             style={{
               justifyContent: 'center',
-              color: cfg.workMode === 'patchSelected' ? '#D8B4FE' : 'var(--accent)',
+              color: cfg.workMode === 'patchSelected' ? 'var(--fx-purple)' : 'var(--accent)',
               borderColor:
                 cfg.workMode === 'patchSelected'
                   ? 'rgba(168, 85, 247, 0.65)'
@@ -365,7 +373,7 @@ export const EffectsSubtitleLeftPanel: React.FC<EffectsSubtitleLeftPanelProps> =
             {patchedCount > 0 && (
               <>
                 {' '}
-                · 遮盖改字 <strong style={{ color: '#C084FC' }}>{patchedCount}</strong>
+                · 遮盖改字 <strong style={{ color: 'var(--fx-purple-accent)' }}>{patchedCount}</strong>
               </>
             )}
           </span>
@@ -379,7 +387,7 @@ export const EffectsSubtitleLeftPanel: React.FC<EffectsSubtitleLeftPanelProps> =
                 borderRadius: 999,
                 border: `1px solid ${onlyPatched ? '#A855F7' : 'var(--border)'}`,
                 background: onlyPatched ? 'rgba(168, 85, 247, 0.2)' : 'transparent',
-                color: onlyPatched ? '#D8B4FE' : 'var(--text-secondary)'
+                color: onlyPatched ? 'var(--fx-purple)' : 'var(--text-secondary)'
               }}
             >
               {onlyPatched ? '只看已改' : '筛选已改'}
@@ -390,6 +398,7 @@ export const EffectsSubtitleLeftPanel: React.FC<EffectsSubtitleLeftPanelProps> =
 
       {/* Cue List */}
       <div
+        ref={cueVirtual.containerRef}
         style={{
           flex: 1,
           minHeight: 0,
@@ -428,7 +437,12 @@ export const EffectsSubtitleLeftPanel: React.FC<EffectsSubtitleLeftPanelProps> =
             )}
           </div>
         ) : (
-          filteredCues.map((cue, idx) => {
+          <>
+          {cueVirtual.topSpacerPx > 0 && (
+            <div style={{ height: cueVirtual.topSpacerPx, flexShrink: 0 }} />
+          )}
+          {filteredCues.slice(cueVirtual.startIndex, cueVirtual.endIndex).map((cue, localIdx) => {
+            const idx = cueVirtual.startIndex + localIdx;
             const isSel = selectedCueID === cue.id;
             const isPlayingHere = playhead >= cue.start - 0.02 && playhead <= cue.end + 0.02;
             const modified = isSubtitleCueModified(cue);
@@ -483,7 +497,7 @@ export const EffectsSubtitleLeftPanel: React.FC<EffectsSubtitleLeftPanelProps> =
                           padding: '0 5px',
                           borderRadius: 999,
                           background: 'rgba(168, 85, 247, 0.24)',
-                          color: '#D8B4FE'
+                          color: 'var(--fx-purple)'
                         }}
                       >
                         遮盖改字
@@ -517,7 +531,7 @@ export const EffectsSubtitleLeftPanel: React.FC<EffectsSubtitleLeftPanelProps> =
                           fontSize: 9.5,
                           background: cue.enabled ? 'rgba(168, 85, 247, 0.25)' : 'var(--surface)',
                           borderColor: cue.enabled ? '#A855F7' : 'var(--border)',
-                          color: cue.enabled ? '#E9D5FF' : 'var(--text-secondary)'
+                          color: cue.enabled ? 'var(--fx-purple-strong)' : 'var(--text-secondary)'
                         }}
                         title={
                           cue.enabled
@@ -554,7 +568,7 @@ export const EffectsSubtitleLeftPanel: React.FC<EffectsSubtitleLeftPanelProps> =
                             padding: '1px 4px',
                             borderRadius: 4,
                             border: `1px solid ${cue.coverOriginal ? '#A855F7' : 'var(--border)'}`,
-                            color: cue.coverOriginal ? '#D8B4FE' : 'var(--text-tertiary)',
+                            color: cue.coverOriginal ? 'var(--fx-purple)' : 'var(--text-tertiary)',
                             background: cue.coverOriginal ? 'rgba(168,85,247,0.18)' : 'transparent'
                           }}
                         >
@@ -704,12 +718,16 @@ export const EffectsSubtitleLeftPanel: React.FC<EffectsSubtitleLeftPanelProps> =
                 )}
               </div>
             );
-          })
+          })}
+          {cueVirtual.bottomSpacerPx > 0 && (
+            <div style={{ height: cueVirtual.bottomSpacerPx, flexShrink: 0 }} />
+          )}
+          </>
         )}
       </div>
     </div>
   );
-};
+});
 
 // ============================================================================
 // 2. Right Pane: Subtitle Style, Custom Font & Original Cover Mask Inspector
@@ -724,6 +742,7 @@ export interface EffectsSubtitleInspectorPanelProps {
   onUpdateCue: (cueID: string, patch: Partial<SubtitleCue>) => void;
   onDeleteCue: (cueID: string) => void;
   onOpenFontManager: () => void;
+  isWide?: boolean;
 }
 
 export const EffectsSubtitleInspectorPanel: React.FC<EffectsSubtitleInspectorPanelProps> = ({
@@ -734,7 +753,8 @@ export const EffectsSubtitleInspectorPanel: React.FC<EffectsSubtitleInspectorPan
   onUpdateConfig,
   onUpdateCue,
   onDeleteCue,
-  onOpenFontManager
+  onOpenFontManager,
+  isWide = false
 }) => {
   const cfg = useMemo(() => normalizeEffectsSubtitleConfig(rawConfig), [rawConfig]);
   const totalDur = baseItem ? getEffectiveVideoDuration(baseItem) : 60;
@@ -761,6 +781,10 @@ export const EffectsSubtitleInspectorPanel: React.FC<EffectsSubtitleInspectorPan
 
   const commitStartDraft = () => {
     if (!selectedCue) return;
+    if (startDraft.trim() === '') {
+      setStartDraft(selectedCue.start.toFixed(2));
+      return;
+    }
     const parsed = Number(startDraft);
     const minLen = Math.min(0.15, Math.max(0.05, totalDur));
     if (!Number.isFinite(parsed)) {
@@ -777,14 +801,20 @@ export const EffectsSubtitleInspectorPanel: React.FC<EffectsSubtitleInspectorPan
 
   const commitEndDraft = () => {
     if (!selectedCue) return;
+    if (endDraft.trim() === '') {
+      setEndDraft(selectedCue.end.toFixed(2));
+      return;
+    }
     const parsed = Number(endDraft);
     const minLen = Math.min(0.15, Math.max(0.05, totalDur));
     if (!Number.isFinite(parsed)) {
       setEndDraft(selectedCue.end.toFixed(2));
       return;
     }
-    const minEnd = Math.min(totalDur, selectedCue.start + minLen);
-    const clamped = Math.max(minEnd, Math.min(totalDur, parsed));
+    // Never invert end < start on over-length SRT cues (BUG-028)
+    const maxEnd = Math.max(totalDur, selectedCue.end, selectedCue.start + minLen);
+    const minEnd = Math.min(maxEnd, selectedCue.start + minLen);
+    const clamped = Math.max(minEnd, Math.min(maxEnd, parsed));
     setEndDraft(clamped.toFixed(2));
     if (Math.abs(clamped - selectedCue.end) > 0.001) {
       onUpdateCue(selectedCue.id, { end: clamped });
@@ -807,8 +837,17 @@ export const EffectsSubtitleInspectorPanel: React.FC<EffectsSubtitleInspectorPan
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 9 }}>
-      {/* Selected Cue Quick Controls */}
+    <div
+      style={{
+        display: 'grid',
+        gridTemplateColumns: isWide ? '1fr 1fr' : '1fr',
+        gap: 9,
+        alignItems: 'start',
+        minWidth: 0
+      }}
+    >
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 9, minWidth: 0 }}>
+        {/* Selected Cue Quick Controls */}
       {selectedCue && (
         <div
           style={{
@@ -906,7 +945,7 @@ export const EffectsSubtitleInspectorPanel: React.FC<EffectsSubtitleInspectorPan
               />
               本句生效渲染
             </label>
-            <label style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 11, color: '#D8B4FE' }}>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 11, color: 'var(--fx-purple)' }}>
               <input
                 type="checkbox"
                 checked={selectedCue.coverOriginal}
@@ -940,7 +979,7 @@ export const EffectsSubtitleInspectorPanel: React.FC<EffectsSubtitleInspectorPan
       >
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
           <span style={{ fontSize: 11.5, fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-            <ShieldAlert size={12} style={{ color: '#C084FC' }} />
+            <ShieldAlert size={12} style={{ color: 'var(--fx-purple-accent)' }} />
             原字幕遮盖框（局部改字）
           </span>
           {selectedCue && (
@@ -951,7 +990,7 @@ export const EffectsSubtitleInspectorPanel: React.FC<EffectsSubtitleInspectorPan
                 fontSize: 9.5,
                 padding: '1px 6px',
                 borderColor: hasPerCueCoverBox ? '#A855F7' : 'var(--border)',
-                color: hasPerCueCoverBox ? '#D8B4FE' : 'var(--text-secondary)'
+                color: hasPerCueCoverBox ? 'var(--fx-purple)' : 'var(--text-secondary)'
               }}
               onClick={() => {
                 if (hasPerCueCoverBox) {
@@ -1152,7 +1191,10 @@ export const EffectsSubtitleInspectorPanel: React.FC<EffectsSubtitleInspectorPan
         </button>
       </div>
 
-      {/* Subtitle Display Mode & Style Presets */}
+      </div>
+
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 9, minWidth: 0 }}>
+        {/* Subtitle Display Mode & Style Presets */}
       <div
         style={{
           padding: 8,
@@ -1479,6 +1521,7 @@ export const EffectsSubtitleInspectorPanel: React.FC<EffectsSubtitleInspectorPan
             )}
           </div>
         </div>
+      </div>
       </div>
     </div>
   );

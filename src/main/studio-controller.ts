@@ -1,7 +1,10 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type {
+  AnalysisCostEstimate,
+  AnalysisVisionDetail,
   BailianRegion,
   BailianWorkspace,
   CacheCategoryKey,
@@ -12,6 +15,7 @@ import type {
   CutStyle,
   DedupProfile,
   DisplaySettings,
+  DramaFocusStyle,
   EffectsAnchorPreset,
   EffectsEvent,
   EffectsEventKind,
@@ -41,6 +45,7 @@ import type {
   ExportModuleKind,
   ExportRecord,
   ExportResolution,
+  ExportReviewStatus,
   ImportConflictItem,
   ImportConflictSession,
   JobProgressEvent,
@@ -84,12 +89,14 @@ import type {
   WhisperModel,
   WhisperDownloadProgress
 } from '../shared/types';
-import { GROQ_MODELS, WHISPER_MODELS } from '../shared/types';
+import { EXPORT_REVIEW_META, GROQ_MODELS, WHISPER_MODELS } from '../shared/types';
+import { normalizeExportReviewStatus } from '../shared/project-review';
 import {
   activeAnalyzedSources,
   applyCandidateToProject,
   assembleProjectCandidates,
   buildMontageCandidates,
+  clampTargetSeconds,
   clipLength,
   projectDuration
 } from '../shared/montage-engine';
@@ -107,6 +114,7 @@ import {
   buildMontageBatchFolderName,
   buildMontageExportStem,
   buildStitchBatchFolderName,
+  computeSafeExportNameBudget,
   deduplicateProjectName,
   inferDramaNameFromPaths,
   inferExportRecordModule,
@@ -156,6 +164,7 @@ import {
   createTagInEffectsPoolMeta,
   createTextDisclaimerLayer,
   createTextTitleLayer,
+  decodeSubtitleBufferAuto,
   defaultEffectsPoolMeta,
   defaultEffectsSubtitleConfig,
   deleteTagInEffectsPoolMeta,
@@ -193,12 +202,17 @@ import { fileManagerLabel, formatFileSize, pathBasename, pathStem } from '../sha
 import {
   ensureFontsFolder,
   importFontsToLibrary,
+  prunePortableFontAliases,
+  remapFontIdByRelMoves,
+  remapPortableFontAliases,
   renameEffectsFontAlias,
   scanEffectsFonts,
+  scanEffectsFontsFromSection,
   trashEffectsFont
 } from './effects-fonts';
 import {
   SecretsStore,
+  backupCorruptLibraryAndReset,
   bailianKeychainAccount,
   computeFastHash,
   createDefaultProject,
@@ -206,7 +220,8 @@ import {
   loadPreferences,
   matchesFileHash,
   normalizeExportConcurrencySetting,
-  savePreferences
+  savePreferences,
+  writeFileAtomicSync
 } from './disk-and-secrets';
 import {
   ALLOWED_VIDEO_EXTENSIONS,
@@ -225,6 +240,7 @@ import {
   copyCustomAssetToCache,
   detectActiveSoundSpans,
   ensureBuiltinSFXFile,
+  getOverlayProxyCacheFolder,
   getSFXCacheFolder,
   resolvePlayableOverlayProxy,
   resolvedSFXPath
@@ -236,9 +252,11 @@ import {
 } from './effects-v2-export';
 import {
   MediaLibraryWatcher,
+  assetKindFromPath,
   createCategory,
   ensureStandardMediaLibraryStructure,
   extractEffectsRelMoves,
+  extractFontsRelMoves,
   ingestExternalPaths,
   isSameInode,
   loadPortableEffectsPoolMeta,
@@ -252,6 +270,7 @@ import {
   rewriteLibraryPaths,
   savePortableEffectsPoolMeta,
   scanUnifiedMediaLibrary,
+  scanUnifiedMediaLibraryAsync,
   sectionFolderName
 } from './media-library-fs';
 import {
@@ -272,8 +291,10 @@ import {
   AIService,
   BAILIAN_REGIONS,
   MagpieService,
+  TruncatedUsageError,
   WhisperDownloader,
   defaultWhisperModelsFolder,
+  isAllowedPresetWhisperModel,
   isWhisperModelReady,
   resolveWhisperModelPath,
   testConnections,
@@ -283,12 +304,14 @@ import {
 } from './ai-providers';
 import {
   AnalysisRunner,
-  estimateSourceAnalysis,
   projectEffectiveFocusInstruction
 } from './analysis-director';
+import { estimateProjectAnalysisSummary } from '../shared/ai-pricing';
+import { normalizeDramaFocusStyle } from '../shared/analysis-config';
 import {
   clearStorageCache as clearStorageCacheDisk,
   inspectStorageCache,
+  pruneOrphanEffectsAssets,
   pruneStalePreviewCache
 } from './cache-manager';
 import {
@@ -310,8 +333,76 @@ import {
   getDefaultMediaLibraryFolderPath,
   getElectronModule,
   getStorageRoot,
-  normalizeMediaLibraryRoot
+  normalizeMediaLibraryRoot,
+  resolveBundledPresetsRoot
 } from './paths';
+import {
+  hasDangerousBundleOrExecExtension,
+  isMacAppBundleDirectory,
+  isOwnedSecureTempDir,
+  isPathUnderRoot,
+  isPlainObject,
+  isSensitiveAppMetadataFile,
+  isSymlinkPath,
+  isUncPath,
+  normalizePathForCompare,
+  normalizeUrlOrigin,
+  resolveCanonicalPathAllowMissing,
+  safeFiniteNumber,
+  validateImageMagicBytes
+} from './security-utils';
+
+function canReuseStoredSecretForBaseURL(
+  requestedBaseURL: string,
+  savedBaseURL: string,
+  defaultBaseURL: string
+): boolean {
+  try {
+    const req = new URL(requestedBaseURL.trim() || defaultBaseURL);
+    const saved = new URL(savedBaseURL.trim() || defaultBaseURL);
+    return req.origin.toLowerCase() === saved.origin.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+function mergeSourceAnalysisFields(live: Source, changed: Source): Source {
+  return {
+    ...live,
+    segments: changed.segments,
+    languages: changed.languages,
+    through: changed.through,
+    proposed: changed.proposed,
+    visualThrough: changed.visualThrough,
+    reviewed: changed.reviewed,
+    highlights: changed.highlights,
+    error: changed.error,
+    voiceCost: changed.voiceCost,
+    bailianTask: changed.bailianTask,
+    aiCost: changed.aiCost,
+    inputTokens: changed.inputTokens,
+    outputTokens: changed.outputTokens,
+    analysisRevision: changed.analysisRevision
+  };
+}
+
+function mergeSourceTranslationFields(live: Source, changed: Source): Source {
+  const mergedSegments =
+    live.segments.length === changed.segments.length
+      ? live.segments.map((seg, i) => ({
+          ...seg,
+          translations: { ...seg.translations, ...changed.segments[i].translations }
+        }))
+      : changed.segments;
+  return {
+    ...live,
+    segments: mergedSegments,
+    aiCost: changed.aiCost,
+    inputTokens: changed.inputTokens,
+    outputTokens: changed.outputTokens,
+    error: changed.error
+  };
+}
 
 function makeUUID(): string {
   return crypto.randomUUID().toUpperCase();
@@ -330,7 +421,8 @@ function uniqueExportPath(
   ext = 'mp4',
   reserved?: Set<string>
 ): string {
-  const clean = sanitizeNameSegment(baseName, 96, '成片');
+  const maxStem = computeSafeExportNameBudget(path.resolve(folder), ext.length + 8, 96);
+  const clean = sanitizeNameSegment(baseName, maxStem, '成片');
   let candidate = path.join(folder, `${clean}.${ext}`);
   let n = 2;
   while (fs.existsSync(candidate) || reserved?.has(normalizeReservedPathKey(candidate))) {
@@ -344,9 +436,16 @@ function uniqueExportPath(
 function uniqueSubfolderPath(
   parentFolder: string,
   baseName: string,
-  reserved?: Set<string>
+  reserved?: Set<string>,
+  extraReserve = 0
 ): string {
-  const clean = sanitizeNameSegment(baseName, 64, '导出批次');
+  // Reserve space for filenames (and optional region subfolder) inside the batch subfolder on Windows MAX_PATH (BUG-076)
+  const maxFolder = computeSafeExportNameBudget(
+    path.resolve(parentFolder),
+    54 + Math.max(0, extraReserve),
+    64
+  );
+  const clean = sanitizeNameSegment(baseName, maxFolder, '导出批次');
   let candidate = path.join(parentFolder, clean);
   let n = 2;
   while (fs.existsSync(candidate) || reserved?.has(normalizeReservedPathKey(candidate))) {
@@ -355,6 +454,37 @@ function uniqueSubfolderPath(
   }
   reserved?.add(normalizeReservedPathKey(candidate));
   return candidate;
+}
+
+function safeTrimmedString(val: unknown, maxLen: number): string {
+  if (typeof val !== 'string') return '';
+  const trimmed = val.trim();
+  if (!trimmed) return '';
+  return trimmed.length > maxLen ? Array.from(trimmed).slice(0, maxLen).join('').trim() : trimmed;
+}
+
+function clipListSignature(list: Clip[]): string {
+  return list
+    .map((c) => `${c.source}:${c.pick.start.toFixed(2)}-${c.pick.end.toFixed(2)}:${c.audio ?? ''}`)
+    .join('|');
+}
+
+function pushProjectVersionBounded(proj: Project, clips: Clip[], maxVersions = 50): boolean {
+  if (!Array.isArray(clips) || clips.length === 0) return false;
+  const sig = clipListSignature(clips);
+  const lastVer = proj.versions[proj.versions.length - 1];
+  if (lastVer && clipListSignature(lastVer.clips) === sig) {
+    return false;
+  }
+  proj.versions.push({
+    id: makeUUID(),
+    date: Date.now(),
+    clips: structuredClone(clips)
+  });
+  while (proj.versions.length > maxVersions) {
+    proj.versions.shift();
+  }
+  return true;
 }
 
 function formatFileSizeStr(bytes: number): string {
@@ -387,6 +517,7 @@ export class StudioController {
 
   taskQueue: QueuedJob[] = [];
   private reconnectPromise: Promise<void> | null = null;
+  private effectsBatchEnqueueChain: Promise<unknown> = Promise.resolve();
   private stateVersion = 0;
   private disposed = false;
   private whisperReadyCache = new Map<string, { size: number; ready: boolean }>();
@@ -409,6 +540,232 @@ export class StudioController {
   private effectsRedoStacks = new Map<string, EffectsSnapshot[]>();
   private onStateChanged?: (snapshot: StudioStateSnapshot) => void;
   private onJobProgress?: (evt: JobProgressEvent) => void;
+  private readonly enforceStrictPathGrants: boolean;
+  private readonly authorizedSavePaths = new Map<string, { expiresAt: number }>();
+  private readonly authorizedFolderPaths = new Set<string>();
+  private readonly authorizedReadFolderPaths = new Set<string>();
+  private readonly authorizedOpenPaths = new Set<string>();
+  private readonly recentExportSubmits = new Map<string, number>();
+  private readonly jobSettledWaiters = new Map<string, Array<() => void>>();
+  private mediaPathRevision = 0;
+  private osTmpCanonCache: string | null = null;
+  private activeAsyncImports = 0;
+  private orphanAssetsIdleTimer: NodeJS.Timeout | null = null;
+  private orphanAssetsInterval: NodeJS.Timeout | null = null;
+  private mediaRefreshAsyncInFlight: Promise<void> | null = null;
+
+  private bumpMediaPathRevision(): void {
+    this.mediaPathRevision += 1;
+  }
+
+  private setIssueIfUnlocked(msg: string): void {
+    if (!this.locked) {
+      this.issue = msg;
+    }
+  }
+
+  private resolveJobSettledWaiters(jobID: string): void {
+    const waiters = this.jobSettledWaiters.get(jobID);
+    if (!waiters) return;
+    this.jobSettledWaiters.delete(jobID);
+    for (const resolve of waiters) {
+      try {
+        resolve();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private waitForJobSettled(jobID: string): Promise<void> {
+    return new Promise<void>((resolve) => {
+      const list = this.jobSettledWaiters.get(jobID) ?? [];
+      list.push(resolve);
+      this.jobSettledWaiters.set(jobID, list);
+    });
+  }
+
+  private collectReferencedEffectsAssetPaths(): Set<string> {
+    const refs = new Set<string>();
+    const add = (p?: string | null) => {
+      if (typeof p === 'string' && p.trim()) refs.add(p.trim());
+    };
+    for (const p of this.library.projects) {
+      add(p.effects.config.customIconPath);
+      if (p.effects.config.customSFXPaths) {
+        for (const v of Object.values(p.effects.config.customSFXPaths)) add(v);
+      }
+      for (const l of p.effects.layers ?? []) {
+        add(l.mediaPath);
+        add(l.audioPath);
+      }
+    }
+    for (const preset of this.library.sharedEffectsPresets ?? []) {
+      add(preset.config?.customIconPath);
+      if (preset.config?.customSFXPaths) {
+        for (const v of Object.values(preset.config.customSFXPaths)) add(v);
+      }
+    }
+    for (const tpl of this.library.sharedEffectsTemplates ?? []) {
+      for (const l of tpl.layers ?? []) {
+        add(l.mediaPath);
+        add(l.audioPath);
+      }
+    }
+    return refs;
+  }
+
+  private runOrphanEffectsAssetsPrune(): void {
+    if (this.disposed || this.locked) return;
+    try {
+      pruneOrphanEffectsAssets({
+        storageRoot: this.storageRoot,
+        referencedPaths: this.collectReferencedEffectsAssetPaths()
+      });
+    } catch {
+      // non-fatal background maintenance
+    }
+  }
+
+  /** Sanitize raw FFprobe / OS errno errors so internal host paths & pointer addresses never leak to UI (BUG-040). */
+  private formatFriendlyMediaError(err: unknown, fileLabel?: string): string {
+    const raw = err instanceof Error ? err.message : String(err ?? '');
+    const lower = raw.toLowerCase();
+    const prefix = fileLabel ? `「${fileLabel}」` : '';
+    if (lower.includes('moov atom not found') || lower.includes('invalid data found')) {
+      return `${prefix}文件损坏、未完整下载或格式不受支持，无法解析。`;
+    }
+    if (lower.includes('enametoolong')) {
+      return `${prefix}名称或路径过长，超出系统长度限制，请缩短后重试。`;
+    }
+    if (lower.includes('eisdir')) {
+      return `${prefix}目标路径是文件夹而非有效文件。`;
+    }
+    if (lower.includes('enoent')) {
+      return `${prefix}文件不存在或已被移动，请重新检查路径。`;
+    }
+    if (lower.includes('eacces') || lower.includes('eperm')) {
+      return `${prefix}没有读取或写入该位置的系统权限。`;
+    }
+    if (lower.includes('enospc')) {
+      return '磁盘剩余空间不足，请清理空间后重试。';
+    }
+    // Strip FFmpeg bracket headers `[mov,mp4 @ 0x7f...]` and raw filesystem paths (including spaces/parens/CJK)
+    const cleaned = raw
+      .replace(/\[[^\]]*@\s*0x[0-9a-f]+\]/gi, '')
+      .replace(/\b0x[0-9a-f]{6,}\b/gi, '')
+      .replace(
+        /(?:\/(?:Users|home|var|tmp|private|Volumes|opt|etc|Applications|mnt|media)\/[^\n\r:;"'<>|]+|(?:\/[A-Za-z0-9._\-\u4e00-\u9fa5]+){3,}|[A-Za-z]:\\[^\n\r:;"'<>|]+)/g,
+        ''
+      )
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!cleaned || cleaned.length < 3) {
+      return `${prefix}读取或解析媒体文件失败，请确认文件完整有效。`;
+    }
+    return `${prefix}${cleaned.slice(0, 180)}`;
+  }
+
+  private formatAggregatedMediaErrors(failed: Array<{ name: string; reason: string }>): string {
+    if (failed.length === 0) return '';
+    if (failed.length === 1) return failed[0].reason;
+    const preview = failed
+      .slice(0, 3)
+      .map((f) => f.name)
+      .join('、');
+    const tail = failed.length > 3 ? ` 等共 ${failed.length} 个文件` : `（共 ${failed.length} 个文件）`;
+    return `有 ${failed.length} 个文件无法导入：${preview}${tail}。首个原因：${failed[0].reason}`;
+  }
+
+  private getProjectSpentUSD(proj: Project): number {
+    const extraVoice = Number.isFinite(proj.extraVoiceCost) ? Math.max(0, proj.extraVoiceCost!) : 0;
+    const extraAi = Number.isFinite(proj.extraAiCost) ? Math.max(0, proj.extraAiCost!) : 0;
+    return (
+      extraVoice +
+      extraAi +
+      proj.sources.reduce(
+        (sum, s) =>
+          sum +
+          (Number.isFinite(s.aiCost) ? s.aiCost : 0) +
+          (Number.isFinite(s.voiceCost) ? s.voiceCost : 0),
+        0
+      )
+    );
+  }
+
+  private recordProjectCost(
+    proj: Project,
+    delta: { aiCost?: number; voiceCost?: number; inputTokens?: number; outputTokens?: number }
+  ): void {
+    const addAi = Number.isFinite(delta.aiCost) && delta.aiCost! > 0 ? delta.aiCost! : 0;
+    const addVoice = Number.isFinite(delta.voiceCost) && delta.voiceCost! > 0 ? delta.voiceCost! : 0;
+    const addIn = Number.isFinite(delta.inputTokens) && delta.inputTokens! > 0 ? Math.round(delta.inputTokens!) : 0;
+    const addOut = Number.isFinite(delta.outputTokens) && delta.outputTokens! > 0 ? Math.round(delta.outputTokens!) : 0;
+    if (addAi <= 0 && addVoice <= 0 && addIn <= 0 && addOut <= 0) return;
+    if (proj.sources[0]) {
+      proj.sources[0].aiCost += addAi;
+      proj.sources[0].voiceCost += addVoice;
+      proj.sources[0].inputTokens += addIn;
+      proj.sources[0].outputTokens += addOut;
+    } else {
+      // Pure-effects / 0-source project ledger so AI spend is never lost (BUG-018)
+      proj.extraAiCost = (Number.isFinite(proj.extraAiCost) ? proj.extraAiCost! : 0) + addAi;
+      proj.extraVoiceCost = (Number.isFinite(proj.extraVoiceCost) ? proj.extraVoiceCost! : 0) + addVoice;
+    }
+    proj.updatedAt = Date.now();
+    this.persist();
+  }
+
+  private isDuplicateExportSubmit(sigKey: string, windowMs = 1200): boolean {
+    const now = Date.now();
+    for (const [k, ts] of this.recentExportSubmits.entries()) {
+      if (now - ts > 5000) this.recentExportSubmits.delete(k);
+    }
+    const prev = this.recentExportSubmits.get(sigKey);
+    if (prev !== undefined && now - prev < windowMs) {
+      return true;
+    }
+    this.recentExportSubmits.set(sigKey, now);
+    return false;
+  }
+
+  private removeEmptyDirQuietly(dirPath: string): void {
+    const removeRecursive = (dir: string, depth: number): void => {
+      if (depth > 8) return;
+      try {
+        if (!fs.existsSync(dir)) return;
+        const entries = fs.readdirSync(dir, { withFileTypes: true });
+        for (const entry of entries) {
+          if (entry.isDirectory()) {
+            removeRecursive(path.join(dir, entry.name), depth + 1);
+          }
+        }
+        if (fs.readdirSync(dir).length === 0) {
+          fs.rmdirSync(dir);
+        }
+      } catch {
+        // ignore non-empty or protected directory
+      }
+    };
+    removeRecursive(dirPath, 0);
+  }
+
+  private invalidateAllUndoStacksForPathMove(): void {
+    this.undoStacks.clear();
+    this.redoStacks.clear();
+    this.stitchUndoStacks.clear();
+    this.stitchRedoStacks.clear();
+    this.effectsUndoStacks.clear();
+    this.effectsRedoStacks.clear();
+  }
+  private readonly stitchToEffectsInFlight = new Map<string, Promise<StudioStateSnapshot>>();
+  private readonly activeAuxiliaryDestinations = new Set<string>();
+  private readonly activeAuxiliaryAbortControllers = new Set<AbortController>();
+  private readonly activeAuxiliaryProjectIDs = new Set<string>();
+  private mediaProtocolCacheKey = '';
+  private mediaProtocolTrustedRoots: string[] = [];
+  private mediaProtocolAllowedFiles = new Set<string>();
+  private lastMediaRootMtimeSig = '';
   layerPNGRenderer?: EffectsLayerPNGRenderer | null;
   subtitlePNGRenderer?: EffectsSubtitlePNGRenderer | null;
 
@@ -423,9 +780,12 @@ export class StudioController {
     onJobProgress?: (evt: JobProgressEvent) => void;
     persistDebounceMs?: number;
     progressThrottleMs?: number;
+    enforceStrictPathGrants?: boolean;
   }) {
     this.storageRoot = options?.storageRoot ?? getStorageRoot();
+    this.enforceStrictPathGrants = Boolean(options?.enforceStrictPathGrants);
     this.secrets = new SecretsStore(this.storageRoot);
+    const secretsRepair = this.secrets.repairIfCorrupt();
     this.aiService = options?.aiService ?? new AIService();
     this.analysisRunner = options?.analysisRunner ?? new AnalysisRunner({ service: this.aiService });
     this.whisperDownloader = options?.whisperDownloader ?? new WhisperDownloader();
@@ -437,7 +797,7 @@ export class StudioController {
     const loaded = loadLibraryFromDisk(this.storageRoot);
     this.library = loaded.library;
     this.locked = loaded.locked;
-    this.issue = loaded.issue;
+    this.issue = [loaded.issue, secretsRepair.message ?? ''].filter(Boolean).join('\n');
 
     const defaultDebounce = process.env.VITEST ? 0 : 300;
     this.persistence = new LibraryPersistenceScheduler({
@@ -453,14 +813,17 @@ export class StudioController {
 
     this.queueRunner = new DualLaneQueueCoordinator({
       getQueue: () => this.taskQueue,
-      onBeforeJob: async () => {
-        await this.reconnectIfNeeded();
+      onBeforeJob: async (_job, _lane, signal) => {
+        await this.reconnectIfNeeded(signal);
       },
       executeJob: async (job, lane, signal, reportPhase) => {
         await this.executeJob(job, lane, signal, reportPhase);
       },
       onJobError: (job, _lane, err, isCancel) => {
         this.handleJobExecutionError(job, err, isCancel);
+      },
+      onJobSettled: (job) => {
+        this.resolveJobSettledWaiters(job.id);
       },
       onStructureChanged: () => {
         this.emitState();
@@ -476,33 +839,42 @@ export class StudioController {
     const prefs = loadPreferences(this.storageRoot);
     this.voiceSettings = prefs.voiceSettings;
     this.displaySettings = prefs.displaySettings;
-    this.mediaImportOperation = prefs.mediaImportOperation;
+    this.mediaImportOperation = '复制（保留原件）';
 
-    // Ensure default media library structure on first launch
+    // Ensure default media library structure on first launch (case-normalized on Windows — BUG-079 / DESK-007)
     const medRoot = this.displaySettings.mediaLibraryFolderPath;
     if (
-      path.resolve(medRoot) === path.resolve(getDefaultMediaLibraryFolderPath()) ||
+      normalizePathForCompare(medRoot) === normalizePathForCompare(getDefaultMediaLibraryFolderPath()) ||
       fs.existsSync(medRoot)
     ) {
       try {
         ensureStandardMediaLibraryStructure(medRoot);
-      } catch {
-        // non-fatal on unwritable path
+      } catch (err) {
+        const permWarn = this.formatMediaLibraryPermissionWarning(medRoot, err);
+        if (permWarn) {
+          this.issue = [this.issue, permWarn].filter(Boolean).join('\n');
+        }
       }
     }
     this.mediaLibrarySnapshot = scanUnifiedMediaLibrary(medRoot);
-    this.effectsFontsSnapshot = scanEffectsFonts(medRoot);
+    this.effectsFontsSnapshot = scanEffectsFontsFromSection(medRoot, this.mediaLibrarySnapshot.fonts);
+    this.lastMediaRootMtimeSig = this.computeMediaRootMtimeSignature(medRoot);
     this.syncPortableEffectsPoolMeta(medRoot);
     this.startWatchingMediaLibrary();
 
-    // Automatically prune stale preview videos & abandoned temp cache files on launch
+    // Automatically prune stale preview videos & crash/kill-9 temp residue on cold launch (DESK-014)
     try {
-      pruneStalePreviewCache({ storageRoot: this.storageRoot });
+      pruneStalePreviewCache({
+        storageRoot: this.storageRoot,
+        includeOsTemp: true,
+        staleTmpMaxAgeMs: 60_000,
+        staleOsTmpMaxAgeMs: 60_000
+      });
     } catch {
       // non-fatal startup maintenance
     }
 
-    // Warm up hardware encoder probe asynchronously so Settings shows true GPU badge on first open
+    // Warm up hardware encoder probe & schedule orphan EffectsAssets GC asynchronously (BUG-055)
     if (!process.env.VITEST) {
       void getPreferredHardwareVideoArgs()
         .then(() => {
@@ -511,6 +883,15 @@ export class StudioController {
         .catch(() => {
           // non-fatal probe warm-up
         });
+      this.orphanAssetsIdleTimer = setTimeout(() => {
+        this.orphanAssetsIdleTimer = null;
+        this.runOrphanEffectsAssetsPrune();
+      }, 1500);
+      this.orphanAssetsIdleTimer.unref?.();
+      this.orphanAssetsInterval = setInterval(() => {
+        this.runOrphanEffectsAssetsPrune();
+      }, 6 * 3600 * 1000);
+      this.orphanAssetsInterval.unref?.();
     }
   }
 
@@ -522,12 +903,102 @@ export class StudioController {
     return this.queueRunner.hasStopRequested;
   }
 
+  getActiveBackgroundWorkCount(): number {
+    return (
+      this.taskQueue.length +
+      (this.whisperDownload ? 1 : 0) +
+      (this.importingProjectID ? 1 : 0) +
+      this.activeAsyncImports
+    );
+  }
+
+  getActiveBackgroundStatusSummary(): {
+    count: number;
+    phase: string;
+    progressFraction: number | null;
+  } {
+    const count = this.getActiveBackgroundWorkCount();
+    const jobPhase = this.activeJobPhase.trim();
+    const importPhase = this.importPhase.trim();
+    const dl = this.whisperDownload;
+    let phase = jobPhase || importPhase;
+    if (!phase && dl) {
+      phase = `下载 Whisper 模型：${dl.model}`;
+    } else if (!phase && this.stitchToEffectsInFlight.size > 0) {
+      phase = '正在渲染串联组合送入特效台…';
+    }
+
+    let progressFraction: number | null = null;
+    if (dl && dl.expected > 0 && Number.isFinite(dl.written)) {
+      progressFraction = Math.max(0, Math.min(1, dl.written / dl.expected));
+    } else if (phase) {
+      const ratioMatch = /\((\d+)\s*\/\s*(\d+)(?:[^)]*)\)/.exec(phase);
+      if (ratioMatch) {
+        const cur = Number.parseInt(ratioMatch[1], 10);
+        const total = Number.parseInt(ratioMatch[2], 10);
+        if (Number.isFinite(cur) && Number.isFinite(total) && total > 0 && cur >= 0 && cur <= total) {
+          progressFraction = Math.max(0.02, Math.min(0.99, cur / total));
+        }
+      }
+    }
+
+    return { count, phase, progressFraction };
+  }
+
+  /**
+   * Cancels all active/queued background tasks and child processes without
+   * permanently disposing StudioController so the app can keep working if
+   * reopened from Dock/Tray (fixes macOS "abort tasks & close" lifecycle).
+   */
+  cancelAllBackgroundWork(): void {
+    if (this.disposed) return;
+    this.queueRunner.cancelAllJobs();
+    if (this.whisperAbortController) {
+      try {
+        this.whisperAbortController.abort();
+      } catch {
+        // ignore
+      }
+      this.whisperAbortController = null;
+    }
+    for (const ctrl of Array.from(this.activeAuxiliaryAbortControllers)) {
+      try {
+        ctrl.abort(new DOMException('已取消', 'AbortError'));
+      } catch {
+        // ignore
+      }
+    }
+    this.activeAuxiliaryAbortControllers.clear();
+    killAllActiveTools();
+    this.flushSyncNow();
+    this.emitState();
+  }
+
   dispose(): void {
     this.disposed = true;
+    if (this.orphanAssetsIdleTimer) {
+      clearTimeout(this.orphanAssetsIdleTimer);
+      this.orphanAssetsIdleTimer = null;
+    }
+    if (this.orphanAssetsInterval) {
+      clearInterval(this.orphanAssetsInterval);
+      this.orphanAssetsInterval = null;
+    }
     this.persistence.dispose();
     this.watcher.stop();
     this.queueRunner.abortAll();
+    for (const jobID of Array.from(this.jobSettledWaiters.keys())) {
+      this.resolveJobSettledWaiters(jobID);
+    }
     this.whisperAbortController?.abort();
+    for (const ctrl of Array.from(this.activeAuxiliaryAbortControllers)) {
+      try {
+        ctrl.abort(new DOMException('已取消', 'AbortError'));
+      } catch {
+        // ignore
+      }
+    }
+    this.activeAuxiliaryAbortControllers.clear();
     killAllActiveTools();
     disposeThumbnails();
   }
@@ -542,9 +1013,12 @@ export class StudioController {
 
   private startWatchingMediaLibrary(): void {
     this.watcher.start(this.displaySettings.mediaLibraryFolderPath, () => {
+      const root = this.displaySettings.mediaLibraryFolderPath;
       this.diskCache.clear();
-      this.mediaLibrarySnapshot = scanUnifiedMediaLibrary(this.displaySettings.mediaLibraryFolderPath);
-      this.effectsFontsSnapshot = scanEffectsFonts(this.displaySettings.mediaLibraryFolderPath);
+      this.mediaLibrarySnapshot = scanUnifiedMediaLibrary(root);
+      this.effectsFontsSnapshot = scanEffectsFontsFromSection(root, this.mediaLibrarySnapshot.fonts);
+      this.lastMediaRootMtimeSig = this.computeMediaRootMtimeSignature(root);
+      this.bumpMediaPathRevision();
       this.emitState();
     });
   }
@@ -609,8 +1083,38 @@ export class StudioController {
   }
 
   clearIssue(): StudioStateSnapshot {
+    // Keep corrupted-library lock warning visible while locked (BUG-017)
+    if (this.locked) return this.emitState();
     this.issue = '';
     return this.emitState();
+  }
+
+  /**
+   * Opens the application data directory (`storageRoot`) even while the library
+   * is read-only locked so users can inspect or manually restore backups (DESK-001).
+   */
+  async openStorageFolder(): Promise<void> {
+    fs.mkdirSync(this.storageRoot, { recursive: true });
+    await this.openInFileManager(this.storageRoot, false);
+  }
+
+  /**
+   * Backs up a corrupt `library.json` to `.corrupt-<ts>`, resets a clean empty
+   * library on disk, and lifts the read-only lock so the user is never deadlocked (DESK-001).
+   */
+  resetCorruptLibrary(): StudioStateSnapshot {
+    if (!this.locked) {
+      return this.emitState();
+    }
+    const { library, backupPath } = backupCorruptLibraryAndReset(this.storageRoot);
+    this.library = library;
+    this.locked = false;
+    this.issue = '';
+    this.message = backupPath
+      ? `已将损坏数据备份为 ${path.basename(backupPath)} 并重建空项目库，现已恢复正常读写。`
+      : '已重建空项目库，现已恢复正常读写。';
+    this.emitState();
+    return this.getSnapshot();
   }
 
   setStatusMessage(msg: string): StudioStateSnapshot {
@@ -658,9 +1162,12 @@ export class StudioController {
     // Annotate disk existence flags & inferred module using TTL cache (avoids sync syscall storm)
     const annotatedProjects = this.library.projects.map((p) => ({
       ...p,
+      pinned: Boolean(p.pinned),
+      archived: Boolean(p.archived),
       exports: p.exports.map((e) => ({
         ...e,
         module: inferExportRecordModule(e),
+        reviewStatus: normalizeExportReviewStatus(e.reviewStatus),
         existsOnDisk: this.diskCache.exists(e.path)
       })),
       effects: {
@@ -686,9 +1193,15 @@ export class StudioController {
 
     const pid = this.project.id;
     const canUndo =
-      (this.undoStacks.get(pid)?.length ?? 0) > 0 && !this.locked && !this.isProjectAnalyzing(pid);
+      (this.undoStacks.get(pid)?.length ?? 0) > 0 &&
+      !this.locked &&
+      !this.isProjectAnalyzing(pid) &&
+      !this.isProjectDirecting(pid);
     const canRedo =
-      (this.redoStacks.get(pid)?.length ?? 0) > 0 && !this.locked && !this.isProjectAnalyzing(pid);
+      (this.redoStacks.get(pid)?.length ?? 0) > 0 &&
+      !this.locked &&
+      !this.isProjectAnalyzing(pid) &&
+      !this.isProjectDirecting(pid);
     const canUndoStitch = (this.stitchUndoStacks.get(pid)?.length ?? 0) > 0 && !this.locked;
     const canRedoStitch = (this.stitchRedoStacks.get(pid)?.length ?? 0) > 0 && !this.locked;
     const canUndoEffects = (this.effectsUndoStacks.get(pid)?.length ?? 0) > 0 && !this.locked;
@@ -746,7 +1259,9 @@ export class StudioController {
   // ==========================================================================
 
   getProjectExportDir(proj: Pick<Project, 'name'> = this.project): string {
-    return path.join(this.displaySettings.exportFolderPath, sanitizeProjectFolderName(proj.name));
+    const baseRoot = this.displaySettings.exportFolderPath;
+    const maxProjDir = computeSafeExportNameBudget(path.resolve(baseRoot), 100, 48);
+    return path.join(baseRoot, sanitizeNameSegment(sanitizeProjectFolderName(proj.name), maxProjDir, '未命名项目'));
   }
 
   getModuleExportDir(module: ExportModuleKind, proj: Pick<Project, 'name'> = this.project): string {
@@ -761,7 +1276,11 @@ export class StudioController {
     const reserved = new Set<string>();
     for (const job of this.taskQueue) {
       const p = job.payload;
-      if (p.kind === 'exportSingle' || p.kind === 'renderAndSendToEffects') {
+      if (
+        p.kind === 'exportSingle' ||
+        p.kind === 'renderAndSendToEffects' ||
+        p.kind === 'stitchToEffects'
+      ) {
         if (p.destination) reserved.add(normalizeReservedPathKey(p.destination));
       } else if (p.kind === 'exportBatch' || p.kind === 'exportStitchBatch') {
         if (p.folder) reserved.add(normalizeReservedPathKey(p.folder));
@@ -771,6 +1290,9 @@ export class StudioController {
           if (t.destination) reserved.add(normalizeReservedPathKey(t.destination));
         }
       }
+    }
+    for (const auxPath of this.activeAuxiliaryDestinations) {
+      reserved.add(auxPath);
     }
     return reserved;
   }
@@ -797,6 +1319,7 @@ export class StudioController {
     module: ExportModuleKind
   ): void {
     this.diskCache.invalidateWithAncestors(targetPath, 4);
+    this.bumpMediaPathRevision();
     this.lastExportTarget = {
       path: targetPath,
       isDirectory,
@@ -1063,6 +1586,26 @@ export class StudioController {
     if (snap.removeSourceIDs && snap.removeSourceIDs.length > 0) {
       const rmSet = new Set(snap.removeSourceIDs);
       proj.sources = proj.sources.filter((s) => !rmSet.has(s.id));
+      // Cascade-clean montage-linked stitch slots & combinations referencing removed sources on Redo (BUG-023)
+      const usesRemoved = (sit: StitchItem): boolean =>
+        sit.payload.kind === 'montage' &&
+        (sit.payload.clips.some((c) => rmSet.has(c.source)) ||
+          sit.payload.sourceRefs.some((r) => rmSet.has(r.id)));
+      let stitchTouched = false;
+      for (const slot of proj.stitch.slots) {
+        const prevLen = slot.items.length;
+        slot.items = slot.items.filter((sit) => !usesRemoved(sit));
+        if (slot.items.length !== prevLen) stitchTouched = true;
+      }
+      const prevCombos = proj.stitch.combinations.length;
+      proj.stitch.combinations = proj.stitch.combinations.filter(
+        (combo) => !combo.segments.some((seg) => usesRemoved(seg.item))
+      );
+      if (proj.stitch.combinations.length !== prevCombos) stitchTouched = true;
+      if (stitchTouched) {
+        this.stitchUndoStacks.delete(proj.id);
+        this.stitchRedoStacks.delete(proj.id);
+      }
     }
     proj.clips = structuredClone(snap.clips);
     proj.montageCandidates = structuredClone(snap.montageCandidates);
@@ -1072,6 +1615,7 @@ export class StudioController {
     proj.lastCandidateSourceIDs = [...snap.lastCandidateSourceIDs];
     proj.target = snap.target;
     proj.updatedAt = Date.now();
+    this.bumpMediaPathRevision();
   }
 
   private buildInverseTimelineSnapshot(proj: Project, target: TimelineSnapshot): TimelineSnapshot {
@@ -1100,6 +1644,7 @@ export class StudioController {
     if (stack.length > 40) stack.shift();
     this.undoStacks.set(projectID, stack);
     this.redoStacks.delete(projectID);
+    this.pruneInactiveProjectHistory(projectID);
   }
 
   recordTimelineMutation(
@@ -1123,16 +1668,23 @@ export class StudioController {
 
   undoTimeline(): StudioStateSnapshot {
     const proj = this.project;
-    if (!proj || this.locked || this.isProjectAnalyzing(proj.id)) return this.emitState();
+    if (
+      !proj ||
+      this.locked ||
+      this.isProjectAnalyzing(proj.id) ||
+      this.isProjectDirecting(proj.id)
+    ) {
+      return this.emitState();
+    }
     const stack = this.undoStacks.get(proj.id) ?? [];
     const previous = stack[stack.length - 1];
     if (!previous) return this.emitState();
     if (
       ((previous.restoreSources && previous.restoreSources.length > 0) ||
         (previous.removeSourceIDs && previous.removeSourceIDs.length > 0)) &&
-      (this.isProjectDirecting(proj.id) || this.isProjectTranslating(proj.id))
+      this.isProjectTranslating(proj.id)
     ) {
-      this.issue = '当前项目正在执行 AI 任务，请等待完成后再撤销剧集变更。';
+      this.issue = '当前项目正在执行 AI 翻译任务，请等待完成后再撤销剧集变更。';
       return this.emitState();
     }
     stack.pop();
@@ -1156,16 +1708,23 @@ export class StudioController {
 
   redoTimeline(): StudioStateSnapshot {
     const proj = this.project;
-    if (!proj || this.locked || this.isProjectAnalyzing(proj.id)) return this.emitState();
+    if (
+      !proj ||
+      this.locked ||
+      this.isProjectAnalyzing(proj.id) ||
+      this.isProjectDirecting(proj.id)
+    ) {
+      return this.emitState();
+    }
     const redo = this.redoStacks.get(proj.id) ?? [];
     const next = redo[redo.length - 1];
     if (!next) return this.emitState();
     if (
       ((next.restoreSources && next.restoreSources.length > 0) ||
         (next.removeSourceIDs && next.removeSourceIDs.length > 0)) &&
-      (this.isProjectDirecting(proj.id) || this.isProjectTranslating(proj.id))
+      this.isProjectTranslating(proj.id)
     ) {
-      this.issue = '当前项目正在执行 AI 任务，请等待完成后再重做剧集变更。';
+      this.issue = '当前项目正在执行 AI 翻译任务，请等待完成后再重做剧集变更。';
       return this.emitState();
     }
     redo.pop();
@@ -1190,13 +1749,16 @@ export class StudioController {
   recordReorderSnapshot(previousClips: Clip[]): StudioStateSnapshot {
     if (this.locked) return this.emitState();
     const proj = this.project;
+    if (this.isProjectAnalyzing(proj.id) || this.isProjectDirecting(proj.id)) {
+      return this.emitState();
+    }
     if (JSON.stringify(previousClips) !== JSON.stringify(proj.clips)) {
       const before = this.captureTimelineSnapshot(proj);
       before.clips = structuredClone(previousClips);
       proj.updatedAt = Date.now();
       this.pushUndoSnapshot(proj.id, before);
       this.persist();
-      this.message = '已调整片段顺序（可用 ⌘Z 撤销）。';
+      this.message = `已调整片段顺序（可用 ${this.undoShortcutLabel()} 撤销）。`;
     }
     return this.emitState();
   }
@@ -1222,6 +1784,7 @@ export class StudioController {
     if (stack.length > 40) stack.shift();
     this.stitchUndoStacks.set(projectID, stack);
     this.stitchRedoStacks.delete(projectID);
+    this.pruneInactiveProjectHistory(projectID);
   }
 
   recordStitchMutation(
@@ -1261,6 +1824,7 @@ export class StudioController {
 
     proj.stitch = structuredClone(previous.stitch);
     proj.updatedAt = Date.now();
+    this.bumpMediaPathRevision();
     this.persist();
     this.issue = '';
     this.message = previous.actionName
@@ -1285,6 +1849,7 @@ export class StudioController {
 
     proj.stitch = structuredClone(next.stitch);
     proj.updatedAt = Date.now();
+    this.bumpMediaPathRevision();
     this.persist();
     this.issue = '';
     this.message = next.actionName
@@ -1310,6 +1875,44 @@ export class StudioController {
     };
   }
 
+  private maxEffectsUndoStepsForProject(proj: Project | undefined): number {
+    if (!proj) return 40;
+    const totalCues = (proj.effects.items ?? []).reduce(
+      (sum, it) => sum + (it.subtitleCues?.length ?? 0),
+      0
+    );
+    // Dynamically bound deep-cloned undo depth on heavy subtitle projects to avoid +100MB V8 heap blowups (BUG-053)
+    if (totalCues >= 400) return 10;
+    if (totalCues >= 150) return 20;
+    return 40;
+  }
+
+  private pruneInactiveProjectHistory(activeProjectID: string): void {
+    const prunePair = <T>(
+      undoMap: Map<string, T[]>,
+      redoMap: Map<string, T[]>
+    ): void => {
+      const inactiveIDs = Array.from(new Set([...undoMap.keys(), ...redoMap.keys()])).filter(
+        (id) => id !== activeProjectID
+      );
+      // Keep at most 1 inactive project with <= 5 steps; evict older inactive projects cleanly (BUG-053)
+      while (inactiveIDs.length > 1) {
+        const dropID = inactiveIDs.shift()!;
+        undoMap.delete(dropID);
+        redoMap.delete(dropID);
+      }
+      for (const keepID of inactiveIDs) {
+        const u = undoMap.get(keepID);
+        if (u && u.length > 5) undoMap.set(keepID, u.slice(-5));
+        const r = redoMap.get(keepID);
+        if (r && r.length > 5) redoMap.set(keepID, r.slice(-5));
+      }
+    };
+    prunePair(this.undoStacks, this.redoStacks);
+    prunePair(this.stitchUndoStacks, this.stitchRedoStacks);
+    prunePair(this.effectsUndoStacks, this.effectsRedoStacks);
+  }
+
   private pushEffectsUndoSnapshot(projectID: string, snap: EffectsSnapshot): void {
     const stack = this.effectsUndoStacks.get(projectID) ?? [];
     const top = stack[stack.length - 1];
@@ -1325,9 +1928,11 @@ export class StudioController {
       return;
     }
     stack.push(snap);
-    if (stack.length > 40) stack.shift();
+    const maxSteps = this.maxEffectsUndoStepsForProject(this.projectByID(projectID));
+    while (stack.length > maxSteps) stack.shift();
     this.effectsUndoStacks.set(projectID, stack);
     this.effectsRedoStacks.delete(projectID);
+    this.pruneInactiveProjectHistory(projectID);
   }
 
   private recordEffectsMutation(
@@ -1340,6 +1945,23 @@ export class StudioController {
     if (this.locked) return false;
     const proj = this.projectByID(projectID);
     if (!proj) return false;
+
+    // Fast path: when continuous slider coalescing already hits the active undo top, skip structuredClone + JSON.stringify (BUG-045)
+    if (coalesceKey) {
+      const stack = this.effectsUndoStacks.get(projectID);
+      const top = stack && stack.length > 0 ? stack[stack.length - 1] : undefined;
+      const now = Date.now();
+      if (top && top.coalesceKey === coalesceKey && now - top.capturedAt < 650) {
+        mutate(proj);
+        top.capturedAt = now;
+        proj.updatedAt = now;
+        this.effectsRedoStacks.delete(projectID);
+        this.persist();
+        if (actionLabel) this.message = actionLabel;
+        return true;
+      }
+    }
+
     const before = this.captureEffectsSnapshot(proj, actionName, coalesceKey);
     mutate(proj);
     const changed = JSON.stringify(before.effects) !== JSON.stringify(proj.effects);
@@ -1361,13 +1983,15 @@ export class StudioController {
     stack.pop();
     this.effectsUndoStacks.set(proj.id, stack);
 
+    const maxSteps = this.maxEffectsUndoStepsForProject(proj);
     const redo = this.effectsRedoStacks.get(proj.id) ?? [];
     redo.push(this.captureEffectsSnapshot(proj, previous.actionName));
-    if (redo.length > 40) redo.shift();
+    while (redo.length > maxSteps) redo.shift();
     this.effectsRedoStacks.set(proj.id, redo);
 
     proj.effects = structuredClone(previous.effects);
     proj.updatedAt = Date.now();
+    this.bumpMediaPathRevision();
     this.persist();
     this.issue = '';
     this.message = previous.actionName
@@ -1385,13 +2009,15 @@ export class StudioController {
     redo.pop();
     this.effectsRedoStacks.set(proj.id, redo);
 
+    const maxSteps = this.maxEffectsUndoStepsForProject(proj);
     const undo = this.effectsUndoStacks.get(proj.id) ?? [];
     undo.push(this.captureEffectsSnapshot(proj, next.actionName));
-    if (undo.length > 40) undo.shift();
+    while (undo.length > maxSteps) undo.shift();
     this.effectsUndoStacks.set(proj.id, undo);
 
     proj.effects = structuredClone(next.effects);
     proj.updatedAt = Date.now();
+    this.bumpMediaPathRevision();
     this.persist();
     this.issue = '';
     this.message = next.actionName
@@ -1405,10 +2031,19 @@ export class StudioController {
   // ==========================================================================
 
   selectProject(index: number): StudioStateSnapshot {
-    if (!this.canSwitchProjects || index < 0 || index >= this.library.projects.length) {
+    if (
+      !this.canSwitchProjects ||
+      !Number.isInteger(index) ||
+      index < 0 ||
+      index >= this.library.projects.length
+    ) {
       return this.emitState();
     }
     this.library.current = index;
+    const activeProj = this.library.projects[index];
+    if (activeProj) {
+      this.pruneInactiveProjectHistory(activeProj.id);
+    }
     this.message = '';
     this.persist();
     return this.emitState();
@@ -1421,11 +2056,22 @@ export class StudioController {
   }
 
   createProject(name: string): StudioStateSnapshot {
-    if (!this.canSwitchProjects) return this.emitState();
-    const desired = name.trim() || DEFAULT_PROJECT_NAME;
+    if (this.locked) return this.emitState();
+    if (this.importingProjectID != null) {
+      this.issue = '当前正在导入视频素材，请等待导入完成后再新建项目。';
+      return this.emitState();
+    }
+    if (this.pendingImportConflict != null) {
+      this.issue = '请先处理当前的同名素材导入冲突，再新建项目。';
+      return this.emitState();
+    }
+    const rawName = typeof name === 'string' ? name.trim() : '';
+    const desired = Array.from(rawName).slice(0, 120).join('').trim() || DEFAULT_PROJECT_NAME;
     const uniqueName = this.deduplicateProjectNameSafe(desired);
-    this.library.projects.push(createDefaultProject(uniqueName));
+    const created = createDefaultProject(uniqueName);
+    this.library.projects.push(created);
     this.library.current = this.library.projects.length - 1;
+    this.pruneInactiveProjectHistory(created.id);
     this.persist();
     this.message = `已创建项目「${uniqueName}」。`;
     return this.emitState();
@@ -1437,7 +2083,7 @@ export class StudioController {
     options?: { renameExportFolder?: boolean }
   ): StudioStateSnapshot {
     if (this.locked) return this.emitState();
-    const clean = name.trim();
+    const clean = Array.from(typeof name === 'string' ? name.trim() : '').slice(0, 120).join('').trim();
     const proj = this.projectByID(id);
     if (!clean || !proj) return this.emitState();
     if (clean === proj.name) return this.emitState();
@@ -1479,7 +2125,10 @@ export class StudioController {
             [oldDir, newDir],
             [stdOld, stdNew]
           ];
-          rewriteLibraryPaths(this.library, moves);
+          if (rewriteLibraryPaths(this.library, moves)) {
+            this.invalidateAllUndoStacksForPathMove();
+            this.bumpMediaPathRevision();
+          }
           if (this.lastExportTarget) {
             const p = this.lastExportTarget.path;
             for (const [from, to] of moves) {
@@ -1517,17 +2166,34 @@ export class StudioController {
   }
 
   deleteProject(id: string): StudioStateSnapshot {
-    if (!this.canSwitchProjects || this.isProjectQueued(id) || this.importingProjectID === id) {
+    if (
+      !this.canSwitchProjects ||
+      this.isProjectQueued(id) ||
+      this.importingProjectID === id ||
+      this.activeAuxiliaryProjectIDs.has(id)
+    ) {
       return this.emitState();
     }
     const idx = this.library.projects.findIndex((p) => p.id === id);
     if (idx < 0) return this.emitState();
+    const deletedProj = this.library.projects[idx];
     this.undoStacks.delete(id);
     this.redoStacks.delete(id);
     this.stitchUndoStacks.delete(id);
     this.stitchRedoStacks.delete(id);
     this.effectsUndoStacks.delete(id);
     this.effectsRedoStacks.delete(id);
+    // Clear stale lastExportTarget if it pointed inside the deleted project's exports (BUG-037)
+    if (this.lastExportTarget && deletedProj) {
+      const targetPath = this.lastExportTarget.path;
+      const projDir = this.getProjectExportDir(deletedProj);
+      if (
+        isPathUnderRoot(targetPath, projDir) ||
+        deletedProj.exports.some((e) => e.path === targetPath)
+      ) {
+        this.lastExportTarget = null;
+      }
+    }
     if (this.library.projects.length === 1) {
       this.library.projects = [createDefaultProject(DEFAULT_PROJECT_NAME)];
       this.library.current = 0;
@@ -1539,17 +2205,110 @@ export class StudioController {
         this.library.current = Math.max(0, this.library.current - 1);
       }
     }
-    this.persist();
+    // Synchronously flush project deletion so crash/quit right after delete cannot resurrect deleted project (BUG-037)
+    this.bumpMediaPathRevision();
+    this.persist(true);
+    return this.emitState();
+  }
+
+  updateProjectMeta(
+    projectID: string,
+    patch: { pinned?: boolean; archived?: boolean }
+  ): StudioStateSnapshot {
+    if (this.locked) return this.emitState();
+    const proj = this.projectByID(projectID);
+    if (!proj) return this.emitState();
+    let changed = false;
+    const notices: string[] = [];
+    if (patch.archived !== undefined) {
+      const nextArchived = Boolean(patch.archived);
+      if (Boolean(proj.archived) !== nextArchived) {
+        proj.archived = nextArchived;
+        changed = true;
+        if (nextArchived && proj.pinned) {
+          proj.pinned = false;
+        }
+        notices.push(nextArchived ? `已归档项目「${proj.name}」` : `已从归档恢复「${proj.name}」`);
+      }
+    }
+    if (patch.pinned !== undefined && !proj.archived) {
+      const nextPinned = Boolean(patch.pinned);
+      if (Boolean(proj.pinned) !== nextPinned) {
+        proj.pinned = nextPinned;
+        changed = true;
+        notices.push(nextPinned ? `已置顶项目「${proj.name}」` : `已取消置顶「${proj.name}」`);
+      }
+    }
+    if (changed) {
+      if (notices.length > 0) this.message = `${notices.join('，')}。`;
+      this.persist();
+    }
     return this.emitState();
   }
 
   removeExportRecord(projectID: string, exportID: string): StudioStateSnapshot {
+    return this.removeExportRecords(projectID, [exportID]);
+  }
+
+  removeExportRecords(projectID: string, exportIDs: string[]): StudioStateSnapshot {
+    if (this.locked) return this.emitState();
+    const proj = this.projectByID(projectID);
+    if (!proj || exportIDs.length === 0) return this.emitState();
+    const idSet = new Set(exportIDs);
+    const before = proj.exports.length;
+    proj.exports = proj.exports.filter((e) => !idSet.has(e.id));
+    const removed = before - proj.exports.length;
+    if (removed > 0) {
+      proj.updatedAt = Date.now();
+      this.message = `已移除 ${removed} 条导出记录（本地磁盘文件保留）。`;
+      this.persist();
+    }
+    return this.emitState();
+  }
+
+  setExportRecordsReviewStatus(
+    projectID: string,
+    exportIDs: string[],
+    reviewStatus: ExportReviewStatus
+  ): StudioStateSnapshot {
+    if (this.locked) return this.emitState();
+    const proj = this.projectByID(projectID);
+    if (!proj || exportIDs.length === 0) return this.emitState();
+    const normalized = normalizeExportReviewStatus(reviewStatus);
+    const idSet = new Set(exportIDs);
+    let updated = 0;
+    for (const rec of proj.exports) {
+      if (idSet.has(rec.id)) {
+        if (normalizeExportReviewStatus(rec.reviewStatus) !== normalized) {
+          rec.reviewStatus = normalized;
+          updated += 1;
+        }
+      }
+    }
+    if (updated > 0) {
+      this.message = `已将 ${updated} 条成片标记为「${EXPORT_REVIEW_META[normalized].label}」。`;
+      this.persist();
+    }
+    return this.emitState();
+  }
+
+  cleanMissingExportRecords(projectID: string): StudioStateSnapshot {
     if (this.locked) return this.emitState();
     const proj = this.projectByID(projectID);
     if (!proj) return this.emitState();
-    proj.exports = proj.exports.filter((e) => e.id !== exportID);
-    proj.updatedAt = Date.now();
-    this.persist();
+    for (const rec of proj.exports) {
+      this.diskCache.invalidate(rec.path);
+    }
+    const before = proj.exports.length;
+    proj.exports = proj.exports.filter((e) => Boolean(e.path) && fs.existsSync(e.path));
+    const removed = before - proj.exports.length;
+    if (removed > 0) {
+      proj.updatedAt = Date.now();
+      this.message = `已清理「${proj.name}」的 ${removed} 条磁盘失效记录。`;
+      this.persist();
+    } else {
+      this.message = `「${proj.name}」的全部成品文件均正常存在。`;
+    }
     return this.emitState();
   }
 
@@ -1591,19 +2350,43 @@ export class StudioController {
   private expandVideoPaths(paths: string[]): string[] {
     const out: string[] = [];
     const seen = new Set<string>();
+    const visitedDirs = new Set<string>();
     const walk = (p: string) => {
-      if (out.length >= 500 || !fs.existsSync(p)) return;
-      const st = fs.statSync(p);
+      if (out.length >= 500) return;
+      let st: fs.Stats;
+      try {
+        st = fs.statSync(p);
+      } catch {
+        return;
+      }
       if (st.isDirectory()) {
-        const entries = fs
-          .readdirSync(p, { withFileTypes: true })
-          .filter((e) => !e.name.startsWith('.'))
-          .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+        let realDir: string;
+        try {
+          realDir = fs.realpathSync(p);
+        } catch {
+          return;
+        }
+        if (visitedDirs.has(realDir)) return;
+        visitedDirs.add(realDir);
+        let entries: fs.Dirent[];
+        try {
+          entries = fs
+            .readdirSync(p, { withFileTypes: true })
+            .filter((e) => !e.name.startsWith('.'))
+            .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+        } catch {
+          return;
+        }
         for (const e of entries) walk(path.join(p, e.name));
       } else if (st.isFile()) {
         const ext = path.extname(p).slice(1).toLowerCase();
         if (!ALLOWED_VIDEO_EXTENSIONS.has(ext)) return;
-        const std = fs.realpathSync(p);
+        let std: string;
+        try {
+          std = fs.realpathSync(p);
+        } catch {
+          return;
+        }
         if (!seen.has(std)) {
           seen.add(std);
           out.push(std);
@@ -1682,36 +2465,52 @@ export class StudioController {
       let added = 0;
       let duplicates = 0;
       let relinked = 0;
+      let clearedErrors = 0;
       let reusedCrossProject = 0;
       const conflictItems: ImportConflictItem[] = [];
 
-      const findCrossProjectAnalyzed = (item: Source): Source | null => {
-        for (const p of this.library.projects) {
-          for (const s of p.sources) {
-            if (
-              s.hash === item.hash &&
-              s.audio === item.audio &&
-              !s.forcedLanguage &&
-              s.highlights != null
-            ) {
-              return s;
-            }
+      // Build O(1) lookup maps once before iterating inspectedItems to avoid O(N^2) sync fs.realpathSync storm (BUG-050)
+      const safeRealPathFast = (fp: string): string => {
+        try {
+          return fs.realpathSync(fp);
+        } catch {
+          return fp;
+        }
+      };
+      const sourceByPath = new Map<string, Source>();
+      const sourceByHash = new Map<string, Source>();
+      const sourceByNormStem = new Map<string, Source>();
+      let runningMaxEp = 0;
+      for (const s of targetProject.sources) {
+        sourceByPath.set(safeRealPathFast(s.path), s);
+        if (s.hash && !sourceByHash.has(s.hash)) sourceByHash.set(s.hash, s);
+        const normS = SourceLanguageHelper.normalizedStem(pathStem(s.path));
+        if (normS && !sourceByNormStem.has(normS)) sourceByNormStem.set(normS, s);
+        if (s.episode > runningMaxEp) runningMaxEp = s.episode;
+      }
+
+      const crossProjectAnalyzed = new Map<string, Source>();
+      for (const p of this.library.projects) {
+        for (const s of p.sources) {
+          if (s.hash && !s.forcedLanguage && s.highlights != null) {
+            const key = `${s.hash}|${s.audio ?? 'null'}`;
+            if (!crossProjectAnalyzed.has(key)) crossProjectAnalyzed.set(key, s);
           }
         }
-        return null;
-      };
+      }
 
       for (const rawItem of inspectedItems) {
-        let item = { ...rawItem };
-        const stdItemPath = fs.existsSync(item.path) ? fs.realpathSync(item.path) : item.path;
+        const item = { ...rawItem };
+        const stdItemPath = safeRealPathFast(item.path);
 
-        // Step 1: Same disk path
-        const samePathSrc = targetProject.sources.find(
-          (s) => (fs.existsSync(s.path) ? fs.realpathSync(s.path) : s.path) === stdItemPath
-        );
+        // Step 1: Same disk path (O(1))
+        const samePathSrc = sourceByPath.get(stdItemPath);
         if (samePathSrc) {
           if (samePathSrc.hash === item.hash) {
-            samePathSrc.error = null;
+            if (samePathSrc.error) {
+              samePathSrc.error = null;
+              clearedErrors += 1;
+            }
             duplicates += 1;
             continue;
           }
@@ -1735,23 +2534,22 @@ export class StudioController {
           continue;
         }
 
-        // Step 2: Different path, identical content hash
-        const sameHashSrc = targetProject.sources.find((s) => s.hash === item.hash);
+        // Step 2: Different path, identical content hash (O(1))
+        const sameHashSrc = item.hash ? sourceByHash.get(item.hash) : undefined;
         if (sameHashSrc) {
           duplicates += 1;
           if (!fs.existsSync(sameHashSrc.path)) {
             sameHashSrc.path = item.path;
             sameHashSrc.error = null;
+            sourceByPath.set(stdItemPath, sameHashSrc);
             relinked += 1;
           }
           continue;
         }
 
-        // Step 3: Different path, same normalized filename stem, different hash
+        // Step 3: Different path, same normalized filename stem, different hash (O(1))
         const incomingNormStem = SourceLanguageHelper.normalizedStem(pathStem(item.path));
-        const sameStemSrc = targetProject.sources.find(
-          (s) => SourceLanguageHelper.normalizedStem(pathStem(s.path)) === incomingNormStem
-        );
+        const sameStemSrc = incomingNormStem ? sourceByNormStem.get(incomingNormStem) : undefined;
         if (sameStemSrc) {
           conflictItems.push({
             id: makeUUID(),
@@ -1775,10 +2573,10 @@ export class StudioController {
 
         // Step 4: Brand new episode
         const parsedEp = EpisodeParser.parse(pathStem(item.path));
-        const maxEp = targetProject.sources.reduce((m, s) => Math.max(m, s.episode), 0);
-        item.episode = parsedEp ?? maxEp + 1;
+        item.episode = parsedEp ?? runningMaxEp + 1;
+        if (item.episode > runningMaxEp) runningMaxEp = item.episode;
 
-        const cached = findCrossProjectAnalyzed(item);
+        const cached = crossProjectAnalyzed.get(`${item.hash}|${item.audio ?? 'null'}`);
         if (cached) {
           item.through = cached.through;
           item.segments = structuredClone(cached.segments);
@@ -1795,6 +2593,11 @@ export class StudioController {
         }
 
         targetProject.sources.push(item);
+        sourceByPath.set(stdItemPath, item);
+        if (item.hash && !sourceByHash.has(item.hash)) sourceByHash.set(item.hash, item);
+        if (incomingNormStem && !sourceByNormStem.has(incomingNormStem)) {
+          sourceByNormStem.set(incomingNormStem, item);
+        }
         added += 1;
         await ensureThumbnailCached(item, Math.min(1, item.duration / 2), this.storageRoot).catch(
           () => {}
@@ -1816,8 +2619,9 @@ export class StudioController {
         }
       }
 
-      if (added > 0 || relinked > 0 || autoRenamedTo) {
+      if (added > 0 || relinked > 0 || clearedErrors > 0 || autoRenamedTo) {
         targetProject.updatedAt = Date.now();
+        if (added > 0 || relinked > 0) this.bumpMediaPathRevision();
         this.persist();
       }
 
@@ -1847,7 +2651,7 @@ export class StudioController {
         if (parts.length > 0) this.message = parts.join('，') + '。';
       }
     } catch (err) {
-      this.issue = err instanceof Error ? err.message : String(err);
+      this.setIssueIfUnlocked(this.formatFriendlyMediaError(err));
     } finally {
       this.importingProjectID = null;
       this.importPhase = '';
@@ -1948,13 +2752,23 @@ export class StudioController {
                   ref.height = inc.height;
                 }
               }
+              // Clamp montage clips referencing the overwritten shorter source to prevent out-of-range stitch export (BUG-023)
+              sit.payload.clips = clampClipsForSource(sit.payload.clips);
             };
             for (const slot of target.stitch.slots) {
               for (const sit of slot.items) syncStitchItemRef(sit);
+              slot.items = slot.items.filter(
+                (sit) => sit.payload.kind !== 'montage' || sit.payload.clips.length > 0
+              );
             }
             for (const combo of target.stitch.combinations) {
               for (const seg of combo.segments) syncStitchItemRef(seg.item);
             }
+            target.stitch.combinations = target.stitch.combinations.filter((combo) =>
+              combo.segments.every(
+                (seg) => seg.item.payload.kind !== 'montage' || seg.item.payload.clips.length > 0
+              )
+            );
             preserved += 1;
           } else {
             old.path = inc.path;
@@ -2022,10 +2836,15 @@ export class StudioController {
     });
 
     if (overwritten > 0 || preserved > 0) {
-      // Source metadata/timestamps changed in place; clear stale timeline undo/redo snapshots
+      // Source metadata/timestamps changed in place; clear stale timeline AND stitch undo/redo snapshots (BUG-023)
       this.undoStacks.delete(proj.id);
       this.redoStacks.delete(proj.id);
+      this.stitchUndoStacks.delete(proj.id);
+      this.stitchRedoStacks.delete(proj.id);
+    }
+    if (overwritten > 0 || preserved > 0 || coexisted > 0) {
       proj.updatedAt = Date.now();
+      this.bumpMediaPathRevision();
       this.persist();
     }
 
@@ -2053,12 +2872,26 @@ export class StudioController {
     patch: Partial<{ episode: number; audio: number | null; forcedLanguage: string }>,
     invalidate = false
   ): StudioStateSnapshot {
-    if (this.locked) return this.emitState();
+    if (this.locked || !patch || typeof patch !== 'object') return this.emitState();
     const proj = this.project;
     const src = proj.sources.find((s) => s.id === sourceID);
     if (!src) return this.emitState();
+    let normalizedAudio: number | null | undefined = undefined;
+    if (patch.audio !== undefined) {
+      if (patch.audio === null) {
+        normalizedAudio = null;
+      } else if (typeof patch.audio === 'number' && Number.isInteger(patch.audio) && patch.audio >= 0 && patch.audio < 64) {
+        normalizedAudio = patch.audio;
+      }
+    }
+    const normalizedLang =
+      patch.forcedLanguage !== undefined
+        ? safeTrimmedString(patch.forcedLanguage, 32)
+        : undefined;
+    const audioChanged = normalizedAudio !== undefined && normalizedAudio !== src.audio;
+    const langChanged = normalizedLang !== undefined && normalizedLang !== src.forcedLanguage;
     if (
-      (invalidate || patch.audio !== undefined || patch.forcedLanguage !== undefined) &&
+      (invalidate || audioChanged || langChanged) &&
       (this.isProjectAnalyzing(proj.id) ||
         this.isProjectDirecting(proj.id) ||
         this.isProjectTranslating(proj.id))
@@ -2066,22 +2899,44 @@ export class StudioController {
       this.issue = '当前项目正在执行 AI 任务，请等待完成后再修改音轨或语言设置。';
       return this.emitState();
     }
-    if (patch.episode !== undefined) src.episode = Math.max(1, Math.min(9999, patch.episode));
-    if (patch.audio !== undefined) {
-      src.audio = patch.audio;
+    if (patch.episode !== undefined) {
+      src.episode = Math.round(safeFiniteNumber(patch.episode, src.episode, 1, 9999));
+    }
+    if (normalizedAudio !== undefined) {
+      src.audio = normalizedAudio;
       if (src.highlights) {
-        for (const h of src.highlights) h.audio = patch.audio;
+        for (const h of src.highlights) h.audio = normalizedAudio;
       }
       for (const c of proj.clips) {
-        if (c.source === src.id) c.audio = patch.audio;
+        if (c.source === src.id) c.audio = normalizedAudio;
       }
       for (const cand of proj.montageCandidates) {
         for (const c of cand.clips) {
-          if (c.source === src.id) c.audio = patch.audio;
+          if (c.source === src.id) c.audio = normalizedAudio;
         }
       }
+      // Keep montage-linked stitch slot & combination clip audio tracks in sync (BUG-023)
+      const syncStitchAudio = (sit: StitchItem) => {
+        if (sit.payload.kind !== 'montage') return;
+        for (const c of sit.payload.clips) {
+          if (c.source === src.id) c.audio = normalizedAudio;
+        }
+      };
+      for (const slot of proj.stitch.slots) {
+        for (const sit of slot.items) syncStitchAudio(sit);
+      }
+      for (const combo of proj.stitch.combinations) {
+        for (const seg of combo.segments) syncStitchAudio(seg.item);
+      }
+      if (audioChanged) {
+        // Clear stale audio track snapshots in undo/redo stacks (BUG-023)
+        this.undoStacks.delete(proj.id);
+        this.redoStacks.delete(proj.id);
+        this.stitchUndoStacks.delete(proj.id);
+        this.stitchRedoStacks.delete(proj.id);
+      }
     }
-    if (patch.forcedLanguage !== undefined) src.forcedLanguage = patch.forcedLanguage;
+    if (normalizedLang !== undefined) src.forcedLanguage = normalizedLang;
     if (invalidate) {
       src.segments = [];
       src.languages = [];
@@ -2137,6 +2992,8 @@ export class StudioController {
     liveProj.lastError = null;
     liveProj.lastFailedStage = null;
     liveProj.updatedAt = Date.now();
+    this.invalidateAllUndoStacksForPathMove();
+    this.bumpMediaPathRevision();
     this.persist();
     this.message = '已重新连接原片。';
     return this.emitState();
@@ -2182,15 +3039,36 @@ export class StudioController {
       proj.activeCandidateID = proj.montageCandidates[0]?.id ?? null;
     }
     proj.lastCandidateSourceIDs = proj.lastCandidateSourceIDs.filter((id) => !idSet.has(id));
+    // Cascade-clean montage-linked stitch slots & combinations referencing removed sources (BUG-023)
+    const stitchItemUsesDeletedSource = (sit: StitchItem): boolean =>
+      sit.payload.kind === 'montage' &&
+      (sit.payload.clips.some((c) => idSet.has(c.source)) ||
+        sit.payload.sourceRefs.some((r) => idSet.has(r.id)));
+    let stitchTouched = false;
+    for (const slot of proj.stitch.slots) {
+      const beforeLen = slot.items.length;
+      slot.items = slot.items.filter((sit) => !stitchItemUsesDeletedSource(sit));
+      if (slot.items.length !== beforeLen) stitchTouched = true;
+    }
+    const beforeComboLen = proj.stitch.combinations.length;
+    proj.stitch.combinations = proj.stitch.combinations.filter(
+      (combo) => !combo.segments.some((seg) => stitchItemUsesDeletedSource(seg.item))
+    );
+    if (proj.stitch.combinations.length !== beforeComboLen) stitchTouched = true;
+    if (stitchTouched) {
+      this.stitchUndoStacks.delete(proj.id);
+      this.stitchRedoStacks.delete(proj.id);
+    }
     proj.updatedAt = Date.now();
 
     this.pushUndoSnapshot(proj.id, before);
+    this.bumpMediaPathRevision();
     this.persist();
     this.issue = '';
     this.message =
       removedEntries.length === 1
-        ? '已从项目移除剧集（可用 ⌘Z 撤销）。'
-        : `已从项目移除 ${removedEntries.length} 集剧集（可用 ⌘Z 撤销）。`;
+        ? `已从项目移除剧集（可用 ${this.undoShortcutLabel()} 撤销）。`
+        : `已从项目移除 ${removedEntries.length} 集剧集（可用 ${this.undoShortcutLabel()} 撤销）。`;
     return this.emitState();
   }
 
@@ -2226,6 +3104,8 @@ export class StudioController {
         | 'budget'
         | 'focusStyle'
         | 'customFocusPrompt'
+        | 'storyContext'
+        | 'analysisVisionDetail'
         | 'translationTarget'
         | 'showTranslation'
         | 'preferredCutStyle'
@@ -2233,18 +3113,42 @@ export class StudioController {
       >
     >
   ): StudioStateSnapshot {
-    if (this.locked) return this.emitState();
-    const cleaned = { ...patch };
-    if (cleaned.translationTarget !== undefined) {
-      const raw = String(cleaned.translationTarget ?? '').trim();
-      if (!raw || raw === '__custom__') {
-        delete cleaned.translationTarget;
-      } else {
-        cleaned.translationTarget = TranslationTarget.normalizedCode(raw);
+    if (this.locked || !patch || typeof patch !== 'object') return this.emitState();
+    const proj = this.project;
+    if (patch.target !== undefined) {
+      proj.target = safeFiniteNumber(patch.target, proj.target, 5, 3600);
+    }
+    if (patch.budget !== undefined) {
+      proj.budget = safeFiniteNumber(patch.budget, proj.budget, 0, 100000);
+    }
+    if (patch.focusStyle !== undefined) {
+      proj.focusStyle = normalizeDramaFocusStyle(patch.focusStyle);
+    }
+    if (patch.customFocusPrompt !== undefined) {
+      proj.customFocusPrompt = String(patch.customFocusPrompt ?? '').slice(0, 8000);
+    }
+    if (patch.storyContext !== undefined) {
+      proj.storyContext = String(patch.storyContext ?? '').trim().slice(0, 8000);
+    }
+    if (patch.analysisVisionDetail !== undefined) {
+      proj.analysisVisionDetail = patch.analysisVisionDetail === 'high' ? 'high' : 'standard';
+    }
+    if (patch.translationTarget !== undefined) {
+      const raw = String(patch.translationTarget ?? '').trim();
+      if (raw && raw !== '__custom__') {
+        proj.translationTarget = TranslationTarget.normalizedCode(raw);
       }
     }
-    Object.assign(this.project, cleaned);
-    this.project.updatedAt = Date.now();
+    if (patch.showTranslation !== undefined) {
+      proj.showTranslation = Boolean(patch.showTranslation);
+    }
+    if (patch.preferredCutStyle !== undefined) {
+      proj.preferredCutStyle = patch.preferredCutStyle;
+    }
+    if (patch.candidateScope !== undefined) {
+      proj.candidateScope = patch.candidateScope;
+    }
+    proj.updatedAt = Date.now();
     this.persist();
     return this.emitState();
   }
@@ -2265,29 +3169,61 @@ export class StudioController {
     const analyzedChecked = proj.sources.filter(
       (s) => checkedSet.has(s.id) && (s.highlights?.length ?? 0) > 0
     );
+    const normalizedTarget =
+      params.newTarget !== undefined ? clampTargetSeconds(params.newTarget) : undefined;
     const allowed = new Set(analyzedChecked.map((s) => s.id));
     if (allowed.size === 0) {
-      if (params.newTarget !== undefined) proj.target = params.newTarget;
+      if (normalizedTarget !== undefined) proj.target = normalizedTarget;
       if (params.newScope !== undefined) proj.candidateScope = params.newScope;
       if (params.newCutStyle !== undefined) proj.preferredCutStyle = params.newCutStyle;
       this.persist();
       return this.emitState();
     }
 
+    const prevClipsSig = clipListSignature(proj.clips);
+    const prevCandSigs = proj.montageCandidates.map((c) => clipListSignature(c.clips)).join('||');
+    const isPureReshuffle =
+      params.incrementSeed &&
+      normalizedTarget === undefined &&
+      params.newScope === undefined &&
+      params.newCutStyle === undefined;
+
+    if (isPureReshuffle) {
+      const probe = structuredClone(proj);
+      probe.variationCounter += 1;
+      assembleProjectCandidates(probe, allowed);
+      const nextClipsSig = clipListSignature(probe.clips);
+      const nextCandSigs = probe.montageCandidates.map((c) => clipListSignature(c.clips)).join('||');
+      if (nextClipsSig === prevClipsSig && nextCandSigs === prevCandSigs) {
+        this.message = '当前高光片段数量较少，已穷尽全部排列组合，无需重复重排。';
+        return this.emitState();
+      }
+    }
+
     const label = params.incrementSeed
-      ? '已 0 秒免费重排候选方案（可用 ⌘Z 撤销）。'
-      : '已按新设置更新候选方案（可用 ⌘Z 撤销）。';
+      ? `已 0 秒免费重排候选方案（可用 ${this.undoShortcutLabel()} 撤销）。`
+      : `已按新设置更新候选方案（可用 ${this.undoShortcutLabel()} 撤销）。`;
     this.recordTimelineMutation(proj.id, label, (p) => {
-      if (params.newTarget !== undefined) p.target = params.newTarget;
+      if (normalizedTarget !== undefined) p.target = normalizedTarget;
       if (params.newScope !== undefined) p.candidateScope = params.newScope;
       if (params.newCutStyle !== undefined) p.preferredCutStyle = params.newCutStyle;
       if (params.incrementSeed) p.variationCounter += 1;
+      const prevLen = p.versions.length;
       assembleProjectCandidates(p, allowed);
+      if (p.versions.length > prevLen) {
+        // Deduplicate & bound version history at 50 (BUG-029)
+        const latest = p.versions.pop();
+        if (latest) pushProjectVersionBounded(p, latest.clips, 50);
+      }
     });
     return this.emitState();
   }
 
   applyCandidate(candidateID: string): StudioStateSnapshot {
+    if (this.isProjectAnalyzing(this.project.id) || this.isProjectDirecting(this.project.id)) {
+      this.issue = '当前项目正在执行 AI 分析或编排，请等待完成后再切换方案。';
+      return this.emitState();
+    }
     const cand = this.project.montageCandidates.find((c) => c.id === candidateID);
     if (!cand) return this.emitState();
     this.recordTimelineMutation(
@@ -2299,6 +3235,10 @@ export class StudioController {
   }
 
   appendClipsToTimeline(clips: Clip[], actionLabel: string): StudioStateSnapshot {
+    if (this.isProjectAnalyzing(this.project.id) || this.isProjectDirecting(this.project.id)) {
+      this.issue = '当前项目正在执行 AI 分析或编排，请等待完成后再修改时间线。';
+      return this.emitState();
+    }
     if (clips.length === 0) return this.emitState();
     this.recordTimelineMutation(this.project.id, actionLabel, (proj) => {
       for (const raw of clips) {
@@ -2318,7 +3258,14 @@ export class StudioController {
   }
 
   replaceTimelineClip(targetClipID: string, clip: Clip): StudioStateSnapshot {
-    this.recordTimelineMutation(this.project.id, '已替换时间线片段（可用 ⌘Z 撤销）。', (proj) => {
+    if (this.isProjectAnalyzing(this.project.id) || this.isProjectDirecting(this.project.id)) {
+      this.issue = '当前项目正在执行 AI 分析或编排，请等待完成后再修改时间线。';
+      return this.emitState();
+    }
+    this.recordTimelineMutation(
+      this.project.id,
+      `已替换时间线片段（可用 ${this.undoShortcutLabel()} 撤销）。`,
+      (proj) => {
       const idx = proj.clips.findIndex((c) => c.id === targetClipID);
       if (idx >= 0) {
         proj.clips[idx] = { ...clip, id: targetClipID };
@@ -2328,6 +3275,10 @@ export class StudioController {
   }
 
   setTimelineClips(clips: Clip[], actionLabel: string): StudioStateSnapshot {
+    if (this.isProjectAnalyzing(this.project.id) || this.isProjectDirecting(this.project.id)) {
+      this.issue = '当前项目正在执行 AI 分析或编排，请等待完成后再修改时间线。';
+      return this.emitState();
+    }
     this.recordTimelineMutation(this.project.id, actionLabel, (proj) => {
       proj.clips = clips;
     });
@@ -2337,11 +3288,10 @@ export class StudioController {
   saveTimelineVersion(): StudioStateSnapshot {
     if (this.locked) return this.emitState();
     if (this.project.clips.length === 0) return this.emitState();
-    this.project.versions.push({
-      id: makeUUID(),
-      date: Date.now(),
-      clips: structuredClone(this.project.clips)
-    });
+    if (!pushProjectVersionBounded(this.project, this.project.clips, 50)) {
+      this.message = '当前时间线与最近一次快照完全一致，无需重复保存。';
+      return this.emitState();
+    }
     this.project.updatedAt = Date.now();
     this.persist();
     this.message = '已保存当前时间线版本。';
@@ -2350,6 +3300,10 @@ export class StudioController {
 
   restoreTimelineVersion(versionID: string): StudioStateSnapshot {
     if (this.locked) return this.emitState();
+    if (this.isProjectAnalyzing(this.project.id) || this.isProjectDirecting(this.project.id)) {
+      this.issue = '当前项目正在执行 AI 分析或编排，请等待完成后再恢复历史版本。';
+      return this.emitState();
+    }
     const ver = this.project.versions.find((v) => v.id === versionID);
     if (!ver) return this.emitState();
     const liveIds = new Set(this.project.sources.map((s) => s.id));
@@ -2365,7 +3319,7 @@ export class StudioController {
         : `已恢复历史剪辑版本（可用 ${this.undoShortcutLabel()} 撤销）。`;
     this.recordTimelineMutation(this.project.id, label, (proj) => {
       if (proj.clips.length > 0) {
-        proj.versions.push({ id: makeUUID(), date: Date.now(), clips: structuredClone(proj.clips) });
+        pushProjectVersionBounded(proj, proj.clips, 50);
       }
       proj.clips = validClips;
     });
@@ -2378,7 +3332,9 @@ export class StudioController {
 
   private enqueueJob(job: QueuedJob): StudioStateSnapshot {
     if (this.locked) {
-      this.issue = '当前项目库处于只读保护状态，暂不可提交后台任务。';
+      if (!this.issue) {
+        this.issue = '当前项目库处于只读保护状态，暂不可提交后台任务。';
+      }
       return this.emitState();
     }
     job.lane = jobLaneForPayload(job.payload);
@@ -2398,22 +3354,45 @@ export class StudioController {
     return this.emitState();
   }
 
-  private async reconnectIfNeeded(): Promise<void> {
+  private async reconnectIfNeeded(signal?: AbortSignal): Promise<void> {
+    if (this.locked) return;
+    if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
     if (this.reconnectPromise) {
-      return await this.reconnectPromise;
+      if (!signal) {
+        return await this.reconnectPromise;
+      }
+      let onAbort: (() => void) | null = null;
+      const abortPromise = new Promise<never>((_, reject) => {
+        onAbort = () => reject(new DOMException('已取消', 'AbortError'));
+        signal.addEventListener('abort', onAbort, { once: true });
+      });
+      try {
+        return await Promise.race([this.reconnectPromise, abortPromise]);
+      } finally {
+        if (onAbort) signal.removeEventListener('abort', onAbort);
+      }
     }
     const run = (async () => {
       try {
-        const changed = await reconnectOfflineAssets(this.library, [
-          this.displaySettings.mediaLibraryFolderPath,
-          this.displaySettings.exportFolderPath
-        ]);
+        const changed = await reconnectOfflineAssets(
+          this.library,
+          [
+            this.displaySettings.mediaLibraryFolderPath,
+            this.displaySettings.exportFolderPath
+          ],
+          signal
+        );
         if (changed) {
           this.diskCache.clear();
+          this.invalidateAllUndoStacksForPathMove();
+          this.bumpMediaPathRevision();
           this.persist();
           this.emitState();
         }
-      } catch {
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError' || signal?.aborted) {
+          throw err;
+        }
         // non-fatal best-effort reconnect
       }
     })();
@@ -2445,7 +3424,7 @@ export class StudioController {
               ? '台词翻译'
               : job.payload.kind === 'transcribeEffectsSubtitles'
                 ? '字幕识别'
-                : job.payload.kind === 'exportStitchBatch'
+                : job.payload.kind === 'exportStitchBatch' || job.payload.kind === 'stitchToEffects'
                   ? '拼接导出'
                   : job.payload.kind === 'exportEffectsV2Batch'
                     ? '特效渲染'
@@ -2454,7 +3433,7 @@ export class StudioController {
       this.persist();
     }
     if (job.projectID === this.project.id) {
-      this.issue = msg;
+      this.setIssueIfUnlocked(msg);
     } else {
       this.message = `后台任务「${job.projectName}」失败：${msg}`;
     }
@@ -2541,7 +3520,7 @@ export class StudioController {
         throw new Error(`请先在「接口设置」中填写 ${vs.provider} 语音转写 API Key 后再分析。`);
       }
 
-      let spent = 0;
+      let spent = this.getProjectSpentUSD(proj);
       const perEpisodeReserve = new Map<string, number>();
       const totalReservedExcluding = (excludeSid: string): number => {
         let sum = 0;
@@ -2589,16 +3568,27 @@ export class StudioController {
             }
             perEpisodeReserve.set(sid, curEpisodeReserved + next);
           };
+          const releaseReserve = (amount: number) => {
+            if (!Number.isFinite(amount) || amount <= 0) return;
+            const cur = perEpisodeReserve.get(sid) ?? 0;
+            const next = Math.max(0, cur - amount);
+            if (next <= 1e-9) perEpisodeReserve.delete(sid);
+            else perEpisodeReserve.set(sid, next);
+          };
           const save = (changed: Source, status: string) => {
             const curIdx = proj.sources.findIndex((s) => s.id === changed.id);
-            if (curIdx >= 0) proj.sources[curIdx] = changed;
+            let liveEpisode = changed.episode;
+            if (curIdx >= 0) {
+              proj.sources[curIdx] = mergeSourceAnalysisFields(proj.sources[curIdx], changed);
+              liveEpisode = proj.sources[curIdx].episode;
+            }
             const newCost = changed.aiCost + changed.voiceCost;
             spent += Math.max(0, newCost - prevCost);
             prevCost = newCost;
             perEpisodeReserve.delete(sid);
             const concHint = episodeConcurrency > 1 ? ` · ${episodeConcurrency}集并行` : '';
             reportPhase(
-              `(${completedEpisodes}/${totalEpisodes}${concHint}) 第 ${changed.episode} 集 · ${status}`
+              `(${completedEpisodes}/${totalEpisodes}${concHint}) 第 ${liveEpisode} 集 · ${status}`
             );
             this.persist();
           };
@@ -2614,18 +3604,25 @@ export class StudioController {
               bailianVision: vs.vision === '阿里云百炼' ? vs.workspace : null,
               magpieVision: vs.vision === 'Magpie' ? vs.magpie : null,
               openAIVision: vs.openAI,
+              customVisionPricing: vs.customVisionPricing,
+              visionDetail: proj.analysisVisionDetail ?? 'standard',
               localWhisper: isLocalWhisper ? vs.whisper : null,
               whisperModelsFolder: defaultWhisperModelsFolder(this.storageRoot),
               focusInstruction: focusInst,
               signal: runSignal,
               save,
-              allow
+              allow,
+              releaseReserve
             });
             const fIdx = proj.sources.findIndex((s) => s.id === finished.id);
-            if (fIdx >= 0) proj.sources[fIdx] = finished;
+            let liveEpisode = finished.episode;
+            if (fIdx >= 0) {
+              proj.sources[fIdx] = mergeSourceAnalysisFields(proj.sources[fIdx], finished);
+              liveEpisode = proj.sources[fIdx].episode;
+            }
             completedEpisodes += 1;
             const concHint = episodeConcurrency > 1 ? ` · ${episodeConcurrency}集并行` : '';
-            reportPhase(`(${completedEpisodes}/${totalEpisodes}${concHint}) 第 ${finished.episode} 集分析完成`);
+            reportPhase(`(${completedEpisodes}/${totalEpisodes}${concHint}) 第 ${liveEpisode} 集分析完成`);
             this.persist();
             this.emitState();
           } finally {
@@ -2647,20 +3644,31 @@ export class StudioController {
           bailianVision: vs.vision === '阿里云百炼' ? vs.workspace : null,
           magpieVision: vs.vision === 'Magpie' ? vs.magpie : null,
           openAIVision: vs.openAI,
+          customVisionPricing: vs.customVisionPricing,
           signal,
           allow: async (next) => {
             if (spent + next > proj.budget) throw new Error('budget');
           }
         });
+        // Always persist AI Director cost even if returned candidates were empty or matched existing timeline (BUG-019 / BUG-037)
+        if (dirRes.cost > 0 || dirRes.input > 0 || dirRes.output > 0) {
+          this.recordProjectCost(proj, {
+            aiCost: dirRes.cost,
+            inputTokens: dirRes.input,
+            outputTokens: dirRes.output
+          });
+        }
         if (dirRes.candidates.length > 0) {
           aiCandidates = dirRes.candidates;
-          if (proj.sources[0]) {
-            proj.sources[0].aiCost += dirRes.cost;
-            proj.sources[0].inputTokens += dirRes.input;
-            proj.sources[0].outputTokens += dirRes.output;
-          }
         }
       } catch (err) {
+        if (err instanceof TruncatedUsageError) {
+          this.recordProjectCost(proj, {
+            aiCost: err.cost,
+            inputTokens: err.inputTokens,
+            outputTokens: err.outputTokens
+          });
+        }
         if ((err as Error)?.name === 'AbortError' || signal.aborted) {
           throw err;
         }
@@ -2670,7 +3678,7 @@ export class StudioController {
       this.recordTimelineMutation(proj.id, `「${proj.name}」分析完成。`, (target) => {
         if (aiCandidates) {
           if (target.clips.length > 0) {
-            target.versions.push({ id: makeUUID(), date: Date.now(), clips: structuredClone(target.clips) });
+            pushProjectVersionBounded(target, target.clips, 50);
           }
           target.montageCandidates = aiCandidates;
           target.lastCandidateSourceIDs = activeAnalyzedSources(target, candAllowed).map((s) => s.id);
@@ -2679,7 +3687,12 @@ export class StudioController {
             target.montageCandidates[0];
           if (chosen) applyCandidateToProject(target, chosen);
         } else {
+          const prevLen = target.versions.length;
           assembleProjectCandidates(target, candAllowed);
+          if (target.versions.length > prevLen) {
+            const latest = target.versions.pop();
+            if (latest) pushProjectVersionBounded(target, latest.clips, 50);
+          }
         }
         this.clearProjectLaneError(target, 'ai');
       });
@@ -2688,7 +3701,7 @@ export class StudioController {
 
     if (p.kind === 'translate') {
       const { gptKey, vs } = this.resolveCredentials();
-      let spent = 0;
+      let spent = this.getProjectSpentUSD(proj);
       let totalCount = 0;
       let completedEpisodes = 0;
       const totalEpisodes = p.sourceIDs.length;
@@ -2713,6 +3726,13 @@ export class StudioController {
           const src = proj.sources[idx];
           let prevCost = src.aiCost;
           const concHint = translateConcurrency > 1 ? ` · ${translateConcurrency}集并行` : '';
+          const releaseReserve = (amount: number) => {
+            if (!Number.isFinite(amount) || amount <= 0) return;
+            const cur = perEpisodeReserve.get(sid) ?? 0;
+            const next = Math.max(0, cur - amount);
+            if (next <= 1e-9) perEpisodeReserve.delete(sid);
+            else perEpisodeReserve.set(sid, next);
+          };
           try {
             const res = await this.analysisRunner.translateSegments({
               original: src,
@@ -2722,6 +3742,7 @@ export class StudioController {
               bailianVision: vs.vision === '阿里云百炼' ? vs.workspace : null,
               magpieVision: vs.vision === 'Magpie' ? vs.magpie : null,
               openAIVision: vs.openAI,
+              customVisionPricing: vs.customVisionPricing,
               signal: runSignal,
               allow: async (next) => {
                 if (runSignal.aborted) throw new DOMException('已取消', 'AbortError');
@@ -2732,24 +3753,33 @@ export class StudioController {
                 }
                 perEpisodeReserve.set(sid, curEpisodeReserved + next);
               },
+              releaseReserve,
               save: (changed, status) => {
                 const ci = proj.sources.findIndex((s) => s.id === changed.id);
-                if (ci >= 0) proj.sources[ci] = changed;
+                let liveEpisode = changed.episode;
+                if (ci >= 0) {
+                  proj.sources[ci] = mergeSourceTranslationFields(proj.sources[ci], changed);
+                  liveEpisode = proj.sources[ci].episode;
+                }
                 spent += Math.max(0, changed.aiCost - prevCost);
                 prevCost = changed.aiCost;
                 perEpisodeReserve.delete(sid);
                 reportPhase(
-                  `(${completedEpisodes}/${totalEpisodes}${concHint}) 第 ${changed.episode} 集 · ${status}`
+                  `(${completedEpisodes}/${totalEpisodes}${concHint}) 第 ${liveEpisode} 集 · ${status}`
                 );
                 this.persist();
               }
             });
             const ci = proj.sources.findIndex((s) => s.id === res.source.id);
-            if (ci >= 0) proj.sources[ci] = res.source;
+            let liveEpisode = res.source.episode;
+            if (ci >= 0) {
+              proj.sources[ci] = mergeSourceTranslationFields(proj.sources[ci], res.source);
+              liveEpisode = proj.sources[ci].episode;
+            }
             totalCount += res.translatedCount;
             completedEpisodes += 1;
             reportPhase(
-              `(${completedEpisodes}/${totalEpisodes}${concHint}) 第 ${res.source.episode} 集翻译完成`
+              `(${completedEpisodes}/${totalEpisodes}${concHint}) 第 ${liveEpisode} 集翻译完成`
             );
             this.persist();
             this.emitState();
@@ -2769,30 +3799,44 @@ export class StudioController {
       const { gptKey, vs } = this.resolveCredentials();
       reportPhase('AI 总编导正在编排方案…');
       const allowed = new Set(p.sourceIDs);
-      const res = await this.analysisRunner.directMontage({
-        project: proj,
-        allowedSourceIDs: allowed,
-        gptKey,
-        bailianVision: vs.vision === '阿里云百炼' ? vs.workspace : null,
-        magpieVision: vs.vision === 'Magpie' ? vs.magpie : null,
-        openAIVision: vs.openAI,
-        signal,
-        allow: async (next) => {
-          if (next > proj.budget) throw new Error('预计超出当前项目预算，已暂停编排。');
+      const priorSpent = this.getProjectSpentUSD(proj);
+      let res: Awaited<ReturnType<AnalysisRunner['directMontage']>>;
+      try {
+        res = await this.analysisRunner.directMontage({
+          project: proj,
+          allowedSourceIDs: allowed,
+          gptKey,
+          bailianVision: vs.vision === '阿里云百炼' ? vs.workspace : null,
+          magpieVision: vs.vision === 'Magpie' ? vs.magpie : null,
+          openAIVision: vs.openAI,
+          customVisionPricing: vs.customVisionPricing,
+          signal,
+          allow: async (next) => {
+            if (priorSpent + next > proj.budget) throw new Error('预计超出当前项目预算，已暂停编排。');
+          }
+        });
+      } catch (err) {
+        if (err instanceof TruncatedUsageError) {
+          this.recordProjectCost(proj, {
+            aiCost: err.cost,
+            inputTokens: err.inputTokens,
+            outputTokens: err.outputTokens
+          });
         }
-      });
-      if (proj.sources[0]) {
-        proj.sources[0].aiCost += res.cost;
-        proj.sources[0].inputTokens += res.input;
-        proj.sources[0].outputTokens += res.output;
+        throw err;
       }
+      this.recordProjectCost(proj, {
+        aiCost: res.cost,
+        inputTokens: res.input,
+        outputTokens: res.output
+      });
       const primaryTitle = res.candidates[0]?.title;
       const doneMsg = primaryTitle
-        ? `AI 编排完成，已生成 ${res.candidates.length} 套方案并应用「${primaryTitle}」（可用 ⌘Z 撤销）。`
+        ? `AI 编排完成，已生成 ${res.candidates.length} 套方案并应用「${primaryTitle}」（可用 ${this.undoShortcutLabel()} 撤销）。`
         : `AI 总编导已生成 ${res.candidates.length} 套方案。`;
       this.recordTimelineMutation(proj.id, doneMsg, (target) => {
         if (target.clips.length > 0) {
-          target.versions.push({ id: makeUUID(), date: Date.now(), clips: structuredClone(target.clips) });
+          pushProjectVersionBounded(target, target.clips, 50);
         }
         target.montageCandidates = res.candidates;
         target.lastCandidateSourceIDs = activeAnalyzedSources(target, allowed).map((s) => s.id);
@@ -2871,42 +3915,50 @@ export class StudioController {
       });
 
       let doneCount = 0;
-      const poolRes = await runConcurrentPool(
-        planned,
-        concurrency,
-        async ({ cand, dest }, _idx, controls) => {
-          const runSignal = controls.signal;
-          if (runSignal.aborted) throw new DOMException('已取消', 'AbortError');
-          const curConcHint = () =>
-            controls.getConcurrencyLimit() > 1 ? ` · ${controls.getConcurrencyLimit()}路并行` : '';
-          reportPhase(`批量导出 (${doneCount}/${planned.length}${curConcHint()})：${cand.title}`);
-          await renderTimeline({
-            clips: cand.clips,
-            sources: p.sourcesSnapshot,
-            destination: dest,
-            resolution: p.resolution,
-            softwareThreadLimit: swThreadLimit,
-            onConcurrencyThrottle: () => controls.throttleTo(1),
-            signal: runSignal
-          });
-          this.diskCache.invalidate(dest);
-          const contentSignature = this.computeMontageSignature(
-            cand.clips,
-            p.sourcesSnapshot,
-            p.resolution
+      const poolRes = await (async () => {
+        try {
+          return await runConcurrentPool(
+            planned,
+            concurrency,
+            async ({ cand, dest }, _idx, controls) => {
+              const runSignal = controls.signal;
+              if (runSignal.aborted) throw new DOMException('已取消', 'AbortError');
+              const curConcHint = () =>
+                controls.getConcurrencyLimit() > 1 ? ` · ${controls.getConcurrencyLimit()}路并行` : '';
+              reportPhase(`批量导出 (${doneCount}/${planned.length}${curConcHint()})：${cand.title}`);
+              await renderTimeline({
+                clips: cand.clips,
+                sources: p.sourcesSnapshot,
+                destination: dest,
+                resolution: p.resolution,
+                softwareThreadLimit: swThreadLimit,
+                onConcurrencyThrottle: () => controls.throttleTo(1),
+                signal: runSignal
+              });
+              this.diskCache.invalidate(dest);
+              const contentSignature = this.computeMontageSignature(
+                cand.clips,
+                p.sourcesSnapshot,
+                p.resolution
+              );
+              const rec = await this.buildExportRecord(dest, cand.style, cand.clips.length, {
+                module: 'montage',
+                contentSignature
+              });
+              proj.exports.unshift(rec);
+              doneCount += 1;
+              proj.updatedAt = Date.now();
+              this.persist();
+              reportPhase(`批量导出 (${doneCount}/${planned.length}${curConcHint()})：${cand.title}`);
+            },
+            { signal, continueOnError: planned.length > 1 }
           );
-          const rec = await this.buildExportRecord(dest, cand.style, cand.clips.length, {
-            module: 'montage',
-            contentSignature
-          });
-          proj.exports.unshift(rec);
-          doneCount += 1;
-          proj.updatedAt = Date.now();
-          this.persist();
-          reportPhase(`批量导出 (${doneCount}/${planned.length}${curConcHint()})：${cand.title}`);
-        },
-        { signal, continueOnError: planned.length > 1 }
-      );
+        } finally {
+          if (doneCount === 0) {
+            this.removeEmptyDirQuietly(p.folder);
+          }
+        }
+      })();
 
       this.diskCache.invalidate(p.folder);
       if (doneCount === 0 && poolRes.errors.length > 0) {
@@ -2945,7 +3997,6 @@ export class StudioController {
         p.activeTemplateName !== undefined ? p.activeTemplateName : proj.stitch.activeTemplateName;
       const projectName = p.projectName ?? proj.name;
 
-      fs.mkdirSync(p.folder, { recursive: true });
       const reserved = new Set<string>();
       const tasks: Array<{
         comboIndex: number;
@@ -2988,36 +4039,45 @@ export class StudioController {
       }
 
       const { effective: concurrency } = await this.resolveEffectiveExportConcurrency();
-      await renderStitchBatch({
-        tasks: tasks.map((t) => ({ destination: t.destination, slices: t.slices })),
-        resolution: p.resolution,
-        aspectFit: p.aspectFit,
-        normalizeAudio: p.normalizeAudio,
-        concurrency,
-        dedupProfile: p.dedupProfile ?? 'off',
-        dedupForceReencode: Boolean(p.dedupForceReencode),
-        signal,
-        onProgress: (phase) => {
-          reportPhase(phase);
-        },
-        onTaskComplete: async (idx) => {
-          const t = tasks[idx];
-          if (!t) return;
-          this.diskCache.invalidate(t.destination);
-          const dedupLabel =
-            p.dedupProfile && p.dedupProfile !== 'off'
-              ? ` · ${dedupProfileShortLabel(p.dedupProfile)}`
-              : '';
-          const label = `拼接 #${String(t.comboIndex).padStart(2, '0')}${dedupLabel}`;
-          const rec = await this.buildExportRecord(t.destination, label, t.segCount, {
-            module: 'stitch',
-            contentSignature: p.dedupProfile && p.dedupProfile !== 'off' ? undefined : t.contentSignature
-          });
-          proj.exports.unshift(rec);
-          proj.updatedAt = Date.now();
-          this.persist();
+      let stitchDoneCount = 0;
+      try {
+        fs.mkdirSync(p.folder, { recursive: true });
+        await renderStitchBatch({
+          tasks: tasks.map((t) => ({ destination: t.destination, slices: t.slices })),
+          resolution: p.resolution,
+          aspectFit: p.aspectFit,
+          normalizeAudio: p.normalizeAudio,
+          concurrency,
+          dedupProfile: p.dedupProfile ?? 'off',
+          dedupForceReencode: Boolean(p.dedupForceReencode),
+          signal,
+          onProgress: (phase) => {
+            reportPhase(phase);
+          },
+          onTaskComplete: async (idx) => {
+            const t = tasks[idx];
+            if (!t) return;
+            stitchDoneCount += 1;
+            this.diskCache.invalidate(t.destination);
+            const dedupLabel =
+              p.dedupProfile && p.dedupProfile !== 'off'
+                ? ` · ${dedupProfileShortLabel(p.dedupProfile)}`
+                : '';
+            const label = `拼接 #${String(t.comboIndex).padStart(2, '0')}${dedupLabel}`;
+            const rec = await this.buildExportRecord(t.destination, label, t.segCount, {
+              module: 'stitch',
+              contentSignature: p.dedupProfile && p.dedupProfile !== 'off' ? undefined : t.contentSignature
+            });
+            proj.exports.unshift(rec);
+            proj.updatedAt = Date.now();
+            this.persist();
+          }
+        });
+      } finally {
+        if (stitchDoneCount === 0) {
+          this.removeEmptyDirQuietly(p.folder);
         }
-      });
+      }
 
       this.diskCache.invalidate(p.folder);
       this.setLastExportTarget(p.folder, true, 'stitch');
@@ -3032,6 +4092,42 @@ export class StudioController {
       return;
     }
 
+    if (p.kind === 'stitchToEffects') {
+      fs.mkdirSync(path.dirname(p.destination), { recursive: true });
+      reportPhase(`正在生成拼接底片送入特效台：${pathBasename(p.destination)}`);
+      await renderStitchBatch({
+        tasks: [{ destination: p.destination, slices: p.slices }],
+        resolution: p.resolution,
+        aspectFit: p.aspectFit,
+        normalizeAudio: p.normalizeAudio,
+        signal,
+        onProgress: (phase) => {
+          reportPhase(phase);
+        }
+      });
+      const liveProj = this.projectByID(job.projectID);
+      if (!liveProj) return;
+      const label = `拼接 #${String(p.comboIndex).padStart(2, '0')}`;
+      const rec = await this.buildExportRecord(p.destination, label, p.segCount, {
+        module: 'stitch',
+        contentSignature: p.contentSignature
+      });
+      liveProj.exports.unshift(rec);
+      this.clearProjectLaneError(liveProj, 'render');
+      this.setLastExportTarget(p.destination, false, 'stitch');
+
+      const effItem = await this.ensureEffectsItemFromVideo(
+        liveProj,
+        p.destination,
+        '拼接组合',
+        p.slotSpans
+      );
+      liveProj.updatedAt = Date.now();
+      this.persist();
+      this.message = `已导出拼接成片「${effItem.name}」并送入特效台（含 ${p.slotSpans.length} 个槽位边界）。`;
+      return;
+    }
+
     if (p.kind === 'exportEffectsV2Batch') {
       fs.mkdirSync(p.folder, { recursive: true });
       const { effective: concurrency, swThreadLimit } = await this.resolveEffectiveExportConcurrency();
@@ -3039,62 +4135,71 @@ export class StudioController {
       let doneCount = 0;
       const totalCount = p.tasks.length;
 
-      const poolRes = await runConcurrentPool(
-        p.tasks,
-        concurrency,
-        async (t, _idx, controls) => {
-          const runSignal = controls.signal;
-          if (runSignal.aborted) throw new DOMException('已取消', 'AbortError');
-          const curConcHint = () =>
-            controls.getConcurrencyLimit() > 1 ? ` · ${controls.getConcurrencyLimit()}路并行` : '';
-          fs.mkdirSync(path.dirname(t.destination), { recursive: true });
-          reportPhase(`(${doneCount}/${totalCount}${curConcHint()}) ${t.title}`);
-          await exportEffectsV2MultiLayer({
-            videoItem: t.item,
-            layers: t.layers,
-            subtitleConfig: t.subtitleConfig ?? null,
-            originalVolume: t.originalVolume,
-            smartDucking: t.smartDucking,
-            duckingFloorRatio: t.duckingFloorRatio,
-            aspectFit: t.aspectFit,
-            resolution: t.resolution,
-            destination: t.destination,
-            layerPNGRenderer: this.layerPNGRenderer,
-            subtitlePNGRenderer: this.subtitlePNGRenderer,
-            dedupProfile: t.dedupProfile ?? 'off',
-            dedupSeed: t.dedupSeed,
-            softwareThreadLimit: swThreadLimit,
-            onConcurrencyThrottle: () => controls.throttleTo(1),
-            signal: runSignal,
-            onProgress: (_, label) => {
-              reportPhase(`(${doneCount}/${totalCount}${curConcHint()}) ${label}`);
-            }
-          });
-          this.diskCache.invalidate(t.destination);
-          const visibleLayerCount = t.layers.filter(
-            (l) => isLayerVisibleOnVideo(l, t.item) && getEffectiveLayerForVideo(l, t.item).visible
-          ).length;
-          const rec = await this.buildExportRecord(t.destination, t.styleLabel, visibleLayerCount, {
-            module: 'effects',
-            contentSignature: t.contentSignature
-          });
-          proj.exports.unshift(rec);
-          if (p.autoSendToStitchSlotID) {
-            const ok = await this.pushExportedPathToStitchSlot(
-              proj,
-              p.autoSendToStitchSlotID,
-              t.destination,
-              '特效台成品'
-            );
-            if (ok) pushedAny = true;
+      const poolRes = await (async () => {
+        try {
+          return await runConcurrentPool(
+            p.tasks,
+            concurrency,
+            async (t, _idx, controls) => {
+              const runSignal = controls.signal;
+              if (runSignal.aborted) throw new DOMException('已取消', 'AbortError');
+              const curConcHint = () =>
+                controls.getConcurrencyLimit() > 1 ? ` · ${controls.getConcurrencyLimit()}路并行` : '';
+              fs.mkdirSync(path.dirname(t.destination), { recursive: true });
+              reportPhase(`(${doneCount}/${totalCount}${curConcHint()}) ${t.title}`);
+              await exportEffectsV2MultiLayer({
+                videoItem: t.item,
+                layers: t.layers,
+                subtitleConfig: t.subtitleConfig ?? null,
+                originalVolume: t.originalVolume,
+                smartDucking: t.smartDucking,
+                duckingFloorRatio: t.duckingFloorRatio,
+                aspectFit: t.aspectFit,
+                resolution: t.resolution,
+                destination: t.destination,
+                layerPNGRenderer: this.layerPNGRenderer,
+                subtitlePNGRenderer: this.subtitlePNGRenderer,
+                strictPNGRenderer: Boolean(this.layerPNGRenderer || this.subtitlePNGRenderer),
+                dedupProfile: t.dedupProfile ?? 'off',
+                dedupSeed: t.dedupSeed,
+                softwareThreadLimit: swThreadLimit,
+                onConcurrencyThrottle: () => controls.throttleTo(1),
+                signal: runSignal,
+                onProgress: (_, label) => {
+                  reportPhase(`(${doneCount}/${totalCount}${curConcHint()}) ${label}`);
+                }
+              });
+              this.diskCache.invalidate(t.destination);
+              const visibleLayerCount = t.layers.filter(
+                (l) => isLayerVisibleOnVideo(l, t.item) && getEffectiveLayerForVideo(l, t.item).visible
+              ).length;
+              const rec = await this.buildExportRecord(t.destination, t.styleLabel, visibleLayerCount, {
+                module: 'effects',
+                contentSignature: t.contentSignature
+              });
+              proj.exports.unshift(rec);
+              if (p.autoSendToStitchSlotID) {
+                const ok = await this.pushExportedPathToStitchSlot(
+                  proj,
+                  p.autoSendToStitchSlotID,
+                  t.destination,
+                  '特效台成品'
+                );
+                if (ok) pushedAny = true;
+              }
+              doneCount += 1;
+              proj.updatedAt = Date.now();
+              this.persist();
+              reportPhase(`(${doneCount}/${totalCount}${curConcHint()}) ${t.title}`);
+            },
+            { signal, continueOnError: totalCount > 1 }
+          );
+        } finally {
+          if (doneCount === 0 && path.resolve(p.folder) !== path.resolve(this.getModuleExportDir('effects', proj))) {
+            this.removeEmptyDirQuietly(p.folder);
           }
-          doneCount += 1;
-          proj.updatedAt = Date.now();
-          this.persist();
-          reportPhase(`(${doneCount}/${totalCount}${curConcHint()}) ${t.title}`);
-        },
-        { signal, continueOnError: totalCount > 1 }
-      );
+        }
+      })();
 
       this.diskCache.invalidate(p.folder);
       if (p.autoSendToStitchSlotID && pushedAny) {
@@ -3146,16 +4251,40 @@ export class StudioController {
       const itemDur = item.duration;
       const { voiceKey, vs } = this.resolveCredentials();
       const probed = await inspectVideo(itemPath);
+      let spent = this.getProjectSpentUSD(proj);
+      const groqRate = GROQ_MODELS.find((m) => m.id === vs.groqModel)?.hourlyPriceUSD ?? 0.04;
       const dialogues = await this.analysisRunner.transcribeAudioOnly({
         filePath: itemPath,
         duration: probed.duration || itemDur,
         audioStreamIndex: probed.audio ?? null,
         voiceKey,
         groqModel: vs.groqModel,
+        groqRatePerHour: groqRate,
         bailian: vs.provider === '阿里云百炼' ? vs.workspace : null,
         localWhisper: vs.provider === '本机 Whisper' ? vs.whisper : null,
         whisperModelsFolder: defaultWhisperModelsFolder(this.storageRoot),
         signal,
+        checkpoint: item.subtitleAsrCheckpoint ?? null,
+        onCheckpoint: (cp) => {
+          const live = this.projectByID(job.projectID);
+          const liveIt = live?.effects.items.find((it) => it.id === p.itemID);
+          if (live && liveIt) {
+            liveIt.subtitleAsrCheckpoint = cp;
+            this.persist();
+          }
+        },
+        allow: async (estCost) => {
+          if (spent + estCost > proj.budget) {
+            throw new Error(`预计超出当前项目预算（$${proj.budget.toFixed(2)}），已暂停字幕识别。`);
+          }
+        },
+        onCost: (costUSD) => {
+          spent += costUSD;
+          const live = this.projectByID(job.projectID);
+          if (live && costUSD > 0) {
+            this.recordProjectCost(live, { voiceCost: costUSD });
+          }
+        },
         onProgress: (label) => {
           reportPhase(`${itemName} · ${label}`);
         }
@@ -3176,7 +4305,7 @@ export class StudioController {
           ? p.workMode === 'patchSelected'
             ? `已识别「${liveItem.name}」共 ${mappedCues.length} 句台词（局部改字模式：未选句子保持原视频不变，点击任意一句即可遮盖改写）。`
             : `已识别「${liveItem.name}」共 ${mappedCues.length} 句字幕并载入字幕轨。`
-          : `未在「${liveItem.name}」中识别到清晰人声台词，可手动点击「+加字幕」或导入 SRT。`;
+          : `未在「${liveItem.name}」中识别到清晰人声台词，可在左侧「字幕」页手动添加字幕或导入 SRT。`;
       this.recordEffectsMutation(liveProj.id, 'AI 识别字幕', resultMsg, (target) => {
         const tItem = target.effects.items.find((it) => it.id === p.itemID);
         if (!tItem) return;
@@ -3235,16 +4364,32 @@ export class StudioController {
   estimateAnalysis(
     sourceIDs: string[],
     includeAnalyzed: boolean,
-    keepTranscript: boolean
-  ): { voice: number; vision: number } {
+    keepTranscript: boolean,
+    options?: {
+      visionDetail?: AnalysisVisionDetail;
+      focusStyle?: DramaFocusStyle;
+      customFocusPrompt?: string;
+      storyContext?: string;
+    }
+  ): AnalysisCostEstimate {
     const vs = this.voiceSettings;
-    const groqRate = GROQ_MODELS.find((m) => m.id === vs.groqModel)?.hourlyPriceUSD ?? 0.04;
-    let voice = 0;
-    let vision = 0;
-    for (const src of this.project.sources) {
+    const proj = this.project;
+    const visionDetail: AnalysisVisionDetail =
+      options?.visionDetail ?? proj.analysisVisionDetail ?? 'standard';
+    const focusStyle = normalizeDramaFocusStyle(options?.focusStyle ?? proj.focusStyle);
+    const customFocusPrompt = options?.customFocusPrompt ?? proj.customFocusPrompt ?? '';
+    const storyContext = options?.storyContext ?? proj.storyContext ?? '';
+    const focusInstruction = projectEffectiveFocusInstruction({
+      focusStyle,
+      customFocusPrompt,
+      storyContext
+    });
+
+    const targetSources: Source[] = [];
+    for (const src of proj.sources) {
       if (!sourceIDs.includes(src.id)) continue;
       if (!includeAnalyzed && src.highlights != null) continue;
-      const copy = { ...src };
+      const copy: Source = { ...src };
       if (includeAnalyzed && copy.highlights != null) {
         copy.highlights = null;
         if (!keepTranscript) {
@@ -3252,18 +4397,104 @@ export class StudioController {
           copy.through = 0;
         }
         copy.visualThrough = 0;
+        copy.proposed = null;
       }
-      const est = estimateSourceAnalysis({
-        source: copy,
-        bailian: vs.provider === '阿里云百炼' ? vs.workspace : null,
-        bailianVision: vs.vision === '阿里云百炼' ? vs.workspace : null,
-        localWhisper: vs.provider === '本机 Whisper',
-        groqRatePerHour: groqRate
-      });
-      voice += est.voice;
-      vision += est.vision;
+      targetSources.push(copy);
     }
-    return { voice, vision };
+
+    return estimateProjectAnalysisSummary({
+      allProjectSources: proj.sources,
+      targetSources,
+      checkedCount: sourceIDs.length,
+      voiceSettings: vs,
+      visionDetail,
+      focusInstruction,
+      extraSpentUSD:
+        (Number.isFinite(proj.extraVoiceCost) ? Math.max(0, proj.extraVoiceCost!) : 0) +
+        (Number.isFinite(proj.extraAiCost) ? Math.max(0, proj.extraAiCost!) : 0)
+    });
+  }
+
+  saveAnalysisPromptPreset(preset: {
+    name: string;
+    focusStyle: DramaFocusStyle;
+    storyContext?: string;
+    customFocusPrompt: string;
+  }): StudioStateSnapshot {
+    if (this.locked || !preset || typeof preset !== 'object') return this.emitState();
+    const cleanName = safeTrimmedString(preset.name, 80);
+    if (!cleanName) {
+      this.issue = '请先输入常用指令模板名称。';
+      return this.emitState();
+    }
+    const list = this.library.sharedAnalysisPromptPresets ?? [];
+    const existingIdx = list.findIndex((p) => p.name.toLowerCase() === cleanName.toLowerCase());
+    const entry = {
+      id: existingIdx >= 0 ? list[existingIdx].id : makeUUID(),
+      name: cleanName,
+      focusStyle: normalizeDramaFocusStyle(preset.focusStyle),
+      storyContext: safeTrimmedString(preset.storyContext, 8000),
+      customFocusPrompt: safeTrimmedString(preset.customFocusPrompt, 8000),
+      createdAt: Date.now()
+    };
+    const next = [...list];
+    if (existingIdx >= 0) {
+      next[existingIdx] = entry;
+    } else {
+      next.unshift(entry);
+    }
+    this.library.sharedAnalysisPromptPresets = next;
+    this.persist();
+    this.message = `已保存常用选段指令模板「${cleanName}」。`;
+    return this.emitState();
+  }
+
+  deleteAnalysisPromptPreset(presetID: string): StudioStateSnapshot {
+    if (this.locked) return this.emitState();
+    const list = this.library.sharedAnalysisPromptPresets ?? [];
+    const target = list.find((p) => p.id === presetID);
+    this.library.sharedAnalysisPromptPresets = list.filter((p) => p.id !== presetID);
+    this.persist();
+    if (target) {
+      this.message = `已删除指令模板「${target.name}」。`;
+    }
+    return this.emitState();
+  }
+
+  async polishAnalysisFocusPrompt(params: {
+    focusStyle: DramaFocusStyle;
+    draft: string;
+    storyContext?: string;
+  }): Promise<{ polished: string; usedAI: boolean; cost: number }> {
+    if (this.locked) {
+      throw new Error('当前项目库处于只读锁定模式，已禁止发起付费 AI 请求。');
+    }
+    // Capture initiating project BEFORE await so switching projects mid-request bills the originating project (BUG-018)
+    const originProjectID = this.project.id;
+    const { gptKey, vs } = this.resolveCredentials();
+    const res = await this.analysisRunner.polishFocusPrompt({
+      focusStyle: params.focusStyle,
+      draft: params.draft,
+      storyContext: params.storyContext,
+      gptKey,
+      bailianVision: vs.vision === '阿里云百炼' ? vs.workspace : null,
+      magpieVision: vs.vision === 'Magpie' ? vs.magpie : null,
+      openAIVision: vs.openAI,
+      customVisionPricing: vs.customVisionPricing
+    });
+    if (res.cost > 0 || res.input > 0 || res.output > 0) {
+      const originProj = this.projectByID(originProjectID) ?? this.project;
+      this.recordProjectCost(originProj, {
+        aiCost: res.cost,
+        inputTokens: res.input,
+        outputTokens: res.output
+      });
+    }
+    return {
+      polished: res.polished,
+      usedAI: res.usedAI,
+      cost: res.cost
+    };
   }
 
   enqueueAnalyze(params: {
@@ -3337,6 +4568,11 @@ export class StudioController {
     if (this.isProjectTranslating(proj.id)) return this.emitState();
     const code = TranslationTarget.normalizedCode(targetCode);
     const label = targetLabel.trim() || TranslationTarget.displayLabel(code);
+    const hasAnyTranscript = proj.sources.some((s) => s.segments.length > 0);
+    if (!hasAnyTranscript) {
+      this.message = '当前项目还没有已转写台词的剧集，请先运行 AI 分析或语音转录。';
+      return this.emitState();
+    }
     const pendingIDs = proj.sources
       .filter((s) => s.segments.some((seg) => !(seg.translations[code] ?? '').trim()))
       .map((s) => s.id);
@@ -3359,6 +4595,7 @@ export class StudioController {
   }
 
   requestAIMontageDirection(checkedIDs: string[]): StudioStateSnapshot {
+    if (this.locked) return this.emitState();
     const proj = this.project;
     if (this.isProjectDirecting(proj.id)) {
       this.message = '当前项目正在进行 AI 编排，请稍候…';
@@ -3418,8 +4655,14 @@ export class StudioController {
       proj.sources,
       this.displaySettings.exportResolution
     );
+    if (!customDestination?.trim() && this.isDuplicateExportSubmit(`exportSingle:${proj.id}:${contentSignature}`)) {
+      this.message = '该成片导出任务已加入队列，请勿重复点击。';
+      return this.emitState();
+    }
     let dest = customDestination?.trim() || '';
-    if (!dest) {
+    if (dest) {
+      dest = this.validateExportDestinationPath(dest, ['.mp4', '.mov'], '混剪成片');
+    } else {
       const moduleDir = this.getModuleExportDir('montage', proj);
       fs.mkdirSync(moduleDir, { recursive: true });
       dest = uniqueExportPath(moduleDir, stem, 'mp4', this.collectReservedExportPaths());
@@ -3450,7 +4693,14 @@ export class StudioController {
     const proj = this.project;
     const chosen = proj.montageCandidates.filter((c) => candidateIDs.includes(c.id));
     if (chosen.length === 0) return this.emitState();
-    const parentDir = options?.customParentDir?.trim() || this.getModuleExportDir('montage', proj);
+    const batchSig = `exportBatch:${proj.id}:${chosen.map((c) => c.id).join(',')}:${resolution}`;
+    if (this.isDuplicateExportSubmit(batchSig)) {
+      this.message = '批量导出任务已加入队列，请勿重复点击。';
+      return this.emitState();
+    }
+    const parentDir = options?.customParentDir?.trim()
+      ? this.validateExportParentDir(options.customParentDir)
+      : this.getModuleExportDir('montage', proj);
     fs.mkdirSync(parentDir, { recursive: true });
     const defaultBatchName = buildMontageBatchFolderName({
       scope: proj.candidateScope,
@@ -3489,6 +4739,10 @@ export class StudioController {
       proj.sources,
       this.displaySettings.exportResolution
     );
+    if (this.isDuplicateExportSubmit(`sendMontageToEffects:${proj.id}:${contentSignature}`)) {
+      this.message = '正在送入特效台，请勿重复点击。';
+      return this.emitState();
+    }
 
     // Smart reuse: if exact same timeline & resolution was already exported and exists on disk, reuse in 0s
     const reusable = this.findReusableExport(proj, contentSignature);
@@ -3549,18 +4803,57 @@ export class StudioController {
   }
 
   async sendExportRecordToEffects(record: ExportRecord, projectID: string): Promise<StudioStateSnapshot> {
+    return await this.sendExportRecordsToEffects([record], projectID);
+  }
+
+  async sendExportRecordsToEffects(
+    records: ExportRecord[],
+    projectID: string
+  ): Promise<StudioStateSnapshot> {
     if (this.locked) return this.emitState();
-    if (!fs.existsSync(record.path)) {
-      this.issue = '导出视频文件已移动或删除。';
-      return this.emitState();
-    }
     const targetProj = this.projectByID(projectID);
     if (!targetProj) {
       this.issue = '目标项目不存在或已被删除。';
       return this.emitState();
     }
+    const existing = records.filter((r) => Boolean(r.path) && fs.existsSync(r.path));
+    if (existing.length === 0) {
+      this.issue = '选中的导出视频文件已移动或删除。';
+      return this.emitState();
+    }
     this.selectProjectByID(projectID);
-    return await this.importExportsToEffects([record], true, projectID);
+    const snap = await this.importExportsToEffects(existing, true, projectID);
+    this.message = `已将 ${existing.length} 条成片送入「${targetProj.name}」的特效台。`;
+    return snap ? this.emitState() : this.emitState();
+  }
+
+  async sendExportRecordsToStitch(
+    records: ExportRecord[],
+    projectID: string,
+    slotID?: string | null
+  ): Promise<StudioStateSnapshot> {
+    if (this.locked) return this.emitState();
+    const targetProj = this.projectByID(projectID);
+    if (!targetProj) {
+      this.issue = '目标项目不存在或已被删除。';
+      return this.emitState();
+    }
+    const existing = records.filter((r) => Boolean(r.path) && fs.existsSync(r.path));
+    if (existing.length === 0) {
+      this.issue = '选中的导出视频文件已移动或删除。';
+      return this.emitState();
+    }
+    const slots = targetProj.stitch.slots;
+    if (slots.length === 0) {
+      this.issue = '目标项目的拼接台暂无可用槽位，请先在拼接台添加槽位。';
+      return this.emitState();
+    }
+    const targetSlot =
+      (slotID ? slots.find((s) => s.id === slotID) : undefined) ??
+      slots.find((s) => /高光|剧情|正片|中段/.test(s.name)) ??
+      slots[0];
+    this.selectProjectByID(projectID);
+    return await this.importExportsToStitchSlot(existing, targetSlot.id);
   }
 
   // ==========================================================================
@@ -3627,8 +4920,8 @@ export class StudioController {
     applyAfterSave?: boolean;
     preserveMatchingItems?: boolean;
   }): StudioStateSnapshot {
-    if (this.locked) return this.emitState();
-    const cleanName = (params.name ?? '').trim();
+    if (this.locked || !params || typeof params !== 'object') return this.emitState();
+    const cleanName = safeTrimmedString(params.name, 80);
     if (!cleanName) {
       this.issue = '请填写自定义模版名称。';
       return this.emitState();
@@ -3638,7 +4931,7 @@ export class StudioController {
       this.issue = '自定义模版至少需要 1 个有效槽位。';
       return this.emitState();
     }
-    const cleanDesc = (params.description ?? '').trim();
+    const cleanDesc = safeTrimmedString(params.description, 300);
     if (!this.library.sharedStitchTemplates) this.library.sharedStitchTemplates = [];
     const now = Date.now();
     const existing = params.id
@@ -3776,10 +5069,18 @@ export class StudioController {
     requirement?: string,
     recommendedPoolCategory?: StitchPoolCategory
   ): StudioStateSnapshot {
+    if (this.locked) return this.emitState();
     const proj = this.project;
-    const fallbacks = ['新增段落', '领奖提现', '到账证明', '额外口播补充'];
-    const finalName = name.trim() || fallbacks[proj.stitch.slots.length % fallbacks.length];
-    const cleanReq = (requirement ?? '').trim();
+    const rawTrimmed = typeof name === 'string' ? name.trim() : '';
+    if (!rawTrimmed) {
+      this.issue = '槽位名称不能为空。';
+      return this.emitState();
+    }
+    const finalName = Array.from(rawTrimmed).slice(0, 60).join('').trim();
+    const cleanReq = Array.from(typeof requirement === 'string' ? requirement.trim() : '')
+      .slice(0, 200)
+      .join('')
+      .trim();
     this.recordStitchMutation(proj.id, '新增槽位', `已新增槽位「${finalName}」。`, (target) => {
       target.stitch.slots.push({
         id: makeUUID(),
@@ -3805,10 +5106,11 @@ export class StudioController {
       recommendedPoolCategory?: StitchPoolCategory | null;
     }
   ): StudioStateSnapshot {
+    if (this.locked || !patch || typeof patch !== 'object') return this.emitState();
     const proj = this.project;
     const slot = proj.stitch.slots.find((s) => s.id === slotID);
     if (!slot) return this.emitState();
-    const nextName = patch.name !== undefined ? patch.name.trim() : undefined;
+    const nextName = patch.name !== undefined ? safeTrimmedString(patch.name, 60) : undefined;
     if (patch.name !== undefined && !nextName) return this.emitState();
 
     this.recordStitchMutation(proj.id, '编辑槽位信息', '', (target) => {
@@ -3823,7 +5125,7 @@ export class StudioController {
         }
       }
       if (patch.requirement !== undefined) {
-        const cleanReq = patch.requirement.trim();
+        const cleanReq = safeTrimmedString(patch.requirement, 200);
         if (cleanReq) {
           targetSlot.requirement = cleanReq;
         } else {
@@ -3894,34 +5196,45 @@ export class StudioController {
   }
 
   async importPathsToStitchSlot(paths: string[], slotID: string): Promise<StudioStateSnapshot> {
+    if (this.locked) return this.emitState();
     const projectID = this.project.id;
     const slot = this.project.stitch.slots.find((s) => s.id === slotID);
     if (!slot) return this.emitState();
     const expanded = this.expandVideoPaths(paths);
     const newItems: StitchItem[] = [];
-    for (const filePath of expanded) {
-      try {
-        const info = await inspectVideo(filePath);
-        newItems.push({
-          id: makeUUID(),
-          name: pathStem(filePath),
-          sourceBadge: '本地素材',
-          payload: {
-            kind: 'videoFile',
-            path: filePath,
-            width: info.width,
-            height: info.height,
-            rawDuration: info.duration,
-            audioTrack: info.audio ?? null
-          },
-          trimStart: 0,
-          trimEnd: info.duration,
-          muted: false,
-          enabled: true
-        });
-      } catch (err) {
-        this.issue = err instanceof Error ? err.message : String(err);
+    const failedFiles: Array<{ name: string; reason: string }> = [];
+    this.activeAsyncImports += 1;
+    try {
+      for (const filePath of expanded) {
+        try {
+          const info = await inspectVideo(filePath);
+          newItems.push({
+            id: makeUUID(),
+            name: pathStem(filePath),
+            sourceBadge: '本地素材',
+            payload: {
+              kind: 'videoFile',
+              path: filePath,
+              width: info.width,
+              height: info.height,
+              rawDuration: info.duration,
+              audioTrack: info.audio ?? null
+            },
+            trimStart: 0,
+            trimEnd: info.duration,
+            muted: false,
+            enabled: true
+          });
+        } catch (err) {
+          const base = path.basename(filePath);
+          failedFiles.push({ name: base, reason: this.formatFriendlyMediaError(err, base) });
+        }
       }
+    } finally {
+      this.activeAsyncImports = Math.max(0, this.activeAsyncImports - 1);
+    }
+    if (failedFiles.length > 0) {
+      this.setIssueIfUnlocked(this.formatAggregatedMediaErrors(failedFiles));
     }
     if (newItems.length > 0) {
       let slotName = slot.name;
@@ -3933,6 +5246,7 @@ export class StudioController {
         this.applyRegenerateStitch(target);
       });
       if (changed) {
+        this.bumpMediaPathRevision();
         this.message = `已导入 ${newItems.length} 条素材到「${slotName}」。`;
       }
     }
@@ -3943,33 +5257,46 @@ export class StudioController {
     files: LocalMediaFile[],
     slotID: string
   ): Promise<StudioStateSnapshot> {
+    if (this.locked) return this.emitState();
     const projectID = this.project.id;
     const slot = this.project.stitch.slots.find((s) => s.id === slotID);
     if (!slot) return this.emitState();
     const newItems: StitchItem[] = [];
-    for (const file of files) {
-      try {
-        const info = await inspectVideo(file.path);
-        newItems.push({
-          id: makeUUID(),
-          name: pathStem(file.path),
-          sourceBadge: '素材库',
-          payload: {
-            kind: 'videoFile',
-            path: file.path,
-            width: info.width,
-            height: info.height,
-            rawDuration: info.duration,
-            audioTrack: info.audio ?? null
-          },
-          trimStart: 0,
-          trimEnd: info.duration,
-          muted: false,
-          enabled: true
-        });
-      } catch (err) {
-        this.issue = err instanceof Error ? err.message : String(err);
+    const failedFiles: Array<{ name: string; reason: string }> = [];
+    this.activeAsyncImports += 1;
+    try {
+      for (const file of files) {
+        try {
+          const info = await inspectVideo(file.path);
+          newItems.push({
+            id: makeUUID(),
+            name: pathStem(file.path),
+            sourceBadge: '素材库',
+            payload: {
+              kind: 'videoFile',
+              path: file.path,
+              width: info.width,
+              height: info.height,
+              rawDuration: info.duration,
+              audioTrack: info.audio ?? null
+            },
+            trimStart: 0,
+            trimEnd: info.duration,
+            muted: false,
+            enabled: true
+          });
+        } catch (err) {
+          failedFiles.push({
+            name: file.fileName,
+            reason: this.formatFriendlyMediaError(err, file.fileName)
+          });
+        }
       }
+    } finally {
+      this.activeAsyncImports = Math.max(0, this.activeAsyncImports - 1);
+    }
+    if (failedFiles.length > 0) {
+      this.setIssueIfUnlocked(this.formatAggregatedMediaErrors(failedFiles));
     }
     if (newItems.length > 0) {
       let slotName = slot.name;
@@ -3981,8 +5308,9 @@ export class StudioController {
         this.applyRegenerateStitch(target);
       });
       if (changed) {
+        this.bumpMediaPathRevision();
         if (newItems.length === files.length) {
-          this.issue = '';
+          this.setIssueIfUnlocked('');
         }
         this.message = `已从素材库送入 ${newItems.length} 条到「${slotName}」。`;
       }
@@ -4043,6 +5371,7 @@ export class StudioController {
     candidates: Array<{ title: string; clips: Clip[] }>,
     slotID: string
   ): StudioStateSnapshot {
+    if (this.locked) return this.emitState();
     const proj = this.project;
     const slot = proj.stitch.slots.find((s) => s.id === slotID);
     if (!slot) return this.emitState();
@@ -4219,14 +5548,45 @@ export class StudioController {
     }>,
     regenerate = false
   ): StudioStateSnapshot {
+    if (this.locked || !patch || typeof patch !== 'object') return this.emitState();
     const proj = this.project;
     this.recordStitchMutation(proj.id, '调整拼接设置', '', (target) => {
-      Object.assign(target.stitch, patch);
+      const prevRandomCount =
+        Number.isFinite(target.stitch.randomCount) && target.stitch.randomCount >= 1
+          ? Math.round(target.stitch.randomCount)
+          : 10;
+      if (
+        patch.generationMode === '全量穷举生成' ||
+        patch.generationMode === '随机均衡抽取'
+      ) {
+        target.stitch.generationMode = patch.generationMode;
+      }
+      if (patch.aspectFit === '模糊填充' || patch.aspectFit === '居中黑边') {
+        target.stitch.aspectFit = patch.aspectFit;
+      }
+      if (
+        patch.resolution === '沿用首段画幅' ||
+        patch.resolution === '1080×1920 高清竖屏' ||
+        patch.resolution === '720×1280 标准竖屏'
+      ) {
+        target.stitch.resolution = patch.resolution;
+      }
+      if (patch.normalizeAudio !== undefined) {
+        target.stitch.normalizeAudio = Boolean(patch.normalizeAudio);
+      }
+      if (patch.namingMode === '溯源全名' || patch.namingMode === '精简序号') {
+        target.stitch.namingMode = patch.namingMode;
+      }
       if (patch.dedupProfile !== undefined) {
         target.stitch.dedupProfile = normalizeDedupProfile(patch.dedupProfile);
       }
+      if (patch.dedupForceReencode !== undefined) {
+        target.stitch.dedupForceReencode = Boolean(patch.dedupForceReencode);
+      }
       if (patch.randomCount !== undefined) {
-        target.stitch.randomCount = Math.max(1, Math.min(300, Math.round(patch.randomCount)));
+        target.stitch.randomCount = Math.round(
+          safeFiniteNumber(patch.randomCount, prevRandomCount, 1, 300)
+        );
       }
       if (regenerate) {
         this.applyRegenerateStitch(target);
@@ -4302,9 +5662,9 @@ export class StudioController {
     const r = stitchItemEffectiveRange(item);
     this.library.sharedStitchPool.unshift({
       id: makeUUID(),
-      name: name.trim() || item.name,
+      name: safeTrimmedString(name, 80) || item.name,
       category,
-      note: note.trim(),
+      note: safeTrimmedString(note, 300),
       path: item.payload.path,
       width: item.payload.width,
       height: item.payload.height,
@@ -4315,6 +5675,7 @@ export class StudioController {
       muted: item.muted,
       createdAt: Date.now()
     });
+    this.bumpMediaPathRevision();
     this.persist();
     this.message = `已保存到跨剧公共素材池「${category}」。`;
     return this.emitState();
@@ -4327,6 +5688,7 @@ export class StudioController {
   ): Promise<StudioStateSnapshot> {
     if (this.locked) return this.emitState();
     const expanded = this.expandVideoPaths(paths);
+    const safeNote = safeTrimmedString(note, 300);
     let added = 0;
     for (const filePath of expanded) {
       const existsDup = this.library.sharedStitchPool.some(
@@ -4339,7 +5701,7 @@ export class StudioController {
           id: makeUUID(),
           name: pathStem(filePath),
           category,
-          note: note.trim(),
+          note: safeNote,
           path: filePath,
           width: info.width,
           height: info.height,
@@ -4356,6 +5718,7 @@ export class StudioController {
       }
     }
     if (added > 0) {
+      this.bumpMediaPathRevision();
       this.persist();
       this.message = `已导入 ${added} 项公共素材到「${category}」。`;
     }
@@ -4363,17 +5726,27 @@ export class StudioController {
   }
 
   insertSharedPoolItemToSlot(presetID: string, slotID: string): StudioStateSnapshot {
+    return this.insertSharedPoolItemsToSlot([presetID], slotID);
+  }
+
+  /** Atomic batch insert from shared stitch pool as a single Undo step (BUG-042). */
+  insertSharedPoolItemsToSlot(presetIDs: string[], slotID: string): StudioStateSnapshot {
+    if (this.locked) return this.emitState();
     const proj = this.project;
-    const preset = this.library.sharedStitchPool.find((p) => p.id === presetID);
     const slot = proj.stitch.slots.find((s) => s.id === slotID);
-    if (!preset || !slot) return this.emitState();
-    this.recordStitchMutation(
-      proj.id,
-      '插入公共素材',
-      `已插入「${preset.name}」到「${slot.name}」。`,
-      (target) => {
-        const targetSlot = target.stitch.slots.find((s) => s.id === slotID);
-        if (!targetSlot) return;
+    if (!slot || !Array.isArray(presetIDs) || presetIDs.length === 0) return this.emitState();
+    const presets = presetIDs
+      .map((id) => this.library.sharedStitchPool.find((p) => p.id === id))
+      .filter((p): p is NonNullable<typeof p> => Boolean(p));
+    if (presets.length === 0) return this.emitState();
+    const label =
+      presets.length === 1
+        ? `已插入「${presets[0].name}」到「${slot.name}」。`
+        : `已批量插入 ${presets.length} 条公共素材到「${slot.name}」。`;
+    this.recordStitchMutation(proj.id, '插入公共素材', label, (target) => {
+      const targetSlot = target.stitch.slots.find((s) => s.id === slotID);
+      if (!targetSlot) return;
+      for (const preset of presets) {
         targetSlot.items.push({
           id: makeUUID(),
           name: preset.name,
@@ -4391,9 +5764,9 @@ export class StudioController {
           muted: preset.muted,
           enabled: true
         });
-        this.applyRegenerateStitch(target);
       }
-    );
+      this.applyRegenerateStitch(target);
+    });
     return this.emitState();
   }
 
@@ -4412,8 +5785,15 @@ export class StudioController {
     const proj = this.project;
     const selected = proj.stitch.combinations.filter((c) => c.selected);
     if (selected.length === 0) return this.emitState();
+    const stitchSig = `exportStitchBatch:${proj.id}:${selected.map((c) => c.id).join(',')}:${proj.stitch.resolution}`;
+    if (this.isDuplicateExportSubmit(stitchSig)) {
+      this.message = '拼接批量导出任务已加入队列，请勿重复点击。';
+      return this.emitState();
+    }
 
-    const parentDir = customParentDir?.trim() || this.getModuleExportDir('stitch', proj);
+    const parentDir = customParentDir?.trim()
+      ? this.validateExportParentDir(customParentDir)
+      : this.getModuleExportDir('stitch', proj);
     fs.mkdirSync(parentDir, { recursive: true });
     const defaultBatchName = buildStitchBatchFolderName({
       templateName: proj.stitch.activeTemplateName,
@@ -4470,35 +5850,44 @@ export class StudioController {
     if (this.locked) return this.emitState();
     const projectID = this.project.id;
     const expanded = this.expandVideoPaths(paths);
-    let firstID: string | null = null;
-    for (const filePath of expanded) {
-      try {
-        const info = await inspectEffectOverlay(filePath);
-        const liveProj = this.projectByID(projectID);
-        if (!liveProj) return this.emitState();
-        const item: EffectsVideoItem = {
-          id: makeUUID(),
-          name: pathStem(filePath),
-          path: filePath,
-          width: info.width,
-          height: info.height,
-          duration: info.duration,
-          audioTrack: info.audioTrackOrdinal,
-          sourceBadge: '本地导入',
-          selectedForBatch: true,
-          customEvents: null
-        };
-        liveProj.effects.items.unshift(item);
-        if (!firstID) firstID = item.id;
-      } catch (err) {
-        this.issue = err instanceof Error ? err.message : String(err);
+    const inspectedItems: EffectsVideoItem[] = [];
+    const failedFiles: Array<{ name: string; reason: string }> = [];
+    this.activeAsyncImports += 1;
+    try {
+      for (const filePath of expanded) {
+        try {
+          const info = await inspectEffectOverlay(filePath);
+          inspectedItems.push({
+            id: makeUUID(),
+            name: pathStem(filePath),
+            path: filePath,
+            width: info.width,
+            height: info.height,
+            duration: info.duration,
+            audioTrack: info.audioTrackOrdinal,
+            sourceBadge: '本地导入',
+            selectedForBatch: true,
+            customEvents: null
+          });
+        } catch (err) {
+          const base = path.basename(filePath);
+          failedFiles.push({ name: base, reason: this.formatFriendlyMediaError(err, base) });
+        }
       }
+    } finally {
+      this.activeAsyncImports = Math.max(0, this.activeAsyncImports - 1);
     }
-    const liveProj = this.projectByID(projectID);
-    if (firstID && liveProj) {
-      liveProj.effects.selectedItemID = firstID;
-      liveProj.updatedAt = Date.now();
-      this.persist();
+    if (failedFiles.length > 0) {
+      this.setIssueIfUnlocked(this.formatAggregatedMediaErrors(failedFiles));
+    }
+    if (inspectedItems.length > 0) {
+      this.recordEffectsMutation(projectID, '导入视频到特效台', '', (liveProj) => {
+        for (const item of inspectedItems) {
+          liveProj.effects.items.unshift(item);
+        }
+        liveProj.effects.selectedItemID = inspectedItems[0].id;
+      });
+      this.bumpMediaPathRevision();
     }
     return this.emitState();
   }
@@ -4510,14 +5899,12 @@ export class StudioController {
   ): Promise<StudioStateSnapshot> {
     if (this.locked) return this.emitState();
     const projectID = explicitProjectID ?? this.project.id;
-    let firstID: string | null = null;
+    const inspectedItems: EffectsVideoItem[] = [];
     for (const rec of records) {
       if (!fs.existsSync(rec.path)) continue;
       try {
         const info = await inspectEffectOverlay(rec.path);
-        const liveProj = this.projectByID(projectID);
-        if (!liveProj) return this.emitState();
-        const item: EffectsVideoItem = {
+        inspectedItems.push({
           id: makeUUID(),
           name: rec.title,
           path: rec.path,
@@ -4528,18 +5915,19 @@ export class StudioController {
           sourceBadge: '成品库',
           selectedForBatch: true,
           customEvents: null
-        };
-        liveProj.effects.items.unshift(item);
-        if (!firstID) firstID = item.id;
+        });
       } catch {
         // skip
       }
     }
-    const liveProj = this.projectByID(projectID);
-    if (firstID && liveProj) {
-      liveProj.effects.selectedItemID = firstID;
-      liveProj.updatedAt = Date.now();
-      this.persist();
+    if (inspectedItems.length > 0) {
+      this.recordEffectsMutation(projectID, '从成品库导入视频到特效台', '', (liveProj) => {
+        for (const item of inspectedItems) {
+          liveProj.effects.items.unshift(item);
+        }
+        liveProj.effects.selectedItemID = inspectedItems[0].id;
+      });
+      this.bumpMediaPathRevision();
     }
     return this.emitState();
   }
@@ -4600,38 +5988,48 @@ export class StudioController {
     if (this.locked) return this.emitState();
     const projectID = this.project.id;
     const expanded = this.expandVideoPaths(paths);
-    let firstID: string | null = null;
-    for (const filePath of expanded) {
-      try {
-        const info = await inspectEffectOverlay(filePath);
-        const liveProj = this.projectByID(projectID);
-        if (!liveProj) return this.emitState();
-        const ov: EffectsOverlayVideoItem = {
-          id: makeUUID(),
-          name: pathStem(filePath),
-          path: filePath,
-          width: info.width,
-          height: info.height,
-          duration: info.duration,
-          audioTrack: info.audioTrackOrdinal,
-          hasAlpha: info.hasAlpha,
-          codecName: info.codecName,
-          sourceBadge: '外部导入',
-          selectedForBatch: true,
-          trimStart: 0,
-          trimEnd: null
-        };
-        liveProj.effects.overlayItems.unshift(ov);
-        if (!firstID) firstID = ov.id;
-      } catch (err) {
-        this.issue = err instanceof Error ? err.message : String(err);
+    const inspectedOverlays: EffectsOverlayVideoItem[] = [];
+    const failedFiles: Array<{ name: string; reason: string }> = [];
+    this.activeAsyncImports += 1;
+    try {
+      for (const filePath of expanded) {
+        try {
+          const info = await inspectEffectOverlay(filePath);
+          inspectedOverlays.push({
+            id: makeUUID(),
+            name: pathStem(filePath),
+            path: filePath,
+            width: info.width,
+            height: info.height,
+            duration: info.duration,
+            audioTrack: info.audioTrackOrdinal,
+            hasAlpha: info.hasAlpha,
+            codecName: info.codecName,
+            sourceBadge: '外部导入',
+            selectedForBatch: true,
+            trimStart: 0,
+            trimEnd: null
+          });
+        } catch (err) {
+          const base = path.basename(filePath);
+          failedFiles.push({ name: base, reason: this.formatFriendlyMediaError(err, base) });
+        }
       }
+    } finally {
+      this.activeAsyncImports = Math.max(0, this.activeAsyncImports - 1);
     }
-    const liveProj = this.projectByID(projectID);
-    if (firstID && liveProj) {
-      liveProj.effects.selectedOverlayItemID = firstID;
-      liveProj.effects.mode = '特效视频叠加';
-      this.persist();
+    if (failedFiles.length > 0) {
+      this.setIssueIfUnlocked(this.formatAggregatedMediaErrors(failedFiles));
+    }
+    if (inspectedOverlays.length > 0) {
+      this.recordEffectsMutation(projectID, '导入特效叠加素材', '', (liveProj) => {
+        for (const ov of inspectedOverlays) {
+          liveProj.effects.overlayItems.unshift(ov);
+        }
+        liveProj.effects.selectedOverlayItemID = inspectedOverlays[0].id;
+        liveProj.effects.mode = '特效视频叠加';
+      });
+      this.bumpMediaPathRevision();
     }
     return this.emitState();
   }
@@ -4642,42 +6040,148 @@ export class StudioController {
   ): Promise<StudioStateSnapshot> {
     if (this.locked) return this.emitState();
     const projectID = this.project.id;
-    let firstID: string | null = null;
-    for (const file of files) {
-      if (!fs.existsSync(file.path)) continue;
-      try {
-        if (file.kind === 'video') {
-          const info = await inspectEffectOverlay(file.path);
-          const liveProj = this.projectByID(projectID);
-          if (!liveProj) return this.emitState();
-          const ov: EffectsOverlayVideoItem = {
-            id: makeUUID(),
-            name: pathStem(file.path),
-            path: file.path,
-            width: info.width,
-            height: info.height,
-            duration: info.duration,
-            audioTrack: info.audioTrackOrdinal,
-            hasAlpha: info.hasAlpha,
-            codecName: info.codecName,
-            sourceBadge: file.folderLabel || '素材库',
-            selectedForBatch: true,
-            trimStart: 0,
-            trimEnd: null
-          };
-          liveProj.effects.overlayItems.unshift(ov);
-          if (!firstID) firstID = ov.id;
+    const meta = this.ensureEffectsPoolMeta();
+    const failedFiles: Array<{ name: string; reason: string }> = [];
+    const prepared: Array<{
+      file: LocalMediaFile;
+      tags: string[];
+      overlayItem?: EffectsOverlayVideoItem;
+      audioDur?: number;
+      imgDims?: { width: number; height: number };
+      videoInfo?: Awaited<ReturnType<typeof inspectEffectOverlay>>;
+    }> = [];
+
+    this.activeAsyncImports += 1;
+    try {
+      for (const file of files) {
+        if (!fs.existsSync(file.path)) continue;
+        try {
+          const tags = this.resolveTagsForMediaFile(file);
+          if (file.kind === 'video') {
+            const info = await inspectEffectOverlay(file.path);
+            const ov: EffectsOverlayVideoItem = {
+              id: makeUUID(),
+              name: pathStem(file.path),
+              path: file.path,
+              width: info.width,
+              height: info.height,
+              duration: info.duration,
+              audioTrack: info.audioTrackOrdinal,
+              hasAlpha: info.hasAlpha,
+              codecName: info.codecName,
+              sourceBadge: file.folderLabel || '素材库',
+              selectedForBatch: true,
+              trimStart: 0,
+              trimEnd: null
+            };
+            prepared.push({ file, tags, overlayItem: ov, videoInfo: info });
+          } else if (file.kind === 'image') {
+            const imgCheck = validateImageMagicBytes(file.path);
+            if (!imgCheck.valid) {
+              throw new Error(imgCheck.reason || '图片格式校验失败');
+            }
+            const dims = await this.getLocalImageDimensionsInternal(file.path);
+            if (!dims) {
+              throw new Error('图片文件已损坏或无法解析尺寸');
+            }
+            prepared.push({ file, tags, imgDims: dims });
+          } else if (file.kind === 'audio') {
+            const audioDur = await this.probeAudioDurationInternal(file.path);
+            if (!Number.isFinite(audioDur) || audioDur <= 0) {
+              throw new Error('音频文件损坏或不包含有效音轨');
+            }
+            prepared.push({ file, tags, audioDur: Math.max(0.5, audioDur) });
+          }
+        } catch (err) {
+          failedFiles.push({
+            name: file.fileName,
+            reason: this.formatFriendlyMediaError(err, file.fileName)
+          });
         }
-        await this.addEffectsLayerFromMediaFile(file, 0, undefined, projectID);
-      } catch (err) {
-        this.issue = err instanceof Error ? err.message : String(err);
       }
+    } finally {
+      this.activeAsyncImports = Math.max(0, this.activeAsyncImports - 1);
     }
-    const liveProj = this.projectByID(projectID);
-    if (firstID && liveProj) {
-      liveProj.effects.selectedOverlayItemID = firstID;
-      liveProj.effects.mode = '特效视频叠加';
-      this.persist();
+
+    if (failedFiles.length > 0) {
+      this.setIssueIfUnlocked(this.formatAggregatedMediaErrors(failedFiles));
+    }
+
+    if (prepared.length > 0) {
+      // Atomic mutation: overlayItems + layers + mode updated together in ONE undo step (BUG-023)
+      const changed = this.recordEffectsMutation(
+        projectID,
+        '从素材库添加特效',
+        `已从素材库添加 ${prepared.length} 项特效（可用 ${this.undoShortcutLabel()} 撤销）。`,
+        (liveProj) => {
+          const eff = liveProj.effects;
+          let firstOverlayID: string | null = null;
+          let lastLayerID: string | null = null;
+          for (const entry of prepared) {
+            if (entry.overlayItem) {
+              eff.overlayItems.unshift(entry.overlayItem);
+              if (!firstOverlayID) firstOverlayID = entry.overlayItem.id;
+            }
+            let layer: EffectsLayer;
+            if (entry.file.kind === 'audio') {
+              layer = createAudioSFXLayer({
+                existingLayers: eff.layers,
+                name: pathStem(entry.file.fileName),
+                startTime: 0,
+                duration: entry.audioDur!,
+                audioPath: entry.file.path
+              });
+            } else if (entry.file.kind === 'image') {
+              layer = createMediaEffectLayer({
+                name: pathStem(entry.file.fileName),
+                mediaPath: entry.file.path,
+                mediaKind: 'image',
+                width: entry.imgDims!.width,
+                height: entry.imgDims!.height,
+                duration: 4.5,
+                hasAlpha:
+                  entry.file.fileExtension.toLowerCase() === 'png' ||
+                  entry.file.fileExtension.toLowerCase() === 'webp',
+                tags: entry.tags,
+                tagPresets: meta.tagPresets,
+                tagCatalog: meta.tagCatalog,
+                existingLayers: eff.layers,
+                startTime: 0
+              });
+            } else {
+              const info = entry.videoInfo!;
+              layer = createMediaEffectLayer({
+                name: pathStem(entry.file.fileName),
+                mediaPath: entry.file.path,
+                mediaKind: 'video',
+                width: info.width,
+                height: info.height,
+                duration: info.duration,
+                hasAlpha: info.hasAlpha,
+                codecName: info.codecName,
+                audioTrack: info.audioTrackOrdinal,
+                tags: entry.tags,
+                tagPresets: meta.tagPresets,
+                tagCatalog: meta.tagCatalog,
+                existingLayers: eff.layers,
+                startTime: 0
+              });
+            }
+            eff.layers.push(layer);
+            lastLayerID = layer.id;
+          }
+          if (firstOverlayID) {
+            eff.selectedOverlayItemID = firstOverlayID;
+            eff.mode = '特效视频叠加';
+          }
+          if (lastLayerID) {
+            eff.selectedLayerID = lastLayerID;
+          }
+        }
+      );
+      if (changed) {
+        this.bumpMediaPathRevision();
+      }
     }
     return this.emitState();
   }
@@ -4736,8 +6240,43 @@ export class StudioController {
   }
 
   updateEffectsOverlaySettings(patch: Partial<EffectsVideoOverlaySettings>): StudioStateSnapshot {
-    if (this.locked) return this.emitState();
-    Object.assign(this.project.effects.overlaySettings, patch);
+    if (this.locked || !patch || typeof patch !== 'object') return this.emitState();
+    const s = this.project.effects.overlaySettings;
+    if (patch.scale !== undefined) s.scale = safeFiniteNumber(patch.scale, s.scale, 0.05, 5);
+    if (patch.offsetXRatio !== undefined) {
+      s.offsetXRatio = safeFiniteNumber(patch.offsetXRatio, s.offsetXRatio, -2, 2);
+    }
+    if (patch.offsetYRatio !== undefined) {
+      s.offsetYRatio = safeFiniteNumber(patch.offsetYRatio, s.offsetYRatio, -2, 2);
+    }
+    if (patch.opacity !== undefined) s.opacity = safeFiniteNumber(patch.opacity, s.opacity, 0, 1);
+    if (patch.chromaSimilarity !== undefined) {
+      s.chromaSimilarity = safeFiniteNumber(patch.chromaSimilarity, s.chromaSimilarity, 0, 1);
+    }
+    if (patch.chromaBlend !== undefined) {
+      s.chromaBlend = safeFiniteNumber(patch.chromaBlend, s.chromaBlend, 0, 1);
+    }
+    if (patch.lumaThreshold !== undefined) {
+      s.lumaThreshold = safeFiniteNumber(patch.lumaThreshold, s.lumaThreshold, 0, 1);
+    }
+    if (patch.overlayVolume !== undefined) {
+      s.overlayVolume = safeFiniteNumber(patch.overlayVolume, s.overlayVolume, 0, 4);
+    }
+    if (patch.originalVolume !== undefined) {
+      s.originalVolume = safeFiniteNumber(patch.originalVolume, s.originalVolume, 0, 4);
+    }
+    if (patch.duckingFloorRatio !== undefined) {
+      s.duckingFloorRatio = safeFiniteNumber(patch.duckingFloorRatio, s.duckingFloorRatio, 0, 1);
+    }
+    if (patch.startTimeSeconds !== undefined) {
+      s.startTimeSeconds = safeFiniteNumber(patch.startTimeSeconds, s.startTimeSeconds, 0, 86400);
+    }
+    if (patch.blendMode !== undefined) s.blendMode = patch.blendMode;
+    if (patch.verticalAlign !== undefined) s.verticalAlign = patch.verticalAlign;
+    if (patch.playbackMode !== undefined) s.playbackMode = patch.playbackMode;
+    if (patch.muteOverlayAudio !== undefined) s.muteOverlayAudio = Boolean(patch.muteOverlayAudio);
+    if (patch.smartDucking !== undefined) s.smartDucking = Boolean(patch.smartDucking);
+    if (patch.batchStrategy !== undefined) s.batchStrategy = patch.batchStrategy;
     this.project.updatedAt = Date.now();
     this.persist();
     return this.emitState();
@@ -4757,13 +6296,66 @@ export class StudioController {
   }
 
   updateEffectsConfig(config: EffectsTemplateConfig): StudioStateSnapshot {
-    if (this.locked) return this.emitState();
-    this.project.effects.config = config;
+    if (this.locked || !config || typeof config !== 'object') return this.emitState();
+    const prev = this.project.effects.config;
+    // Sanitize customIconPath & customSFXPaths to prevent IPC path-injection into media protocol allowlist (BUG-062)
+    const isAuthorizedOrSame = (candidate: unknown, existing: string | undefined): string => {
+      if (typeof candidate !== 'string') return existing ?? '';
+      const trimmed = candidate.trim();
+      if (!trimmed) return '';
+      if (existing && trimmed === existing.trim()) return trimmed;
+      if (
+        trimmed.includes('\0') ||
+        isUncPath(trimmed) ||
+        isSensitiveAppMetadataFile(trimmed) ||
+        !this.isAllowedMediaProtocolPath(trimmed)
+      ) {
+        return existing ?? '';
+      }
+      return trimmed;
+    };
+    const nextCustomIconPath = isAuthorizedOrSame(config.customIconPath, prev.customIconPath);
+    const nextCustomSFXPaths: Partial<Record<EffectsSFXSlot, string>> = {};
+    const validSlots: EffectsSFXSlot[] = ['领奖弹窗', '金币纸币飞入', '提现点击', '到账提示音'];
+    const rawSfx = isPlainObject(config.customSFXPaths) ? config.customSFXPaths : {};
+    for (const slot of validSlots) {
+      if (Object.prototype.hasOwnProperty.call(rawSfx, slot)) {
+        const sanitized = isAuthorizedOrSame(rawSfx[slot], prev.customSFXPaths?.[slot]);
+        if (sanitized) nextCustomSFXPaths[slot] = sanitized;
+      } else if (prev.customSFXPaths?.[slot]) {
+        nextCustomSFXPaths[slot] = prev.customSFXPaths[slot];
+      }
+    }
+
+    const sanitizedConfig: EffectsTemplateConfig = {
+      ...prev,
+      ...config,
+      customIconPath: nextCustomIconPath,
+      customSFXPaths: nextCustomSFXPaths,
+      decimalPlaces: Math.round(safeFiniteNumber(config.decimalPlaces, prev.decimalPlaces, 0, 4)),
+      startingBalance: safeFiniteNumber(config.startingBalance, prev.startingBalance, 0, 1e9),
+      rewardStepAmount: safeFiniteNumber(config.rewardStepAmount, prev.rewardStepAmount, 0.01, 1e9),
+      customIntervalSeconds: safeFiniteNumber(
+        config.customIntervalSeconds,
+        prev.customIntervalSeconds,
+        1,
+        86400
+      ),
+      withdrawEveryNRewards: Math.round(
+        safeFiniteNumber(config.withdrawEveryNRewards, prev.withdrawEveryNRewards, 1, 100)
+      ),
+      originalVolume: safeFiniteNumber(config.originalVolume, prev.originalVolume, 0, 4),
+      sfxVolume: safeFiniteNumber(config.sfxVolume, prev.sfxVolume, 0, 4),
+      duckingFloorRatio: safeFiniteNumber(config.duckingFloorRatio, prev.duckingFloorRatio, 0, 1),
+      overlayScale: safeFiniteNumber(config.overlayScale, prev.overlayScale, 0.2, 3),
+      topSafeInsetRatio: safeFiniteNumber(config.topSafeInsetRatio, prev.topSafeInsetRatio, 0, 0.5)
+    };
+    this.project.effects.config = sanitizedConfig;
     const item = this.project.effects.items.find((i) => i.id === this.project.effects.selectedItemID);
     if (item?.customEvents) {
       item.customEvents = EffectsScheduleEngine.recomputeBalances(
         item.customEvents,
-        config.startingBalance,
+        sanitizedConfig.startingBalance,
         item.duration
       );
     }
@@ -4786,8 +6378,12 @@ export class StudioController {
 
   setEffectsCustomIconFromPath(filePath: string): StudioStateSnapshot {
     if (this.locked) return this.emitState();
+    if (!this.isAllowedMediaHelperPath(filePath)) {
+      throw new Error('请通过系统文件选择器选择自定义通知图标。');
+    }
     const copied = copyCustomAssetToCache(filePath, 'Icons', this.storageRoot);
     this.project.effects.config.customIconPath = copied;
+    this.bumpMediaPathRevision();
     this.persist();
     this.message = '已替换通知图标。';
     return this.emitState();
@@ -4796,14 +6392,19 @@ export class StudioController {
   clearEffectsCustomIcon(): StudioStateSnapshot {
     if (this.locked) return this.emitState();
     this.project.effects.config.customIconPath = '';
+    this.bumpMediaPathRevision();
     this.persist();
     return this.emitState();
   }
 
   setEffectsCustomSFXFromPath(slot: EffectsSFXSlot, filePath: string): StudioStateSnapshot {
     if (this.locked) return this.emitState();
+    if (!this.isAllowedMediaHelperPath(filePath)) {
+      throw new Error('请通过系统文件选择器选择自定义音效文件。');
+    }
     const copied = copyCustomAssetToCache(filePath, 'SFX', this.storageRoot);
     this.project.effects.config.customSFXPaths[slot] = copied;
+    this.bumpMediaPathRevision();
     this.persist();
     this.message = `已替换「${slot}」自定义音效。`;
     return this.emitState();
@@ -4812,6 +6413,7 @@ export class StudioController {
   resetEffectsCustomSFX(slot: EffectsSFXSlot): StudioStateSnapshot {
     if (this.locked) return this.emitState();
     delete this.project.effects.config.customSFXPaths[slot];
+    this.bumpMediaPathRevision();
     this.persist();
     return this.emitState();
   }
@@ -4844,13 +6446,14 @@ export class StudioController {
     if (!ctx) return this.emitState();
     const { item, events } = ctx;
     const cfg = this.project.effects.config;
+    const safeTs = safeFiniteNumber(timestamp, 0, 0, Math.max(0, item.duration));
     const amount =
       kind === '领奖飞币'
         ? cfg.rewardStepAmount
         : Math.max(0.01, cfg.rewardStepAmount * 0.78);
     events.push({
       id: makeUUID(),
-      timestamp,
+      timestamp: safeTs,
       kind,
       amount,
       balanceBefore: 0,
@@ -4883,10 +6486,13 @@ export class StudioController {
 
   nudgeEffectsEvent(eventID: string, deltaSeconds: number): StudioStateSnapshot {
     if (this.locked) return this.emitState();
+    if (typeof deltaSeconds !== 'number' || !Number.isFinite(deltaSeconds)) return this.emitState();
     const ctx = this.ensureMutableCustomEvents();
     if (!ctx) return this.emitState();
     const ev = ctx.events.find((e) => e.id === eventID);
-    if (ev) ev.timestamp += deltaSeconds;
+    if (ev) {
+      ev.timestamp = Math.max(0, Math.min(ctx.item.duration, ev.timestamp + deltaSeconds));
+    }
     ctx.item.customEvents = EffectsScheduleEngine.recomputeBalances(
       ctx.events,
       this.project.effects.config.startingBalance,
@@ -4901,7 +6507,7 @@ export class StudioController {
     const ctx = this.ensureMutableCustomEvents();
     if (!ctx) return this.emitState();
     const ev = ctx.events.find((e) => e.id === eventID);
-    if (ev) ev.amount = Math.max(0.01, amount);
+    if (ev) ev.amount = safeFiniteNumber(amount, ev.amount, 0.01, 1e9);
     ctx.item.customEvents = EffectsScheduleEngine.recomputeBalances(
       ctx.events,
       this.project.effects.config.startingBalance,
@@ -4927,7 +6533,7 @@ export class StudioController {
 
   saveEffectsUserPreset(name: string): StudioStateSnapshot {
     if (this.locked) return this.emitState();
-    const clean = name.trim();
+    const clean = safeTrimmedString(name, 80);
     if (!clean) return this.emitState();
     this.library.sharedEffectsPresets.unshift({
       id: makeUUID(),
@@ -4969,18 +6575,34 @@ export class StudioController {
     return this.library.effectsPoolMeta;
   }
 
-  private syncPortableEffectsPoolMeta(rootPath: string): void {
+  private syncPortableEffectsPoolMeta(rootPath: string, switchedRoot = false): void {
+    const existing = normalizeEffectsPoolMeta(this.library.effectsPoolMeta);
     const portable = loadPortableEffectsPoolMeta(rootPath);
+    if (switchedRoot) {
+      // Switching media library root must adopt the new folder's portable tags (or fresh defaults) — NEVER overwrite with old folder's tags (BUG-009)
+      this.library.effectsPoolMeta = portable ?? defaultEffectsPoolMeta();
+      this.persist();
+      return;
+    }
     if (portable) {
-      this.library.effectsPoolMeta = portable;
+      const existingTs = existing.updatedAt ?? 0;
+      const portableTs = portable.updatedAt ?? 0;
+      if (existingTs > 0 && existingTs > portableTs) {
+        this.library.effectsPoolMeta = existing;
+      } else {
+        this.library.effectsPoolMeta = portable;
+      }
     } else {
-      this.library.effectsPoolMeta = normalizeEffectsPoolMeta(this.library.effectsPoolMeta);
+      this.library.effectsPoolMeta = existing;
     }
   }
 
   private persistEffectsPoolMeta(): void {
     if (this.locked) return;
-    this.library.effectsPoolMeta = normalizeEffectsPoolMeta(this.library.effectsPoolMeta);
+    this.library.effectsPoolMeta = normalizeEffectsPoolMeta({
+      ...this.library.effectsPoolMeta,
+      updatedAt: Date.now()
+    });
     savePortableEffectsPoolMeta(
       this.displaySettings.mediaLibraryFolderPath,
       this.library.effectsPoolMeta
@@ -4996,6 +6618,80 @@ export class StudioController {
     if (res.changed) {
       this.library.effectsPoolMeta = res.meta;
       this.persistEffectsPoolMeta();
+    }
+  }
+
+  private remapEffectsFontIdsForMoves(moves: Array<[string, string]>): void {
+    if (moves.length === 0) return;
+    const root = this.displaySettings.mediaLibraryFolderPath;
+    const relMoves = extractFontsRelMoves(root, moves);
+    if (relMoves.length === 0) return;
+
+    remapPortableFontAliases(root, relMoves);
+
+    let libraryChanged = false;
+    for (const proj of this.library.projects) {
+      for (const layer of proj.effects.layers ?? []) {
+        if (layer.kind === 'text' && layer.fontId) {
+          const next = remapFontIdByRelMoves(layer.fontId, relMoves);
+          if (next && next !== layer.fontId) {
+            layer.fontId = next;
+            libraryChanged = true;
+          }
+        }
+      }
+      for (const item of proj.effects.items ?? []) {
+        if (!item.layerOverrides) continue;
+        for (const ov of Object.values(item.layerOverrides)) {
+          if (ov.fontId) {
+            const next = remapFontIdByRelMoves(ov.fontId, relMoves);
+            if (next && next !== ov.fontId) {
+              ov.fontId = next;
+              libraryChanged = true;
+            }
+          }
+        }
+      }
+      if (proj.effects.subtitleConfig?.fontId) {
+        const next = remapFontIdByRelMoves(proj.effects.subtitleConfig.fontId, relMoves);
+        if (next && next !== proj.effects.subtitleConfig.fontId) {
+          proj.effects.subtitleConfig.fontId = next;
+          libraryChanged = true;
+        }
+      }
+    }
+
+    for (const tpl of this.library.sharedEffectsTemplates ?? []) {
+      for (const layer of tpl.layers ?? []) {
+        if (layer.kind === 'text' && layer.fontId) {
+          const next = remapFontIdByRelMoves(layer.fontId, relMoves);
+          if (next && next !== layer.fontId) {
+            layer.fontId = next;
+            libraryChanged = true;
+          }
+        }
+      }
+      if (tpl.subtitleConfig?.fontId) {
+        const next = remapFontIdByRelMoves(tpl.subtitleConfig.fontId, relMoves);
+        if (next && next !== tpl.subtitleConfig.fontId) {
+          tpl.subtitleConfig.fontId = next;
+          libraryChanged = true;
+        }
+      }
+    }
+
+    for (const preset of this.library.sharedTextStylePresets ?? []) {
+      if (preset.style.fontId) {
+        const next = remapFontIdByRelMoves(preset.style.fontId, relMoves);
+        if (next && next !== preset.style.fontId) {
+          preset.style.fontId = next;
+          libraryChanged = true;
+        }
+      }
+    }
+
+    if (libraryChanged) {
+      this.persist();
     }
   }
 
@@ -5029,9 +6725,27 @@ export class StudioController {
       let imgDims: { width: number; height: number } | null = null;
       let videoInfo: Awaited<ReturnType<typeof inspectEffectOverlay>> | null = null;
       if (file.kind === 'audio') {
-        audioDur = Math.max(0.5, (await this.probeAudioDuration(file.path)) || 2.5);
+        const probedDur = await this.probeAudioDurationInternal(file.path);
+        if (!Number.isFinite(probedDur) || probedDur <= 0) {
+          this.setIssueIfUnlocked(
+            `无法添加音频素材「${file.fileName}」：文件损坏、为空或不包含有效音轨。`
+          );
+          return this.emitState();
+        }
+        audioDur = Math.max(0.5, probedDur);
       } else if (file.kind === 'image') {
-        imgDims = (await this.getLocalImageDimensions(file.path)) ?? { width: 540, height: 540 };
+        const imgCheck = validateImageMagicBytes(file.path);
+        if (!imgCheck.valid) {
+          this.setIssueIfUnlocked(`无法添加图片素材「${file.fileName}」：${imgCheck.reason}`);
+          return this.emitState();
+        }
+        imgDims = await this.getLocalImageDimensionsInternal(file.path);
+        if (!imgDims) {
+          this.setIssueIfUnlocked(
+            `无法添加图片素材「${file.fileName}」：图片已损坏或无法解析尺寸。`
+          );
+          return this.emitState();
+        }
       } else {
         videoInfo = await inspectEffectOverlay(file.path);
       }
@@ -5050,7 +6764,7 @@ export class StudioController {
           audioPath: file.path
         });
       } else if (file.kind === 'image') {
-        const dims = imgDims ?? { width: 540, height: 540 };
+        const dims = imgDims!;
         layer = createMediaEffectLayer({
           name: pathStem(file.fileName),
           mediaPath: file.path,
@@ -5102,10 +6816,11 @@ export class StudioController {
       eff.selectedLayerID = layer.id;
       liveProj.updatedAt = Date.now();
       this.pushEffectsUndoSnapshot(liveProj.id, beforeSnap);
+      this.bumpMediaPathRevision();
       this.persist();
       this.message = `已添加特效层「${layer.name}」（可用 ${this.undoShortcutLabel()} 撤销）。`;
     } catch (err) {
-      this.issue = err instanceof Error ? err.message : String(err);
+      this.setIssueIfUnlocked(this.formatFriendlyMediaError(err, file.fileName));
     }
     return this.emitState();
   }
@@ -5114,8 +6829,10 @@ export class StudioController {
     paths: string[],
     startTime = 0
   ): Promise<StudioStateSnapshot> {
+    if (this.locked) return this.emitState();
     const imgExts = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif']);
     const audExts = new Set(['mp3', 'wav', 'm4a', 'aac', 'flac']);
+    const failedFiles: Array<{ name: string; reason: string }> = [];
     for (const filePath of paths) {
       if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) continue;
       const ext = path.extname(filePath).slice(1).toLowerCase();
@@ -5139,7 +6856,14 @@ export class StudioController {
         fileSizeBytes: stat.size,
         modifiedAt: stat.mtimeMs
       };
+      this.issue = '';
       await this.addEffectsLayerFromMediaFile(fakeFile, startTime);
+      if (this.issue) {
+        failedFiles.push({ name: fakeFile.fileName, reason: this.issue });
+      }
+    }
+    if (failedFiles.length > 0) {
+      this.setIssueIfUnlocked(this.formatAggregatedMediaErrors(failedFiles));
     }
     return this.emitState();
   }
@@ -5263,11 +6987,242 @@ export class StudioController {
     return this.emitState();
   }
 
+  private sanitizeEffectsLayerPatch(patch: Partial<EffectsLayer>): Partial<EffectsLayer> {
+    if (!patch || typeof patch !== 'object') return {};
+    const ALLOWED_LAYER_PATCH_KEYS = new Set<string>([
+      'trackID',
+      'name',
+      'visible',
+      'locked',
+      'zIndex',
+      'scope',
+      'ownerVideoID',
+      'slotBinding',
+      'randomPoolTag',
+      'anchor',
+      'x',
+      'y',
+      'width',
+      'height',
+      'scale',
+      'opacity',
+      'timingMode',
+      'startOffset',
+      'duration',
+      'playbackMode',
+      'playbackRate',
+      'enterAnim',
+      'exitAnim',
+      'animDuration',
+      'keyframes',
+      'mediaPath',
+      'mediaKind',
+      'mediaWidth',
+      'mediaHeight',
+      'mediaDuration',
+      'mediaHasAlpha',
+      'mediaCodecName',
+      'mediaAudioTrack',
+      'mediaTrimStart',
+      'mediaTrimEnd',
+      'blendMode',
+      'chromaSimilarity',
+      'chromaBlend',
+      'lumaThreshold',
+      'mediaVolume',
+      'muteMediaAudio',
+      'text',
+      'fontId',
+      'fontLabel',
+      'fontSize',
+      'fontBold',
+      'fontItalic',
+      'textColor',
+      'bgEnabled',
+      'bgColor',
+      'bgAlpha',
+      'bgRadius',
+      'bgFitText',
+      'textAlign',
+      'letterSpacing',
+      'lineHeight',
+      'strokeEnabled',
+      'strokeColor',
+      'strokeWidth',
+      'shadowEnabled',
+      'shadowColor',
+      'shadowBlur',
+      'fadeInDuration',
+      'fadeOutDuration',
+      'bannerAppName',
+      'bannerAmountText',
+      'bannerSubText',
+      'bannerTimeLabel',
+      'bannerAccentColor',
+      'bannerWalletStyle',
+      'maskStyle',
+      'maskIntensity',
+      'maskColor',
+      'audioPath',
+      'builtinSoundPack',
+      'builtinSFXSlot',
+      'audioVolume'
+    ]);
+    const NUMERIC_LAYER_BOUNDS: Record<string, [number, number]> = {
+      x: [-200, 300],
+      y: [-200, 300],
+      width: [1, 300],
+      height: [1, 300],
+      scale: [0.05, 5],
+      opacity: [0, 1],
+      zIndex: [0, 10000],
+      startOffset: [0, 86400],
+      duration: [0.05, 86400],
+      animDuration: [0, 30],
+      mediaWidth: [1, 16384],
+      mediaHeight: [1, 16384],
+      mediaDuration: [0, 86400],
+      mediaTrimStart: [0, 86400],
+      mediaTrimEnd: [0, 86400],
+      chromaSimilarity: [0, 1],
+      chromaBlend: [0, 1],
+      lumaThreshold: [0, 1],
+      mediaVolume: [0, 4],
+      audioVolume: [0, 4],
+      fontSize: [8, 240],
+      bgAlpha: [0, 1],
+      bgRadius: [0, 200],
+      letterSpacing: [-10, 80],
+      lineHeight: [0.8, 3.5],
+      strokeWidth: [0, 30],
+      shadowBlur: [0, 120],
+      fadeInDuration: [0, 30],
+      fadeOutDuration: [0, 30],
+      maskIntensity: [0, 100]
+    };
+    const STRING_LAYER_MAX_LEN: Record<string, number> = {
+      name: 120,
+      text: 4000,
+      fontLabel: 120,
+      bannerAppName: 120,
+      bannerAmountText: 64,
+      bannerSubText: 240,
+      bannerTimeLabel: 48
+    };
+    const BOOLEAN_LAYER_KEYS = new Set<string>([
+      'visible',
+      'locked',
+      'mediaHasAlpha',
+      'muteMediaAudio',
+      'fontBold',
+      'fontItalic',
+      'bgEnabled',
+      'bgFitText',
+      'strokeEnabled',
+      'shadowEnabled'
+    ]);
+
+    const sanitizedPatch: Partial<EffectsLayer> = {};
+    for (const [k, v] of Object.entries(patch)) {
+      if (!ALLOWED_LAYER_PATCH_KEYS.has(k) || v === undefined) continue;
+      if (k === 'mediaPath' || k === 'audioPath') {
+        const nextPath = typeof v === 'string' ? v.trim() : '';
+        if (nextPath) {
+          if (
+            nextPath.includes('\0') ||
+            isUncPath(nextPath) ||
+            isSensitiveAppMetadataFile(nextPath) ||
+            !this.isAllowedMediaProtocolPath(nextPath)
+          ) {
+            continue;
+          }
+        }
+        (sanitizedPatch as Record<string, unknown>)[k] = nextPath;
+        continue;
+      }
+      if (k === 'playbackRate') {
+        if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) continue;
+        (sanitizedPatch as Record<string, unknown>)[k] = normalizePlaybackRate(v);
+        continue;
+      }
+      if (k === 'keyframes') {
+        if (v === null) {
+          (sanitizedPatch as Record<string, unknown>)[k] = [];
+          continue;
+        }
+        if (!Array.isArray(v)) continue;
+        const cleanKfs = [];
+        for (const rawKf of v.slice(0, 200)) {
+          if (!isPlainObject(rawKf)) continue;
+          if (typeof rawKf.time !== 'number' || !Number.isFinite(rawKf.time)) continue;
+          const kf: Record<string, unknown> = {
+            id: typeof rawKf.id === 'string' && rawKf.id.trim() ? rawKf.id.trim().slice(0, 64) : makeUUID(),
+            time: Math.max(0, Math.min(86400, Number(rawKf.time.toFixed(3))))
+          };
+          if (typeof rawKf.x === 'number' && Number.isFinite(rawKf.x)) {
+            kf.x = Math.max(-200, Math.min(300, rawKf.x));
+          }
+          if (typeof rawKf.y === 'number' && Number.isFinite(rawKf.y)) {
+            kf.y = Math.max(-200, Math.min(300, rawKf.y));
+          }
+          if (typeof rawKf.scale === 'number' && Number.isFinite(rawKf.scale)) {
+            kf.scale = Math.max(0.05, Math.min(5, rawKf.scale));
+          }
+          if (typeof rawKf.opacity === 'number' && Number.isFinite(rawKf.opacity)) {
+            kf.opacity = Math.max(0, Math.min(1, rawKf.opacity));
+          }
+          if (
+            rawKf.easing === 'linear' ||
+            rawKf.easing === 'easeOut' ||
+            rawKf.easing === 'easeInOut'
+          ) {
+            kf.easing = rawKf.easing;
+          }
+          cleanKfs.push(kf);
+        }
+        (sanitizedPatch as Record<string, unknown>)[k] = cleanKfs;
+        continue;
+      }
+      if (Object.prototype.hasOwnProperty.call(NUMERIC_LAYER_BOUNDS, k)) {
+        if (v === null && (k === 'mediaTrimEnd' || k === 'duration')) {
+          (sanitizedPatch as Record<string, unknown>)[k] = null;
+          continue;
+        }
+        if (typeof v !== 'number' || !Number.isFinite(v)) continue;
+        const [minB, maxB] = NUMERIC_LAYER_BOUNDS[k];
+        (sanitizedPatch as Record<string, unknown>)[k] = Math.max(minB, Math.min(maxB, v));
+        continue;
+      }
+      if (BOOLEAN_LAYER_KEYS.has(k)) {
+        (sanitizedPatch as Record<string, unknown>)[k] = Boolean(v);
+        continue;
+      }
+      if (Object.prototype.hasOwnProperty.call(STRING_LAYER_MAX_LEN, k)) {
+        if (typeof v !== 'string') continue;
+        const maxLen = STRING_LAYER_MAX_LEN[k];
+        (sanitizedPatch as Record<string, unknown>)[k] =
+          v.length > maxLen ? Array.from(v).slice(0, maxLen).join('') : v;
+        continue;
+      }
+      if (k === 'randomPoolTag') {
+        (sanitizedPatch as Record<string, unknown>)[k] =
+          typeof v === 'string' ? safeTrimmedString(v, 40) || null : null;
+        continue;
+      }
+      (sanitizedPatch as Record<string, unknown>)[k] = v;
+    }
+    return sanitizedPatch;
+  }
+
   updateEffectsLayer(layerID: string, patch: Partial<EffectsLayer>): StudioStateSnapshot {
+    if (this.locked || !patch || typeof patch !== 'object') return this.emitState();
     const proj = this.project;
     const exists = proj.effects.layers.some((l) => l.id === layerID);
     if (!exists) return this.emitState();
-    const keys = Object.keys(patch).sort().join(',');
+    const sanitizedPatch = this.sanitizeEffectsLayerPatch(patch);
+    const patchKeys = Object.keys(sanitizedPatch);
+    if (patchKeys.length === 0) return this.emitState();
+    const keys = patchKeys.sort().join(',');
     const continuousKeys = new Set([
       'x',
       'y',
@@ -5275,6 +7230,7 @@ export class StudioController {
       'height',
       'scale',
       'opacity',
+      'keyframes',
       'startOffset',
       'duration',
       'playbackRate',
@@ -5308,9 +7264,12 @@ export class StudioController {
       'mediaTrimStart',
       'mediaTrimEnd'
     ]);
+    // Pure `{ keyframes }` add/delete/clear and discrete `'anchor'` presets must NOT coalesce (BUG-027)
+    const isPureKeyframesEdit = patchKeys.length === 1 && patchKeys[0] === 'keyframes';
     const isContinuous =
-      Object.keys(patch).length > 0 &&
-      Object.keys(patch).every((k) => continuousKeys.has(k) || k === 'anchor');
+      patchKeys.length > 0 &&
+      !isPureKeyframesEdit &&
+      patchKeys.every((k) => continuousKeys.has(k));
     const coalesceKey = isContinuous ? `updateLayer:${layerID}:${keys}` : undefined;
 
     this.recordEffectsMutation(
@@ -5321,21 +7280,21 @@ export class StudioController {
         const eff = target.effects;
         const t = eff.layers.find((l) => l.id === layerID);
         if (!t) return;
-        const normalizedPatch: Partial<EffectsLayer> = { ...patch };
+        const normalizedPatch: Partial<EffectsLayer> = { ...sanitizedPatch };
         if (normalizedPatch.playbackRate !== undefined) {
           normalizedPatch.playbackRate = normalizePlaybackRate(normalizedPatch.playbackRate);
         }
         Object.assign(t, normalizedPatch);
-        if (patch.scope === 'videoOnly' && !t.ownerVideoID) {
+        if (sanitizedPatch.scope === 'videoOnly' && !t.ownerVideoID) {
           t.ownerVideoID = eff.selectedItemID ?? null;
-        } else if (patch.scope === 'template') {
+        } else if (sanitizedPatch.scope === 'template') {
           t.ownerVideoID = null;
         }
         // Keep WYSIWYG: if active preview video had stale overrides on the exact keys just updated globally, clear those keys
         const activeVid = eff.items.find((i) => i.id === eff.selectedItemID);
         if (activeVid?.layerOverrides?.[layerID]) {
           const ov = activeVid.layerOverrides[layerID] as Record<string, unknown>;
-          for (const k of Object.keys(patch)) {
+          for (const k of patchKeys) {
             delete ov[k];
           }
           if (Object.keys(ov).length === 0) {
@@ -5345,6 +7304,9 @@ export class StudioController {
       },
       coalesceKey
     );
+    if (sanitizedPatch.mediaPath !== undefined || sanitizedPatch.audioPath !== undefined) {
+      this.bumpMediaPathRevision();
+    }
     return this.emitState();
   }
 
@@ -5353,10 +7315,41 @@ export class StudioController {
     layerID: string,
     patch: EffectsLayerOverride
   ): StudioStateSnapshot {
+    if (this.locked || !patch || typeof patch !== 'object') return this.emitState();
     const proj = this.project;
     if (!proj.effects.items.some((i) => i.id === itemID)) return this.emitState();
-    const keys = Object.keys(patch).sort().join(',');
-    const coalesceKey = `override:${itemID}:${layerID}:${keys}`;
+    const sanitizedPatch = this.sanitizeEffectsLayerPatch(
+      patch as Partial<EffectsLayer>
+    ) as EffectsLayerOverride;
+    const patchKeys = Object.keys(sanitizedPatch).sort();
+    if (patchKeys.length === 0) return this.emitState();
+    const discreteOverrideKeys = new Set([
+      'visible',
+      'locked',
+      'anchor',
+      'timingMode',
+      'playbackMode',
+      'enterAnim',
+      'exitAnim',
+      'blendMode',
+      'muteMediaAudio',
+      'fontId',
+      'fontBold',
+      'fontItalic',
+      'bgEnabled',
+      'bgFitText',
+      'textAlign',
+      'strokeEnabled',
+      'shadowEnabled',
+      'maskStyle',
+      'slotBinding'
+    ]);
+    const isPureKeyframesEdit = patchKeys.length === 1 && patchKeys[0] === 'keyframes';
+    const isContinuous =
+      patchKeys.length > 0 &&
+      !isPureKeyframesEdit &&
+      patchKeys.every((k) => !discreteOverrideKeys.has(k));
+    const coalesceKey = isContinuous ? `override:${itemID}:${layerID}:${patchKeys.join(',')}` : undefined;
     this.recordEffectsMutation(
       proj.id,
       '单条视频微调',
@@ -5365,13 +7358,9 @@ export class StudioController {
         const item = target.effects.items.find((i) => i.id === itemID);
         if (!item) return;
         if (!item.layerOverrides) item.layerOverrides = {};
-        const normalizedPatch: EffectsLayerOverride = { ...patch };
-        if (normalizedPatch.playbackRate !== undefined) {
-          normalizedPatch.playbackRate = normalizePlaybackRate(normalizedPatch.playbackRate);
-        }
         item.layerOverrides[layerID] = {
           ...(item.layerOverrides[layerID] ?? {}),
-          ...normalizedPatch
+          ...sanitizedPatch
         };
       },
       coalesceKey
@@ -5458,6 +7447,264 @@ export class StudioController {
     return this.emitState();
   }
 
+  moveEffectsLayersToTrackSlot(
+    layerIDs: string[],
+    insertIndex: number,
+    options?: {
+      timingUpdates?: Array<{ layerID: string; patch: EffectsLayerOverride }>;
+      videoItemID?: string | null;
+      moveWholeTrack?: boolean;
+    }
+  ): StudioStateSnapshot {
+    const proj = this.project;
+    const uniqueIDs = Array.from(new Set((layerIDs ?? []).filter(Boolean)));
+    if (uniqueIDs.length === 0) return this.emitState();
+
+    const moveWholeTrack = options?.moveWholeTrack !== false;
+    const resolveMovedLayers = (allLayers: EffectsLayer[]): EffectsLayer[] => {
+      const seeds = allLayers.filter(
+        (l) => uniqueIDs.includes(l.id) && l.kind !== 'audio' && !l.locked
+      );
+      if (seeds.length === 0) return [];
+      if (!moveWholeTrack) return seeds;
+      const seedTrackIDs = new Set(seeds.map((l) => getLayerTrackID(l)));
+      const allowedTrackIDs = new Set<string>();
+      for (const tid of seedTrackIDs) {
+        const trackClips = allLayers.filter(
+          (l) => l.kind !== 'audio' && getLayerTrackID(l) === tid
+        );
+        if (trackClips.length > 0 && trackClips.every((c) => !c.locked)) {
+          allowedTrackIDs.add(tid);
+        }
+      }
+      if (allowedTrackIDs.size === 0) return [];
+      return allLayers.filter(
+        (l) => l.kind !== 'audio' && allowedTrackIDs.has(getLayerTrackID(l))
+      );
+    };
+
+    const effNow = proj.effects;
+    const activeVideoNow =
+      effNow.items.find((i) => i.id === effNow.selectedItemID) ?? effNow.items[0] ?? null;
+    const candidateLayers = resolveMovedLayers(effNow.layers);
+    if (candidateLayers.length === 0) return this.emitState();
+
+    const validTimingUpdates = (options?.timingUpdates ?? [])
+      .map((u) => {
+        if (!u || !u.layerID || !u.patch || typeof u.patch !== 'object') return null;
+        const cleanPatch = this.sanitizeEffectsLayerPatch(
+          u.patch as Partial<EffectsLayer>
+        ) as EffectsLayerOverride;
+        return Object.keys(cleanPatch).length > 0 ? { layerID: u.layerID, patch: cleanPatch } : null;
+      })
+      .filter((u): u is { layerID: string; patch: EffectsLayerOverride } => Boolean(u));
+
+    const movedSetNow = new Set(candidateLayers.map((l) => l.id));
+    const visibleVisualNow = (
+      activeVideoNow
+        ? effNow.layers.filter((l) => isLayerVisibleOnVideo(l, activeVideoNow))
+        : effNow.layers
+    ).filter((l) => l.kind !== 'audio');
+
+    const trackMapNow = new Map<string, EffectsLayer[]>();
+    for (const l of visibleVisualNow) {
+      const tid = getLayerTrackID(l);
+      const arr = trackMapNow.get(tid);
+      if (arr) arr.push(l);
+      else trackMapNow.set(tid, [l]);
+    }
+    const tracksDescNow = Array.from(trackMapNow.entries())
+      .map(([trackID, clips]) => ({
+        trackID,
+        clips,
+        maxZ: Math.max(...clips.map((c) => c.zIndex))
+      }))
+      .sort((a, b) => b.maxZ - a.maxZ);
+
+    const clampedIdxNow = Math.max(0, Math.min(tracksDescNow.length, Math.round(insertIndex)));
+    const touchedTrackIDsNow = Array.from(
+      new Set(candidateLayers.map((l) => getLayerTrackID(l)))
+    );
+    const touchesPartialTrackNow = touchedTrackIDsNow.some((tid) =>
+      effNow.layers.some(
+        (l) => l.kind !== 'audio' && getLayerTrackID(l) === tid && !movedSetNow.has(l.id)
+      )
+    );
+    const movedTrackIndicesNow = tracksDescNow
+      .map((t, i) => (t.clips.some((c) => movedSetNow.has(c.id)) ? i : -1))
+      .filter((i) => i >= 0);
+    const isContiguousMovedNow =
+      movedTrackIndicesNow.length > 0 &&
+      movedTrackIndicesNow[movedTrackIndicesNow.length - 1] - movedTrackIndicesNow[0] + 1 ===
+        movedTrackIndicesNow.length;
+    const zNoOp =
+      !touchesPartialTrackNow &&
+      isContiguousMovedNow &&
+      clampedIdxNow >= movedTrackIndicesNow[0] &&
+      clampedIdxNow <= movedTrackIndicesNow[movedTrackIndicesNow.length - 1] + 1;
+
+    if (zNoOp && validTimingUpdates.length === 0) {
+      return this.emitState();
+    }
+
+    const actionLabel =
+      candidateLayers.length === 1
+        ? `调整层级「${candidateLayers[0].name}」`
+        : touchedTrackIDsNow.length === 1
+          ? `调整轨道层级「${getTrackDisplayBaseName(candidateLayers[0].name)}」`
+          : `调整 ${touchedTrackIDsNow.length} 条轨道层级`;
+
+    this.recordEffectsMutation(
+      proj.id,
+      actionLabel,
+      `已${actionLabel}（可用 ${this.undoShortcutLabel()} 撤销）。`,
+      (target) => {
+        const eff = target.effects;
+        const vid =
+          options?.videoItemID != null
+            ? eff.items.find((i) => i.id === options.videoItemID) ?? null
+            : null;
+        const useVideoOverride = Boolean(vid && eff.items.length > 1);
+
+        for (const { layerID, patch } of validTimingUpdates) {
+          const layer = eff.layers.find((l) => l.id === layerID);
+          if (!layer || layer.locked) continue;
+          const patchKeys = Object.keys(patch) as Array<keyof EffectsLayerOverride>;
+          if (useVideoOverride && vid && layer.scope === 'template') {
+            if (!vid.layerOverrides) vid.layerOverrides = {};
+            vid.layerOverrides[layerID] = {
+              ...(vid.layerOverrides[layerID] ?? {}),
+              ...patch
+            };
+          } else {
+            Object.assign(layer, patch);
+            const activeVid =
+              vid ?? eff.items.find((i) => i.id === eff.selectedItemID) ?? null;
+            if (activeVid?.layerOverrides?.[layerID]) {
+              for (const k of patchKeys) {
+                delete activeVid.layerOverrides[layerID][k];
+              }
+              if (Object.keys(activeVid.layerOverrides[layerID]).length === 0) {
+                delete activeVid.layerOverrides[layerID];
+              }
+              if (Object.keys(activeVid.layerOverrides).length === 0) {
+                activeVid.layerOverrides = null;
+              }
+            }
+          }
+        }
+
+        if (zNoOp) return;
+
+        normalizeEffectsLayerZIndices(eff.layers);
+        const activeVideo =
+          eff.items.find((i) => i.id === eff.selectedItemID) ?? eff.items[0] ?? null;
+        const movedLayers = resolveMovedLayers(eff.layers);
+        if (movedLayers.length === 0) return;
+        const movedSet = new Set(movedLayers.map((l) => l.id));
+
+        const visibleVisual = (
+          activeVideo
+            ? eff.layers.filter((l) => isLayerVisibleOnVideo(l, activeVideo))
+            : eff.layers
+        ).filter((l) => l.kind !== 'audio');
+
+        const trackMap = new Map<string, EffectsLayer[]>();
+        for (const l of visibleVisual) {
+          const tid = getLayerTrackID(l);
+          const arr = trackMap.get(tid);
+          if (arr) arr.push(l);
+          else trackMap.set(tid, [l]);
+        }
+
+        const tracksDesc = Array.from(trackMap.entries())
+          .map(([trackID, clips]) => ({
+            trackID,
+            clips,
+            maxZ: Math.max(...clips.map((c) => c.zIndex))
+          }))
+          .sort((a, b) => b.maxZ - a.maxZ);
+
+        const clampedInsert = Math.max(0, Math.min(tracksDesc.length, Math.round(insertIndex)));
+
+        let aboveRem: { minZ: number; maxZ: number } | null = null;
+        for (let j = clampedInsert - 1; j >= 0; j--) {
+          const rem = tracksDesc[j].clips.filter((c) => !movedSet.has(c.id));
+          if (rem.length > 0) {
+            aboveRem = {
+              minZ: Math.min(...rem.map((c) => c.zIndex)),
+              maxZ: Math.max(...rem.map((c) => c.zIndex))
+            };
+            break;
+          }
+        }
+        let belowRem: { minZ: number; maxZ: number } | null = null;
+        for (let j = clampedInsert; j < tracksDesc.length; j++) {
+          const rem = tracksDesc[j].clips.filter((c) => !movedSet.has(c.id));
+          if (rem.length > 0) {
+            belowRem = {
+              minZ: Math.min(...rem.map((c) => c.zIndex)),
+              maxZ: Math.max(...rem.map((c) => c.zIndex))
+            };
+            break;
+          }
+        }
+
+        const movedByOldTrack = new Map<string, EffectsLayer[]>();
+        for (const l of movedLayers) {
+          const tid = getLayerTrackID(l);
+          const arr = movedByOldTrack.get(tid);
+          if (arr) arr.push(l);
+          else movedByOldTrack.set(tid, [l]);
+        }
+        for (const [oldTrackID, group] of movedByOldTrack.entries()) {
+          const remainingPeers = eff.layers.filter(
+            (l) => l.kind !== 'audio' && getLayerTrackID(l) === oldTrackID && !movedSet.has(l.id)
+          );
+          if (remainingPeers.length > 0) {
+            const oldTrackMatchesMovedID = group.some((m) => m.id === oldTrackID);
+            const remainingTrackID = oldTrackMatchesMovedID ? makeUUID() : oldTrackID;
+            for (const peer of remainingPeers) {
+              peer.trackID = remainingTrackID;
+            }
+            const newMovedTrackID = makeUUID();
+            for (const m of group) {
+              m.trackID = newMovedTrackID;
+            }
+          }
+        }
+
+        const allOtherVisual = eff.layers.filter(
+          (l) => l.kind !== 'audio' && !movedSet.has(l.id)
+        );
+        const maxOtherZ =
+          allOtherVisual.length > 0 ? Math.max(...allOtherVisual.map((l) => l.zIndex)) : 0;
+        const minOtherZ =
+          allOtherVisual.length > 0 ? Math.min(...allOtherVisual.map((l) => l.zIndex)) : 0;
+
+        let baseZ: number | null = null;
+        if (aboveRem && belowRem) {
+          baseZ = belowRem.maxZ + 0.5;
+        } else if (belowRem) {
+          baseZ = Math.max(belowRem.maxZ, maxOtherZ) + 0.5;
+        } else if (aboveRem) {
+          baseZ = Math.min(aboveRem.minZ, minOtherZ) - 0.5;
+        }
+
+        if (baseZ !== null) {
+          const movedSorted = [...movedLayers].sort((a, b) => a.zIndex - b.zIndex);
+          const halfSpan = (movedSorted.length - 1) / 2;
+          movedSorted.forEach((l, i) => {
+            l.zIndex = baseZ! + (i - halfSpan) * 0.0001;
+          });
+        }
+
+        normalizeEffectsLayerZIndices(eff.layers);
+      }
+    );
+    return this.emitState();
+  }
+
   pasteEffectsLayer(
     sourceLayer: EffectsLayer,
     options?: {
@@ -5468,9 +7715,19 @@ export class StudioController {
       preferAfterSource?: boolean;
     }
   ): StudioStateSnapshot {
-    if (!sourceLayer || typeof sourceLayer !== 'object' || !sourceLayer.kind) {
+    if (this.locked || !sourceLayer || typeof sourceLayer !== 'object' || !sourceLayer.kind) {
       return this.emitState();
     }
+    // Sanitize pasted layer fields & strip unauthorized mediaPath/audioPath (BUG-062)
+    const sanitizedFields = this.sanitizeEffectsLayerPatch(sourceLayer);
+    const safeSourceLayer: EffectsLayer = {
+      ...sourceLayer,
+      ...sanitizedFields,
+      mediaPath:
+        typeof sanitizedFields.mediaPath === 'string' ? sanitizedFields.mediaPath : undefined,
+      audioPath:
+        typeof sanitizedFields.audioPath === 'string' ? sanitizedFields.audioPath : undefined
+    };
     const proj = this.project;
     const eff = proj.effects;
     const activeVideo =
@@ -5478,20 +7735,20 @@ export class StudioController {
 
     const requestedPlacement: 'sameTrack' | 'newTrack' =
       options?.placement ?? (options?.keepOriginalTiming ? 'newTrack' : 'sameTrack');
-    const resolvedScope: EffectsLayerScope = options?.scope ?? sourceLayer.scope;
-    const rawSourceTrackID = sourceLayer.kind === 'audio' ? null : getLayerTrackID(sourceLayer);
+    const resolvedScope: EffectsLayerScope = options?.scope ?? safeSourceLayer.scope;
+    const rawSourceTrackID = safeSourceLayer.kind === 'audio' ? null : getLayerTrackID(safeSourceLayer);
     const expectedSameTrackID =
       rawSourceTrackID &&
       resolvedScope === 'videoOnly' &&
       activeVideo?.id &&
-      sourceLayer.ownerVideoID &&
-      activeVideo.id !== sourceLayer.ownerVideoID
+      safeSourceLayer.ownerVideoID &&
+      activeVideo.id !== safeSourceLayer.ownerVideoID
         ? `${rawSourceTrackID}::${activeVideo.id}`
         : rawSourceTrackID;
 
     const cloned = cloneEffectsLayerForPaste({
       existingLayers: eff.layers,
-      sourceLayer,
+      sourceLayer: safeSourceLayer,
       pasteAtTime: options?.pasteAtTime ?? null,
       targetVideo: activeVideo,
       scope: options?.scope,
@@ -5668,14 +7925,21 @@ export class StudioController {
     videoItemID?: string | null,
     actionLabel?: string
   ): StudioStateSnapshot {
+    if (this.locked) return this.emitState();
     const proj = this.project;
     if (!Array.isArray(updates) || updates.length === 0) return this.emitState();
-    const validUpdates = updates.filter(
-      (u) => u && u.layerID && u.patch && Object.keys(u.patch).length > 0
-    );
+    const validUpdates = updates
+      .map((u) => {
+        if (!u || !u.layerID || !u.patch || typeof u.patch !== 'object') return null;
+        const cleanPatch = this.sanitizeEffectsLayerPatch(
+          u.patch as Partial<EffectsLayer>
+        ) as EffectsLayerOverride;
+        return Object.keys(cleanPatch).length > 0 ? { layerID: u.layerID, patch: cleanPatch } : null;
+      })
+      .filter((u): u is { layerID: string; patch: EffectsLayerOverride } => Boolean(u));
     if (validUpdates.length === 0) return this.emitState();
 
-    const label = (actionLabel ?? '').trim() || `批量调整 ${validUpdates.length} 个图层`;
+    const label = safeTrimmedString(actionLabel, 80) || `批量调整 ${validUpdates.length} 个图层`;
     this.recordEffectsMutation(
       proj.id,
       label,
@@ -5905,21 +8169,34 @@ export class StudioController {
       aspectFit: StitchAspectFitMode;
     }>
   ): StudioStateSnapshot {
+    if (this.locked || !patch || typeof patch !== 'object') return this.emitState();
     const proj = this.project;
-    const keys = Object.keys(patch).sort().join(',');
+    const patchKeys = Object.keys(patch).sort();
+    const isContinuous =
+      patchKeys.length > 0 &&
+      patchKeys.every((k) => k === 'originalVolume' || k === 'duckingFloorRatio');
     this.recordEffectsMutation(
       proj.id,
       '调整全局音效与输出参数',
       '',
       (target) => {
         const eff = target.effects;
-        if (patch.originalVolume !== undefined) eff.originalVolume = patch.originalVolume;
-        if (patch.smartDucking !== undefined) eff.smartDucking = patch.smartDucking;
-        if (patch.duckingFloorRatio !== undefined) eff.duckingFloorRatio = patch.duckingFloorRatio;
+        if (patch.originalVolume !== undefined) {
+          eff.originalVolume = safeFiniteNumber(patch.originalVolume, eff.originalVolume, 0, 4);
+        }
+        if (patch.smartDucking !== undefined) eff.smartDucking = Boolean(patch.smartDucking);
+        if (patch.duckingFloorRatio !== undefined) {
+          eff.duckingFloorRatio = safeFiniteNumber(
+            patch.duckingFloorRatio,
+            eff.duckingFloorRatio,
+            0,
+            1
+          );
+        }
         if (patch.resolution !== undefined) eff.resolution = patch.resolution;
         if (patch.aspectFit !== undefined) eff.aspectFit = patch.aspectFit;
       },
-      `v2settings:${keys}`
+      isContinuous ? `v2settings:${patchKeys.join(',')}` : undefined
     );
     return this.emitState();
   }
@@ -5952,6 +8229,7 @@ export class StudioController {
     segmentIndex: number,
     rippleSync = false
   ): StudioStateSnapshot {
+    if (this.locked) return this.emitState();
     const proj = this.project;
     const item = proj.effects.items.find((i) => i.id === itemID);
     if (!item) return this.emitState();
@@ -6048,7 +8326,7 @@ export class StudioController {
             const isLeftOnlyTrim =
               Math.abs(newSeg.start - oldSeg.start) > 0.005 &&
               Math.abs(newSeg.end - oldSeg.end) <= 0.005;
-            const pivotTime = isLeftOnlyTrim ? oldSpan.start + 0.01 : oldSpan.end;
+            const pivotTime = isLeftOnlyTrim ? oldSpan.start : oldSpan.end;
             const deletedWindow =
               delta < -0.005
                 ? isLeftOnlyTrim
@@ -6133,16 +8411,129 @@ export class StudioController {
   }
 
   resetEffectsVideoCuts(itemID: string): StudioStateSnapshot {
+    if (this.locked) return this.emitState();
     const proj = this.project;
     const item = proj.effects.items.find((i) => i.id === itemID);
     if (!item) return this.emitState();
     this.recordEffectsMutation(
       proj.id,
       '还原主轨剪辑',
-      `已重置「${item.name}」主轨剪辑（可用 ${this.undoShortcutLabel()} 撤销）。`,
+      `已重置「${item.name}」主轨剪辑并同步对齐图层、字幕与标记（可用 ${this.undoShortcutLabel()} 撤销）。`,
       (target) => {
         const it = target.effects.items.find((i) => i.id === itemID);
-        if (it) it.segments = null;
+        if (!it) return;
+        // Map cut-timeline layers, slotSpans, subtitle cues & markers back to source timestamps before clearing segments (BUG-032)
+        const prevSegs = Array.isArray(it.segments) && it.segments.length > 0 ? it.segments : null;
+        if (prevSegs) {
+          const mapTimelineToSource = (tlTime: number): number => {
+            let cursor = 0;
+            for (const seg of prevSegs) {
+              const rate = normalizePlaybackRate(seg.playbackRate);
+              const effDur = Math.max(0.05, (seg.end - seg.start) / rate);
+              if (tlTime <= cursor + effDur + 0.002) {
+                const local = Math.max(0, Math.min(effDur, tlTime - cursor));
+                return Math.max(0, Math.min(it.duration, seg.start + local * rate));
+              }
+              cursor += effDur;
+            }
+            const last = prevSegs[prevSegs.length - 1];
+            const over = Math.max(0, tlTime - cursor);
+            return Math.max(0, Math.min(it.duration, (last?.end ?? it.duration) + over));
+          };
+
+          const beforeVideo = {
+            duration: it.duration,
+            segments: prevSegs,
+            slotSpans: it.slotSpans ? structuredClone(it.slotSpans) : null
+          };
+
+          // Reverse-map fromStart layers & per-video overrides back to source timeline
+          const usePerVideoOverride = target.effects.items.length > 1;
+          for (const layer of target.effects.layers) {
+            if (!isLayerVisibleOnVideo(layer, it)) continue;
+            const eff = getEffectiveLayerForVideo(layer, it);
+            if (eff.timingMode !== 'fromStart') continue;
+            const rng = resolveLayerTimeRange(eff, beforeVideo);
+            if (rng.boundSlotName) continue;
+            const oldStart = rng.outOfBounds ? Math.max(0, Number(eff.startOffset) || 0) : rng.start;
+            const oldEnd = rng.outOfBounds
+              ? oldStart + Math.max(0.1, Number(eff.duration) || 0)
+              : rng.end;
+            const mappedStart = Number(mapTimelineToSource(oldStart).toFixed(2));
+            const mappedEnd = Number(Math.max(mappedStart + 0.1, mapTimelineToSource(oldEnd)).toFixed(2));
+            const mappedDur =
+              eff.duration !== null && eff.duration !== undefined
+                ? Number(Math.max(0.1, mappedEnd - mappedStart).toFixed(2))
+                : undefined;
+            let mappedKeyframes = eff.keyframes;
+            if (Array.isArray(eff.keyframes) && eff.keyframes.length > 0) {
+              mappedKeyframes = eff.keyframes.map((kf) => {
+                const absOld = oldStart + Math.max(0, Number(kf.time) || 0);
+                const absNew = mapTimelineToSource(absOld);
+                return {
+                  ...kf,
+                  time: Math.max(0, Number((absNew - mappedStart).toFixed(3)))
+                };
+              });
+            }
+            const startChanged = Math.abs(mappedStart - eff.startOffset) >= 0.005;
+            const durChanged =
+              mappedDur !== undefined && Math.abs(mappedDur - (eff.duration ?? mappedDur)) >= 0.01;
+            if (!startChanged && !durChanged && !mappedKeyframes) continue;
+
+            if (layer.scope === 'template' && usePerVideoOverride) {
+              if (!it.layerOverrides) it.layerOverrides = {};
+              it.layerOverrides[layer.id] = {
+                ...(it.layerOverrides[layer.id] ?? {}),
+                ...(startChanged ? { startOffset: mappedStart } : {}),
+                ...(durChanged ? { duration: mappedDur } : {}),
+                ...(mappedKeyframes ? { keyframes: mappedKeyframes } : {})
+              };
+            } else {
+              if (startChanged) layer.startOffset = mappedStart;
+              if (durChanged && mappedDur !== undefined) layer.duration = mappedDur;
+              if (mappedKeyframes) layer.keyframes = mappedKeyframes;
+              if (it.layerOverrides?.[layer.id]) {
+                if (startChanged) delete it.layerOverrides[layer.id].startOffset;
+                if (durChanged) delete it.layerOverrides[layer.id].duration;
+                if (mappedKeyframes) delete it.layerOverrides[layer.id].keyframes;
+                if (Object.keys(it.layerOverrides[layer.id]).length === 0) {
+                  delete it.layerOverrides[layer.id];
+                }
+              }
+            }
+          }
+
+          if (Array.isArray(it.slotSpans) && it.slotSpans.length > 0) {
+            it.slotSpans = it.slotSpans.map((sp) => {
+              const ns = Number(mapTimelineToSource(sp.start).toFixed(3));
+              const ne = Number(Math.max(ns + 0.05, mapTimelineToSource(sp.end)).toFixed(3));
+              return { ...sp, start: ns, end: Math.min(it.duration, ne) };
+            });
+          }
+
+          if (Array.isArray(it.subtitleCues) && it.subtitleCues.length > 0) {
+            const minCueLen = Math.min(0.1, it.duration);
+            it.subtitleCues = sortSubtitleCues(
+              it.subtitleCues.map((c) => {
+                const rawNs = mapTimelineToSource(c.start);
+                const ns = Number(
+                  Math.max(0, Math.min(Math.max(0, it.duration - minCueLen), rawNs)).toFixed(3)
+                );
+                const ne = Number(
+                  Math.min(it.duration, Math.max(ns + minCueLen, mapTimelineToSource(c.end))).toFixed(3)
+                );
+                return { ...c, start: ns, end: ne };
+              })
+            );
+          }
+          if (Array.isArray(it.markers) && it.markers.length > 0) {
+            it.markers = it.markers
+              .map((m) => ({ ...m, time: Number(mapTimelineToSource(m.time).toFixed(3)) }))
+              .sort((a, b) => a.time - b.time);
+          }
+        }
+        it.segments = null;
       }
     );
     return this.emitState();
@@ -6153,13 +8544,17 @@ export class StudioController {
     itemID: string,
     options: { time: number; label?: string; color?: string }
   ): StudioStateSnapshot {
+    if (this.locked || !options || typeof options !== 'object') return this.emitState();
     const proj = this.project;
     const item = proj.effects.items.find((i) => i.id === itemID);
     if (!item) return this.emitState();
     const maxDur = getEffectiveVideoDuration(item);
-    const cleanTime = Math.max(0, Math.min(maxDur, Number((Number(options.time) || 0).toFixed(3))));
-    const label = (options.label ?? '').trim() || '标记点';
-    const color = (options.color ?? '').trim() || '#F59E0B';
+    const cleanTime = Math.max(
+      0,
+      Math.min(maxDur, Number(safeFiniteNumber(options.time, 0, 0, maxDur).toFixed(3)))
+    );
+    const label = safeTrimmedString(options.label, 60) || '标记点';
+    const color = safeTrimmedString(options.color, 32) || '#F59E0B';
     this.recordEffectsMutation(
       proj.id,
       `添加标记点「${label}」`,
@@ -6181,6 +8576,7 @@ export class StudioController {
     markerID: string,
     patch: { time?: number; label?: string; color?: string }
   ): StudioStateSnapshot {
+    if (this.locked || !patch || typeof patch !== 'object') return this.emitState();
     const proj = this.project;
     const item = proj.effects.items.find((i) => i.id === itemID);
     if (!item || !item.markers?.some((m) => m.id === markerID)) return this.emitState();
@@ -6194,14 +8590,15 @@ export class StudioController {
         if (!it || !it.markers) return;
         const m = it.markers.find((x) => x.id === markerID);
         if (!m) return;
-        if (patch.time !== undefined && Number.isFinite(patch.time)) {
+        if (patch.time !== undefined && typeof patch.time === 'number' && Number.isFinite(patch.time)) {
           m.time = Math.max(0, Math.min(maxDur, Number(patch.time.toFixed(3))));
         }
         if (patch.label !== undefined) {
-          m.label = patch.label.trim() || '标记点';
+          m.label = safeTrimmedString(patch.label, 60) || '标记点';
         }
-        if (patch.color !== undefined && patch.color.trim()) {
-          m.color = patch.color.trim();
+        if (patch.color !== undefined) {
+          const cleanColor = safeTrimmedString(patch.color, 32);
+          if (cleanColor) m.color = cleanColor;
         }
         it.markers.sort((a, b) => a.time - b.time);
       },
@@ -6229,8 +8626,24 @@ export class StudioController {
 
   // Subtitle Track & Partial Subtitle Patching (字幕轨 + 局部遮盖改字)
   updateEffectsSubtitleConfig(patch: Partial<EffectsSubtitleConfig>): StudioStateSnapshot {
+    if (this.locked || !patch || typeof patch !== 'object') return this.emitState();
     const proj = this.project;
-    const keys = Object.keys(patch).sort().join(',');
+    const patchKeys = Object.keys(patch).sort();
+    const discreteSubKeys = new Set([
+      'enabled',
+      'workMode',
+      'displayMode',
+      'fontId',
+      'fontBold',
+      'fontItalic',
+      'textAlign',
+      'bgEnabled',
+      'bgFitText',
+      'strokeEnabled',
+      'shadowEnabled',
+      'coverStyle'
+    ]);
+    const isContinuous = patchKeys.length > 0 && patchKeys.every((k) => !discreteSubKeys.has(k));
     this.recordEffectsMutation(
       proj.id,
       '调整字幕与遮盖样式',
@@ -6239,7 +8652,7 @@ export class StudioController {
         const cur = normalizeEffectsSubtitleConfig(target.effects.subtitleConfig);
         target.effects.subtitleConfig = normalizeEffectsSubtitleConfig({ ...cur, ...patch });
       },
-      `subCfg:${keys}`
+      isContinuous ? `subCfg:${patchKeys.join(',')}` : undefined
     );
     return this.emitState();
   }
@@ -6281,6 +8694,7 @@ export class StudioController {
       enabled?: boolean;
     }
   ): { snapshot: StudioStateSnapshot; createdCueID: string | null } {
+    if (this.locked) return { snapshot: this.emitState(), createdCueID: null };
     const proj = this.project;
     const item = proj.effects.items.find((i) => i.id === itemID);
     if (!item) return { snapshot: this.emitState(), createdCueID: null };
@@ -6291,11 +8705,14 @@ export class StudioController {
         ? Boolean(options.coverOriginal)
         : curCfg.workMode === 'patchSelected';
     const cue = createSubtitleCue({
-      start: options?.start ?? 0,
-      end: options?.end,
+      start: safeFiniteNumber(options?.start, 0, 0, maxDur),
+      end: options?.end !== undefined ? safeFiniteNumber(options.end, maxDur, 0, maxDur) : undefined,
       maxDuration: maxDur,
-      text: options?.text,
-      translation: options?.translation,
+      text: typeof options?.text === 'string' ? Array.from(options.text).slice(0, 2000).join('') : undefined,
+      translation:
+        typeof options?.translation === 'string'
+          ? Array.from(options.translation).slice(0, 2000).join('')
+          : undefined,
       enabled: options?.enabled !== undefined ? Boolean(options.enabled) : true,
       coverOriginal
     });
@@ -6324,13 +8741,54 @@ export class StudioController {
     cueID: string,
     patch: Partial<SubtitleCue>
   ): StudioStateSnapshot {
+    if (this.locked || !patch || typeof patch !== 'object') return this.emitState();
     const proj = this.project;
     const item = proj.effects.items.find((i) => i.id === itemID);
     if (!item || !Array.isArray(item.subtitleCues)) return this.emitState();
     if (!item.subtitleCues.some((c) => c.id === cueID)) return this.emitState();
 
     const maxDur = getEffectiveVideoDuration(item);
-    const keys = Object.keys(patch).sort().join(',');
+    const ALLOWED_CUE_KEYS = new Set<string>([
+      'start',
+      'end',
+      'text',
+      'translation',
+      'enabled',
+      'coverOriginal',
+      'coverBox',
+      'yOverride'
+    ]);
+    const cleanPatch: Partial<SubtitleCue> = {};
+    for (const [k, v] of Object.entries(patch)) {
+      if (!ALLOWED_CUE_KEYS.has(k) || v === undefined) continue;
+      if (k === 'text' || k === 'translation') {
+        if (typeof v !== 'string') continue;
+        cleanPatch[k] = v.length > 2000 ? Array.from(v).slice(0, 2000).join('') : v;
+      } else if (k === 'enabled' || k === 'coverOriginal') {
+        cleanPatch[k] = Boolean(v);
+      } else if (k === 'start' || k === 'end') {
+        if (typeof v !== 'number' || !Number.isFinite(v)) continue;
+        cleanPatch[k] = v;
+      } else if (k === 'yOverride') {
+        cleanPatch.yOverride =
+          v === null ? null : typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.min(100, v)) : undefined;
+      } else if (k === 'coverBox') {
+        if (v === null) {
+          cleanPatch.coverBox = null;
+        } else if (isPlainObject(v)) {
+          cleanPatch.coverBox = {
+            x: safeFiniteNumber(v.x, 50, 0, 100),
+            y: safeFiniteNumber(v.y, 82, 0, 100),
+            width: safeFiniteNumber(v.width, 86, 5, 100),
+            height: safeFiniteNumber(v.height, 10, 2, 60)
+          };
+        }
+      }
+    }
+    const patchKeys = Object.keys(cleanPatch).sort();
+    if (patchKeys.length === 0) return this.emitState();
+    const discreteCueKeys = new Set(['enabled', 'coverOriginal']);
+    const isContinuous = patchKeys.length > 0 && patchKeys.every((k) => !discreteCueKeys.has(k));
     this.recordEffectsMutation(
       proj.id,
       '编辑字幕',
@@ -6341,27 +8799,32 @@ export class StudioController {
         const idx = it.subtitleCues.findIndex((c) => c.id === cueID);
         if (idx < 0) return;
         const cur = it.subtitleCues[idx];
-        const next: SubtitleCue = { ...cur, ...patch, id: cur.id };
-        const minLen = Math.min(0.12, maxDur);
+        const next: SubtitleCue = { ...cur, ...cleanPatch, id: cur.id };
+        // Preserve upper bound for imported overshooting SRT cues so text edits don't silently collapse timing (BUG-028)
+        const upperBound = Math.max(maxDur, Number.isFinite(cur.end) ? cur.end : 0);
+        const minLen = Math.min(0.12, Math.max(0.05, upperBound));
         const cleanStart = Math.max(
           0,
           Math.min(
-            Math.max(0, maxDur - minLen),
-            Number.isFinite(Number(next.start)) ? Number(next.start) : cur.start
+            Math.max(0, upperBound - minLen),
+            typeof next.start === 'number' && Number.isFinite(next.start) ? next.start : cur.start
           )
         );
         const cleanEnd = Math.max(
-          Math.min(maxDur, cleanStart + minLen),
-          Math.min(maxDur, Number.isFinite(Number(next.end)) ? Number(next.end) : cur.end)
+          Math.min(upperBound, cleanStart + minLen),
+          Math.min(
+            upperBound,
+            typeof next.end === 'number' && Number.isFinite(next.end) ? next.end : cur.end
+          )
         );
         next.start = Number(cleanStart.toFixed(3));
         next.end = Number(cleanEnd.toFixed(3));
         it.subtitleCues[idx] = next;
-        if (patch.start !== undefined || patch.end !== undefined) {
+        if (cleanPatch.start !== undefined || cleanPatch.end !== undefined) {
           it.subtitleCues = sortSubtitleCues(it.subtitleCues);
         }
       },
-      `subCue:${itemID}:${cueID}:${keys}`
+      isContinuous ? `subCue:${itemID}:${cueID}:${patchKeys.join(',')}` : undefined
     );
     return this.emitState();
   }
@@ -6436,15 +8899,32 @@ export class StudioController {
     srtPath: string,
     workMode?: SubtitleWorkMode
   ): StudioStateSnapshot {
+    if (this.locked) return this.emitState();
     const proj = this.project;
     const item = proj.effects.items.find((i) => i.id === itemID);
     if (!item) return this.emitState();
+    const ext = path.extname(srtPath).toLowerCase();
+    if (ext !== '.srt') {
+      this.issue = '仅支持导入 .srt 格式字幕文件。';
+      return this.emitState();
+    }
     if (!fs.existsSync(srtPath)) {
       this.issue = `未找到字幕文件：${pathBasename(srtPath)}`;
       return this.emitState();
     }
     try {
-      const rawText = fs.readFileSync(srtPath, 'utf8');
+      const st = fs.statSync(srtPath);
+      if (!st.isFile()) {
+        this.issue = `所选路径不是有效字幕文件：${pathBasename(srtPath)}`;
+        return this.emitState();
+      }
+      if (st.size > 10 * 1024 * 1024) {
+        this.issue = 'SRT 字幕文件体积过大（超过 10 MB 限制），已拒绝读取。';
+        return this.emitState();
+      }
+      // Auto-detect UTF-16 LE/BE, UTF-8 BOM, UTF-8, and GBK/GB18030 Chinese SRT files (BUG-011)
+      const rawBuf = fs.readFileSync(srtPath);
+      const rawText = decodeSubtitleBufferAuto(rawBuf);
       const curCfg = normalizeEffectsSubtitleConfig(proj.effects.subtitleConfig);
       const effectiveMode = workMode ?? curCfg.workMode;
       const parsed = parseSRTToSubtitleCues(rawText, effectiveMode);
@@ -6465,7 +8945,7 @@ export class StudioController {
         }
       );
     } catch (err) {
-      this.issue = err instanceof Error ? err.message : String(err);
+      this.setIssueIfUnlocked(this.formatFriendlyMediaError(err, pathBasename(srtPath)));
     }
     return this.emitState();
   }
@@ -6476,10 +8956,11 @@ export class StudioController {
     displayMode?: SubtitleDisplayMode,
     onlyEnabled = false
   ): StudioStateSnapshot {
+    if (this.locked) return this.emitState();
     const proj = this.project;
     const item = proj.effects.items.find((i) => i.id === itemID);
     if (!item || !Array.isArray(item.subtitleCues) || item.subtitleCues.length === 0) {
-      this.issue = '当前视频暂无可导出的字幕内容。';
+      this.setIssueIfUnlocked('当前视频暂无可导出的字幕内容。');
       return this.emitState();
     }
     try {
@@ -6490,14 +8971,15 @@ export class StudioController {
         onlyEnabled
       );
       if (!srt.trim()) {
-        this.issue = '当前没有符合条件的有效字幕条目可导出。';
+        this.setIssueIfUnlocked('当前没有符合条件的有效字幕条目可导出。');
         return this.emitState();
       }
-      fs.mkdirSync(path.dirname(destinationPath), { recursive: true });
-      fs.writeFileSync(destinationPath, srt, 'utf8');
-      this.message = `已导出 SRT 字幕文件：${pathBasename(destinationPath)}`;
+      const safeDest = this.validateExportDestinationPath(destinationPath, ['.srt'], 'SRT 字幕');
+      fs.mkdirSync(path.dirname(safeDest), { recursive: true });
+      writeFileAtomicSync(safeDest, srt);
+      this.message = `已导出 SRT 字幕文件：${pathBasename(safeDest)}`;
     } catch (err) {
-      this.issue = err instanceof Error ? err.message : String(err);
+      this.setIssueIfUnlocked(this.formatFriendlyMediaError(err));
     }
     return this.emitState();
   }
@@ -6558,10 +9040,36 @@ export class StudioController {
   // Effects Pool Tagging, Tag Catalog CRUD, Verification & Tag Default Presets
   setEffectsPoolAssetTags(assetKey: string, tags: string[]): StudioStateSnapshot {
     if (this.locked) return this.emitState();
-    const cleaned = Array.from(new Set(tags.map((t) => t.trim()).filter(Boolean)));
+    const safeKey = safeTrimmedString(assetKey, 300);
+    if (!safeKey || !Array.isArray(tags)) return this.emitState();
+    const cleaned = Array.from(new Set(tags.map((t) => safeTrimmedString(t, 40)).filter(Boolean)));
     const nextMeta = ensureTagsExistInCatalog(this.ensureEffectsPoolMeta(), cleaned);
-    nextMeta.assetTags[assetKey] = cleaned;
+    nextMeta.assetTags[safeKey] = cleaned;
     this.library.effectsPoolMeta = nextMeta;
+    this.persistEffectsPoolMeta();
+    return this.emitState();
+  }
+
+  /** Atomic single-persist update for asset tags & verified flag so dual saves never race (BUG-038). */
+  updateEffectsPoolAssetMeta(
+    assetKey: string,
+    patch: { tags?: string[]; verified?: boolean }
+  ): StudioStateSnapshot {
+    if (this.locked || !patch || typeof patch !== 'object') return this.emitState();
+    const safeKey = safeTrimmedString(assetKey, 300);
+    if (!safeKey) return this.emitState();
+    let meta = this.ensureEffectsPoolMeta();
+    if (Array.isArray(patch.tags)) {
+      const cleaned = Array.from(
+        new Set(patch.tags.map((t) => safeTrimmedString(t, 40)).filter(Boolean))
+      );
+      meta = ensureTagsExistInCatalog(meta, cleaned);
+      meta.assetTags[safeKey] = cleaned;
+    }
+    if (typeof patch.verified === 'boolean') {
+      meta.verifiedAssets[safeKey] = patch.verified;
+    }
+    this.library.effectsPoolMeta = meta;
     this.persistEffectsPoolMeta();
     return this.emitState();
   }
@@ -6571,10 +9079,16 @@ export class StudioController {
     addTags?: string[];
     removeTags?: string[];
   }): StudioStateSnapshot {
-    if (this.locked) return this.emitState();
-    const keys = Array.from(new Set(params.assetKeys.map((k) => k.trim()).filter(Boolean)));
-    const toAdd = Array.from(new Set((params.addTags ?? []).map((t) => t.trim()).filter(Boolean)));
-    const toRemove = new Set((params.removeTags ?? []).map((t) => t.trim()).filter(Boolean));
+    if (this.locked || !params || typeof params !== 'object') return this.emitState();
+    const keys = Array.from(
+      new Set((Array.isArray(params.assetKeys) ? params.assetKeys : []).map((k) => safeTrimmedString(k, 300)).filter(Boolean))
+    );
+    const toAdd = Array.from(
+      new Set((Array.isArray(params.addTags) ? params.addTags : []).map((t) => safeTrimmedString(t, 40)).filter(Boolean))
+    );
+    const toRemove = new Set(
+      (Array.isArray(params.removeTags) ? params.removeTags : []).map((t) => safeTrimmedString(t, 40)).filter(Boolean)
+    );
     if (keys.length === 0 || (toAdd.length === 0 && toRemove.size === 0)) {
       return this.emitState();
     }
@@ -6615,7 +9129,14 @@ export class StudioController {
     color?: string;
   }): StudioStateSnapshot {
     if (this.locked) return this.emitState();
-    const res = createTagInEffectsPoolMeta(this.ensureEffectsPoolMeta(), params);
+    const cappedName = Array.from(typeof params?.name === 'string' ? params.name.trim() : '')
+      .slice(0, 40)
+      .join('')
+      .trim();
+    const res = createTagInEffectsPoolMeta(this.ensureEffectsPoolMeta(), {
+      ...params,
+      name: cappedName
+    });
     this.library.effectsPoolMeta = res.meta;
     this.persistEffectsPoolMeta();
     this.message = `已新建标签「${res.created.name}」。`;
@@ -6626,8 +9147,13 @@ export class StudioController {
     tagId: string,
     patch: { name?: string; group?: EffectsTagGroup; color?: string }
   ): StudioStateSnapshot {
-    if (this.locked) return this.emitState();
-    const res = updateTagInEffectsPoolMeta(this.ensureEffectsPoolMeta(), tagId, patch);
+    if (this.locked || !patch || typeof patch !== 'object') return this.emitState();
+    const cleanPatch = {
+      ...(patch.name !== undefined ? { name: safeTrimmedString(patch.name, 40) } : {}),
+      ...(patch.group !== undefined ? { group: patch.group } : {}),
+      ...(patch.color !== undefined ? { color: safeTrimmedString(patch.color, 32) } : {})
+    };
+    const res = updateTagInEffectsPoolMeta(this.ensureEffectsPoolMeta(), tagId, cleanPatch);
     this.library.effectsPoolMeta = res.meta;
     if (res.oldName !== res.newName) {
       for (const p of this.library.projects) {
@@ -6705,8 +9231,8 @@ export class StudioController {
     tag: string,
     preset: EffectsTagDefaultPreset
   ): StudioStateSnapshot {
-    if (this.locked) return this.emitState();
-    const cleanTag = tag.trim();
+    if (this.locked || !preset || typeof preset !== 'object') return this.emitState();
+    const cleanTag = safeTrimmedString(tag, 40);
     if (!cleanTag) return this.emitState();
     const meta = this.ensureEffectsPoolMeta();
     meta.tagPresets[cleanTag] = preset;
@@ -6718,14 +9244,30 @@ export class StudioController {
   // Cross-Project Multi-Layer Templates
   saveEffectsMultiLayerTemplate(name: string): StudioStateSnapshot {
     if (this.locked) return this.emitState();
-    const clean = name.trim();
-    if (!clean) return this.emitState();
+    const clean = Array.from(typeof name === 'string' ? name.trim() : '')
+      .slice(0, 80)
+      .join('')
+      .trim();
+    if (!clean) {
+      this.issue = '模板名称不能为空。';
+      return this.emitState();
+    }
     const eff = this.project.effects;
+    const templateLayers = eff.layers.filter((l) => l.scope === 'template');
+    const subtitleCustomized =
+      eff.subtitleConfig != null &&
+      JSON.stringify(normalizeEffectsSubtitleConfig(eff.subtitleConfig)) !==
+        JSON.stringify(defaultEffectsSubtitleConfig());
+    if (templateLayers.length === 0 && (eff.layers.length > 0 || !subtitleCustomized)) {
+      this.issue =
+        '当前没有可保存的「模板层」（全部图层均标记为「仅本视频」）。请先将需要复用的图层切换为模板层后再保存。';
+      return this.emitState();
+    }
     if (!this.library.sharedEffectsTemplates) this.library.sharedEffectsTemplates = [];
     this.library.sharedEffectsTemplates.unshift({
       id: makeUUID(),
       name: clean,
-      layers: structuredClone(eff.layers.filter((l) => l.scope === 'template')),
+      layers: structuredClone(templateLayers),
       subtitleConfig: normalizeEffectsSubtitleConfig(eff.subtitleConfig),
       originalVolume: eff.originalVolume,
       smartDucking: eff.smartDucking,
@@ -6736,7 +9278,7 @@ export class StudioController {
     });
     eff.activeTemplateName = clean;
     this.persist();
-    this.message = `已保存跨项目特效模板「${clean}」。`;
+    this.message = `已保存跨项目特效模板「${clean}」（含 ${templateLayers.length} 个模板层）。`;
     return this.emitState();
   }
 
@@ -6798,6 +9340,7 @@ export class StudioController {
         eff.resolution = tpl.resolution;
       }
     );
+    this.bumpMediaPathRevision();
     return this.emitState();
   }
 
@@ -6820,7 +9363,11 @@ export class StudioController {
 
   // Custom Fonts & Text Style Presets (Effects Studio 2.0)
   refreshEffectsFonts(): StudioStateSnapshot {
-    this.effectsFontsSnapshot = scanEffectsFonts(this.displaySettings.mediaLibraryFolderPath);
+    const root = this.displaySettings.mediaLibraryFolderPath;
+    this.mediaLibrarySnapshot = scanUnifiedMediaLibrary(root);
+    this.effectsFontsSnapshot = scanEffectsFontsFromSection(root, this.mediaLibrarySnapshot.fonts);
+    this.lastMediaRootMtimeSig = this.computeMediaRootMtimeSignature(root);
+    this.bumpMediaPathRevision();
     return this.emitState();
   }
 
@@ -6831,9 +9378,15 @@ export class StudioController {
     unsupportedFiles: Array<{ name: string; ext: string }>;
     importedFontIds: string[];
   } {
+    if (this.locked) {
+      throw new Error('数据文件处于只读锁定保护状态，暂无法导入字体文件。');
+    }
     const root = this.displaySettings.mediaLibraryFolderPath;
     const res = importFontsToLibrary(sourcePaths, root);
-    this.effectsFontsSnapshot = scanEffectsFonts(root);
+    this.mediaLibrarySnapshot = scanUnifiedMediaLibrary(root);
+    this.effectsFontsSnapshot = scanEffectsFontsFromSection(root, this.mediaLibrarySnapshot.fonts);
+    this.lastMediaRootMtimeSig = this.computeMediaRootMtimeSignature(root);
+    this.bumpMediaPathRevision();
 
     const parts: string[] = [];
     if (res.importedCount > 0) {
@@ -6858,6 +9411,9 @@ export class StudioController {
   }
 
   renameEffectsFont(fontId: string, newName: string): StudioStateSnapshot {
+    if (this.locked) {
+      throw new Error('数据文件处于只读锁定保护状态，暂无法重命名字体。');
+    }
     const root = this.displaySettings.mediaLibraryFolderPath;
     const res = renameEffectsFontAlias(root, fontId, newName);
     this.effectsFontsSnapshot = scanEffectsFonts(root);
@@ -6912,14 +9468,21 @@ export class StudioController {
   }
 
   async trashEffectsFont(fontId: string): Promise<StudioStateSnapshot> {
+    if (this.locked) {
+      throw new Error('数据文件处于只读锁定保护状态，暂无法移除字体文件。');
+    }
     const root = this.displaySettings.mediaLibraryFolderPath;
     const res = await trashEffectsFont(root, fontId);
-    this.effectsFontsSnapshot = scanEffectsFonts(root);
+    this.mediaLibrarySnapshot = scanUnifiedMediaLibrary(root);
+    this.effectsFontsSnapshot = scanEffectsFontsFromSection(root, this.mediaLibrarySnapshot.fonts);
+    this.lastMediaRootMtimeSig = this.computeMediaRootMtimeSignature(root);
+    this.bumpMediaPathRevision();
     this.message = `已将字体「${res.deletedDisplayName}」移入回收站。`;
     return this.emitState();
   }
 
   async openEffectsFontsFolder(): Promise<StudioStateSnapshot> {
+    if (this.locked) return this.emitState();
     const dir = ensureFontsFolder(this.displaySettings.mediaLibraryFolderPath);
     this.effectsFontsSnapshot = scanEffectsFonts(this.displaySettings.mediaLibraryFolderPath);
     await this.openInFileManager(dir, false);
@@ -6928,7 +9491,7 @@ export class StudioController {
 
   saveEffectsTextStylePreset(name: string, style: EffectsTextStyleSpec): StudioStateSnapshot {
     if (this.locked) return this.emitState();
-    const clean = name.trim();
+    const clean = safeTrimmedString(name, 80);
     if (!clean) throw new Error('文字样式名称不能为空。');
     if (!this.library.sharedTextStylePresets) this.library.sharedTextStylePresets = [];
     this.library.sharedTextStylePresets.unshift({
@@ -6955,21 +9518,31 @@ export class StudioController {
     return this.emitState();
   }
 
-  // Import Stitch Combination with Exact Slot Spans (render-and-save into 03_拼接投放 + smart reuse)
+  // Import Stitch Combination with Exact Slot Spans (queued on render lane + smart reuse — BUG-016)
   async importStitchComboToEffects(comboID: string): Promise<StudioStateSnapshot> {
     if (this.locked) return this.emitState();
     const proj = this.project;
     const projectID = proj.id;
     const combo = proj.stitch.combinations.find((c) => c.id === comboID);
     if (!combo || combo.segments.length === 0) return this.emitState();
-    this.issue = '';
 
-    try {
+    // Coalesce concurrent duplicate clicks on the same combo so two FFmpegs never collide/overwrite (BUG-016)
+    const inflightKey = `${projectID}:${comboID}`;
+    const existingInFlight = this.stitchToEffectsInFlight.get(inflightKey);
+    if (existingInFlight) {
+      return await existingInFlight;
+    }
+
+    // Wrap execution so inflightKey is ALWAYS registered BEFORE any synchronous failure/early return can settle (BUG-016)
+    const rawPromise = (async (): Promise<StudioStateSnapshot> => {
+      this.setIssueIfUnlocked('');
       const slices: StitchResolvedSlice[] = [];
       const slotSpans: EffectsSlotSpan[] = [];
       let cursor = 0;
       for (const seg of combo.segments) {
-        const segSlices = resolveStitchItemSlices(seg.item, proj.sources, (fp) => fs.existsSync(fp));
+        const segSlices = resolveStitchItemSlices(seg.item, proj.sources, (fp) =>
+          fs.existsSync(fp)
+        );
         if (segSlices.length === 0) continue;
         const segDur = segSlices.reduce((sum, s) => sum + s.duration, 0);
         slotSpans.push({
@@ -6982,7 +9555,7 @@ export class StudioController {
         slices.push(...segSlices);
       }
       if (slices.length === 0) {
-        this.issue = '该拼接组合关联的视频源文件已离线或不存在，无法送入特效台。';
+        this.setIssueIfUnlocked('该拼接组合关联的视频源文件已离线或不存在，无法送入特效台。');
         return this.emitState();
       }
 
@@ -7026,31 +9599,39 @@ export class StudioController {
       const stem = path.basename(fileName, path.extname(fileName));
       const dest = uniqueExportPath(moduleDir, stem, 'mp4', this.collectReservedExportPaths());
 
-      await renderStitchBatch({
-        tasks: [{ destination: dest, slices }],
-        resolution: proj.stitch.resolution,
-        aspectFit: proj.stitch.aspectFit,
-        normalizeAudio: proj.stitch.normalizeAudio
+      // Enqueue as a first-class render-lane job for StatusBar progress, lane mutex & cancelJob support (BUG-016)
+      const jobID = makeUUID();
+      const settled = this.waitForJobSettled(jobID);
+      this.enqueueJob({
+        id: jobID,
+        projectID: proj.id,
+        projectName: proj.name,
+        title: `拼接送入特效台：${pathBasename(dest)}`,
+        payload: {
+          kind: 'stitchToEffects',
+          comboID: combo.id,
+          comboIndex: combo.index,
+          segCount: combo.segments.length,
+          slices,
+          slotSpans,
+          destination: dest,
+          resolution: proj.stitch.resolution,
+          aspectFit: proj.stitch.aspectFit,
+          normalizeAudio: proj.stitch.normalizeAudio,
+          contentSignature
+        }
       });
+      await settled;
+      return this.emitState();
+    })();
 
-      const liveProj = this.projectByID(projectID);
-      if (!liveProj) return this.emitState();
-      const label = `拼接 #${String(combo.index).padStart(2, '0')}`;
-      const rec = await this.buildExportRecord(dest, label, combo.segments.length, {
-        module: 'stitch',
-        contentSignature
-      });
-      liveProj.exports.unshift(rec);
-      this.setLastExportTarget(dest, false, 'stitch');
-
-      const effItem = await this.ensureEffectsItemFromVideo(liveProj, dest, '拼接组合', slotSpans);
-      liveProj.updatedAt = Date.now();
-      this.persist();
-      this.message = `已导出拼接成片「${effItem.name}」并送入特效台（含 ${slotSpans.length} 个槽位边界）。`;
-    } catch (err) {
-      this.issue = err instanceof Error ? err.message : String(err);
-    }
-    return this.emitState();
+    const trackedPromise = rawPromise.finally(() => {
+      if (this.stitchToEffectsInFlight.get(inflightKey) === trackedPromise) {
+        this.stitchToEffectsInFlight.delete(inflightKey);
+      }
+    });
+    this.stitchToEffectsInFlight.set(inflightKey, trackedPromise);
+    return await trackedPromise;
   }
 
   // Effects 2.0 Single & Batch Multi-Layer Exports
@@ -7078,6 +9659,15 @@ export class StudioController {
       aspectFit: eff.aspectFit,
       resolution: eff.resolution
     });
+    if (
+      !options?.customDestination?.trim() &&
+      this.isDuplicateExportSubmit(
+        `exportEffectsV2Single:${projectID}:${item.id}:${contentSignature}:${options?.autoSendToStitchSlotID ?? ''}:${dedupProfile}`
+      )
+    ) {
+      this.message = '该特效导出任务已加入队列，请勿重复点击。';
+      return this.emitState();
+    }
 
     // Smart reuse when sending to Stitch slot without an explicit custom save path (disabled when dedup is active)
     if (
@@ -7106,19 +9696,19 @@ export class StudioController {
     }
 
     const folder = this.getModuleExportDir('effects', proj);
-    const dest =
-      options?.customDestination?.trim() ||
-      (() => {
-        fs.mkdirSync(folder, { recursive: true });
-        const stem = buildEffectsExportStem({
-          projectName: proj.name,
-          baseVideoName: item.name,
-          templateName: eff.activeTemplateName,
-          durationSeconds: getEffectiveVideoDuration(item),
-          includeProjectName: this.includeProjectNameInExport
-        });
-        return uniqueExportPath(folder, stem, 'mp4', this.collectReservedExportPaths());
-      })();
+    const dest = options?.customDestination?.trim()
+      ? this.validateExportDestinationPath(options.customDestination, ['.mp4', '.mov'], '特效成片')
+      : (() => {
+          fs.mkdirSync(folder, { recursive: true });
+          const stem = buildEffectsExportStem({
+            projectName: proj.name,
+            baseVideoName: item.name,
+            templateName: eff.activeTemplateName,
+            durationSeconds: getEffectiveVideoDuration(item),
+            includeProjectName: this.includeProjectNameInExport
+          });
+          return uniqueExportPath(folder, stem, 'mp4', this.collectReservedExportPaths());
+        })();
     const visibleLayerCount = eff.layers.filter(
       (l) => isLayerVisibleOnVideo(l, item) && getEffectiveLayerForVideo(l, item).visible
     ).length;
@@ -7183,14 +9773,14 @@ export class StudioController {
   private async hydrateSwappedMediaLayerMeta(layer: EffectsLayer, chosen: LocalMediaFile): Promise<void> {
     if (!fs.existsSync(chosen.path)) return;
     const tags = this.resolveTagsForMediaFile(chosen);
-    layer.mediaPath = chosen.path;
-    layer.name = pathStem(chosen.fileName);
-    layer.mediaKind = chosen.kind === 'image' ? 'image' : 'video';
-    layer.mediaTrimStart = 0;
-    layer.mediaTrimEnd = null;
     if (chosen.kind === 'video') {
       try {
         const info = await inspectEffectOverlay(chosen.path);
+        layer.mediaPath = chosen.path;
+        layer.name = pathStem(chosen.fileName);
+        layer.mediaKind = 'video';
+        layer.mediaTrimStart = 0;
+        layer.mediaTrimEnd = null;
         layer.mediaWidth = info.width;
         layer.mediaHeight = info.height;
         layer.mediaDuration = info.duration;
@@ -7199,18 +9789,19 @@ export class StudioController {
         layer.mediaAudioTrack = info.audioTrackOrdinal;
         layer.blendMode = this.inferOverlayBlendMode(chosen.fileName, info.hasAlpha, tags);
       } catch {
-        layer.mediaAudioTrack = null;
-        layer.mediaDuration = undefined;
-        layer.mediaCodecName = undefined;
-        layer.mediaHasAlpha = false;
-        layer.blendMode = this.inferOverlayBlendMode(chosen.fileName, false, tags);
+        // Leave original valid layer media untouched if replacement video is corrupt (BUG-001)
       }
     } else {
-      const dims = (await this.getLocalImageDimensions(chosen.path)) ?? {
-        width: 540,
-        height: 540
-      };
+      const magic = validateImageMagicBytes(chosen.path);
+      if (!magic.valid) return;
+      const dims = await this.getLocalImageDimensionsInternal(chosen.path);
+      if (!dims) return;
       const ext = chosen.fileExtension.toLowerCase();
+      layer.mediaPath = chosen.path;
+      layer.name = pathStem(chosen.fileName);
+      layer.mediaKind = 'image';
+      layer.mediaTrimStart = 0;
+      layer.mediaTrimEnd = null;
       layer.mediaWidth = dims.width;
       layer.mediaHeight = dims.height;
       layer.mediaDuration = undefined;
@@ -7222,6 +9813,24 @@ export class StudioController {
   }
 
   async enqueueEffectsV2Batch(options: {
+    itemIDs: string[];
+    autoSendToStitchSlotID?: string | null;
+    templateIDs?: string[];
+    tagRotationByLayerID?: Record<string, string>;
+    customParentDir?: string | null;
+    batchName?: string | null;
+    dedupProfile?: DedupProfile;
+    regionFission?: EffectsRegionFissionOptions | null;
+  }): Promise<StudioStateSnapshot> {
+    const run = this.effectsBatchEnqueueChain.then(
+      () => this.enqueueEffectsV2BatchInner(options),
+      () => this.enqueueEffectsV2BatchInner(options)
+    );
+    this.effectsBatchEnqueueChain = run.catch(() => {});
+    return await run;
+  }
+
+  private async enqueueEffectsV2BatchInner(options: {
     itemIDs: string[];
     autoSendToStitchSlotID?: string | null;
     templateIDs?: string[];
@@ -7243,6 +9852,11 @@ export class StudioController {
       options.regionFission?.regions && options.regionFission.regions.length > 0
         ? Array.from(new Set(options.regionFission.regions))
         : [];
+    const batchSubmitSig = `exportEffectsV2Batch:${projectID}:${items.map((i) => i.id).join(',')}:${(options.templateIDs ?? []).join(',')}:${fissionRegions.join(',')}:${dedupProfile}:${options.autoSendToStitchSlotID ?? ''}:${options.batchName?.trim() ?? ''}`;
+    if (this.isDuplicateExportSubmit(batchSubmitSig)) {
+      this.message = '特效批量导出任务已加入队列，请勿重复点击。';
+      return this.emitState();
+    }
     const hasRegionFission = fissionRegions.length > 0;
     const createRegionSubfolders =
       hasRegionFission &&
@@ -7329,7 +9943,10 @@ export class StudioController {
       : [null];
     const totalPlanned = regionSlots.length * templateSets.length * items.length;
     const reserved = this.collectReservedExportPaths();
-    const parentDir = options.customParentDir?.trim() || this.getModuleExportDir('effects', proj);
+    // Enforce parent-directory path-grant & security validation on customParentDir (BUG-058)
+    const parentDir = options.customParentDir?.trim()
+      ? this.validateExportParentDir(options.customParentDir)
+      : this.getModuleExportDir('effects', proj);
     const defaultBatchName = buildEffectsBatchFolderName({
       templateNames: hasRegionFission
         ? [`多地区裂变_${fissionRegions.length}国`]
@@ -7344,7 +9961,8 @@ export class StudioController {
     const batchFolder = uniqueSubfolderPath(
       parentDir,
       options.batchName?.trim() || defaultBatchName,
-      reserved
+      reserved,
+      createRegionSubfolders ? 26 : 0
     );
 
     const tasks: Array<{
@@ -7505,9 +10123,13 @@ export class StudioController {
             }
           }
 
+          const regionDirBudget = computeSafeExportNameBudget(path.resolve(batchFolder), 42, 24);
           const targetDir =
             createRegionSubfolders && regionSpec
-              ? path.join(batchFolder, sanitizeNameSegment(regionSpec.folderTag, 24, regionSpec.shortTag))
+              ? path.join(
+                  batchFolder,
+                  sanitizeNameSegment(regionSpec.folderTag, regionDirBudget, regionSpec.shortTag)
+                )
               : batchFolder;
 
           const stem = buildEffectsExportStem({
@@ -7590,6 +10212,155 @@ export class StudioController {
   // Media Library Operations
   // ==========================================================================
 
+  private formatMediaLibraryPermissionWarning(dirPath: string, err: unknown): string | null {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== 'EACCES' && code !== 'EPERM' && code !== 'EROFS') {
+      return null;
+    }
+    const reason =
+      code === 'EROFS'
+        ? '位于只读文件系统'
+        : process.platform === 'darwin'
+          ? '没有写入权限（请在「系统设置 → 隐私与安全性 → 文件与文件夹」授权，或在设置中更换素材库目录）'
+          : '没有写入权限（请检查文件夹只读属性或在设置中更换有写入权限的素材库目录）';
+    return `素材库目录（${pathBasename(dirPath) || dirPath}）${reason}，当前仅可只读浏览。`;
+  }
+
+  /**
+   * Called after OS sleep/resume or screen unlock (`powerMonitor`) to rebuild
+   * potentially stalled Chokidar watchers and rescan external disk changes (DESK-013).
+   */
+  handleSystemResume(): void {
+    if (this.disposed) return;
+    this.diskCache.clear();
+    const root = this.displaySettings.mediaLibraryFolderPath;
+    this.watcher.restart(root, () => {
+      const curRoot = this.displaySettings.mediaLibraryFolderPath;
+      this.diskCache.clear();
+      this.mediaLibrarySnapshot = scanUnifiedMediaLibrary(curRoot);
+      this.effectsFontsSnapshot = scanEffectsFontsFromSection(curRoot, this.mediaLibrarySnapshot.fonts);
+      this.lastMediaRootMtimeSig = this.computeMediaRootMtimeSignature(curRoot);
+      this.bumpMediaPathRevision();
+      this.emitState();
+    });
+    void this.refreshMediaLibraryIfChangedAsync();
+    void this.reconnectIfNeeded();
+  }
+
+  private computeMediaRootMtimeSignature(root: string): string {
+    const sections = [
+      path.join(root, sectionFolderName('effects')),
+      path.join(root, sectionFolderName('drama')),
+      path.join(root, sectionFolderName('fonts'))
+    ];
+    const parts: string[] = [];
+    try {
+      parts.push(`${root}:${fs.statSync(root).mtimeMs}`);
+    } catch {
+      parts.push(`${root}:0`);
+    }
+    let dirBudget = 256;
+    const walkDirMtimes = (dir: string, depth: number): void => {
+      if (dirBudget <= 0) return;
+      dirBudget -= 1;
+      try {
+        const st = fs.statSync(dir);
+        parts.push(`${dir}:${st.mtimeMs}`);
+        if (!st.isDirectory() || depth >= 3) return;
+        const entries = fs.readdirSync(dir, { withFileTypes: true });
+        for (const entry of entries) {
+          if (dirBudget <= 0) break;
+          if (!entry.isDirectory() || entry.isSymbolicLink() || entry.name.startsWith('.')) continue;
+          walkDirMtimes(path.join(dir, entry.name), depth + 1);
+        }
+      } catch {
+        parts.push(`${dir}:0`);
+      }
+    };
+    for (const sec of sections) {
+      walkDirMtimes(sec, 0);
+    }
+    return parts.join('|');
+  }
+
+  private async computeMediaRootMtimeSignatureAsync(root: string): Promise<string> {
+    const sections = [
+      path.join(root, sectionFolderName('effects')),
+      path.join(root, sectionFolderName('drama')),
+      path.join(root, sectionFolderName('fonts'))
+    ];
+    const parts: string[] = [];
+    try {
+      parts.push(`${root}:${(await fs.promises.stat(root)).mtimeMs}`);
+    } catch {
+      parts.push(`${root}:0`);
+    }
+    let dirBudget = 256;
+    const walkDirMtimesAsync = async (dir: string, depth: number): Promise<void> => {
+      if (dirBudget <= 0) return;
+      dirBudget -= 1;
+      try {
+        const st = await fs.promises.stat(dir);
+        parts.push(`${dir}:${st.mtimeMs}`);
+        if (!st.isDirectory() || depth >= 3) return;
+        const entries = await fs.promises.readdir(dir, { withFileTypes: true });
+        for (const entry of entries) {
+          if (dirBudget <= 0) break;
+          if (!entry.isDirectory() || entry.isSymbolicLink() || entry.name.startsWith('.')) continue;
+          await walkDirMtimesAsync(path.join(dir, entry.name), depth + 1);
+        }
+      } catch {
+        parts.push(`${dir}:0`);
+      }
+    };
+    for (const sec of sections) {
+      await walkDirMtimesAsync(sec, 0);
+    }
+    return parts.join('|');
+  }
+
+  refreshMediaLibraryIfChanged(): void {
+    const root = this.displaySettings.mediaLibraryFolderPath;
+    const sig = this.computeMediaRootMtimeSignature(root);
+    if (sig === this.lastMediaRootMtimeSig) return;
+    this.refreshMediaLibrary(false);
+  }
+
+  async refreshMediaLibraryIfChangedAsync(): Promise<void> {
+    if (this.disposed) return;
+    if (this.mediaRefreshAsyncInFlight) return await this.mediaRefreshAsyncInFlight;
+    const run = (async () => {
+      const root = this.displaySettings.mediaLibraryFolderPath;
+      const sig = await this.computeMediaRootMtimeSignatureAsync(root);
+      if (this.disposed || sig === this.lastMediaRootMtimeSig) return;
+      this.scanningMediaLibrary = true;
+      this.diskCache.clear();
+      try {
+        const unified = await scanUnifiedMediaLibraryAsync(root);
+        if (this.disposed) return;
+        this.mediaLibrarySnapshot = unified;
+        this.effectsFontsSnapshot = scanEffectsFontsFromSection(root, unified.fonts);
+        this.lastMediaRootMtimeSig = sig;
+        this.bumpMediaPathRevision();
+      } finally {
+        this.scanningMediaLibrary = false;
+      }
+      if (!this.disposed) {
+        this.startWatchingMediaLibrary();
+        void this.reconnectIfNeeded();
+        this.emitState();
+      }
+    })();
+    this.mediaRefreshAsyncInFlight = run;
+    try {
+      await run;
+    } finally {
+      if (this.mediaRefreshAsyncInFlight === run) {
+        this.mediaRefreshAsyncInFlight = null;
+      }
+    }
+  }
+
   refreshMediaLibrary(ensureIfExists = false): StudioStateSnapshot {
     this.scanningMediaLibrary = true;
     this.diskCache.clear();
@@ -7597,13 +10368,16 @@ export class StudioController {
       const root = this.displaySettings.mediaLibraryFolderPath;
       if (
         ensureIfExists &&
+        !this.locked &&
         (fs.existsSync(root) ||
-          path.resolve(root) === path.resolve(getDefaultMediaLibraryFolderPath()))
+          normalizePathForCompare(root) === normalizePathForCompare(getDefaultMediaLibraryFolderPath()))
       ) {
         ensureStandardMediaLibraryStructure(root);
       }
       this.mediaLibrarySnapshot = scanUnifiedMediaLibrary(root);
-      this.effectsFontsSnapshot = scanEffectsFonts(root);
+      this.effectsFontsSnapshot = scanEffectsFontsFromSection(root, this.mediaLibrarySnapshot.fonts);
+      this.lastMediaRootMtimeSig = this.computeMediaRootMtimeSignature(root);
+      this.bumpMediaPathRevision();
     } finally {
       this.scanningMediaLibrary = false;
     }
@@ -7613,12 +10387,15 @@ export class StudioController {
   }
 
   initializeMediaLibraryRoot(): StudioStateSnapshot {
+    if (this.locked) return this.emitState();
     ensureStandardMediaLibraryStructure(this.displaySettings.mediaLibraryFolderPath);
     return this.refreshMediaLibrary(false);
   }
 
-  setMediaImportOperation(op: MediaImportFileOperation): StudioStateSnapshot {
-    this.mediaImportOperation = op;
+  setMediaImportOperation(_op: MediaImportFileOperation): StudioStateSnapshot {
+    if (this.locked) return this.emitState();
+    // Locked to safe copy mode (preserve original files)
+    this.mediaImportOperation = '复制（保留原件）';
     this.persistPrefs();
     return this.emitState();
   }
@@ -7628,6 +10405,9 @@ export class StudioController {
     name: string,
     parentRelPath: string
   ): { snapshot: StudioStateSnapshot; createdRelPath: string } {
+    if (this.locked) {
+      throw new Error('数据文件处于只读锁定保护状态，暂无法修改素材库目录。');
+    }
     ensureStandardMediaLibraryStructure(this.displaySettings.mediaLibraryFolderPath);
     const createdRelPath = createCategory(
       this.displaySettings.mediaLibraryFolderPath,
@@ -7645,6 +10425,9 @@ export class StudioController {
     relPath: string,
     newName: string
   ): { snapshot: StudioStateSnapshot; renamedRelPath: string } {
+    if (this.locked) {
+      throw new Error('数据文件处于只读锁定保护状态，暂无法修改素材库目录。');
+    }
     const res = renameCategory(
       this.displaySettings.mediaLibraryFolderPath,
       section,
@@ -7652,10 +10435,13 @@ export class StudioController {
       newName
     );
     if (rewriteLibraryPaths(this.library, [res.move])) {
+      this.invalidateAllUndoStacksForPathMove();
       this.persist();
     }
     if (section === 'effects') {
       this.remapEffectsMetaForMoves([res.move]);
+    } else if (section === 'fonts') {
+      this.remapEffectsFontIdsForMoves([res.move]);
     }
     this.refreshMediaLibrary(false);
     this.message = `已重命名分类为「${newName.trim()}」。`;
@@ -7666,16 +10452,42 @@ export class StudioController {
     section: MediaLibrarySection,
     relPath: string
   ): Promise<StudioStateSnapshot> {
+    if (this.locked) {
+      throw new Error('当前项目库处于只读保护模式，暂无法修改素材库目录。');
+    }
     if (!relPath) return this.emitState();
-    const secRoot = path.join(
-      this.displaySettings.mediaLibraryFolderPath,
-      sectionFolderName(section)
-    );
+    const root = this.displaySettings.mediaLibraryFolderPath;
+    const secRoot = path.join(root, sectionFolderName(section));
     const targetDir = resolveConfinedPath(secRoot, relPath, {
       allowRoot: false,
       mustExist: true
     });
+    const canonicalSecRoot = resolveCanonicalPathAllowMissing(secRoot);
+    const normRel = path.relative(canonicalSecRoot, targetDir).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
     await moveToTrashOrDelete(targetDir);
+    if (section === 'effects' && normRel) {
+      // Prune assetTags & verifiedAssets under deleted category so re-imported files cannot inherit stale compliance verification (BUG-010)
+      const prefix = `${normRel}/`;
+      const meta = this.ensureEffectsPoolMeta();
+      let metaChanged = false;
+      for (const k of Object.keys(meta.assetTags)) {
+        if (k === normRel || k.startsWith(prefix)) {
+          delete meta.assetTags[k];
+          metaChanged = true;
+        }
+      }
+      for (const k of Object.keys(meta.verifiedAssets)) {
+        if (k === normRel || k.startsWith(prefix)) {
+          delete meta.verifiedAssets[k];
+          metaChanged = true;
+        }
+      }
+      if (metaChanged) {
+        this.persistEffectsPoolMeta();
+      }
+    } else if (section === 'fonts') {
+      prunePortableFontAliases(root);
+    }
     this.refreshMediaLibrary(false);
     this.message = '已移除分类文件夹。';
     return this.emitState();
@@ -7686,22 +10498,30 @@ export class StudioController {
     section: MediaLibrarySection,
     targetRelPath: string
   ): { snapshot: StudioStateSnapshot; importedCount: number; skippedCount: number } {
+    if (this.locked) {
+      throw new Error('数据文件处于只读锁定保护状态，暂无法修改素材库文件。');
+    }
     ensureStandardMediaLibraryStructure(this.displaySettings.mediaLibraryFolderPath);
     const res = ingestExternalPaths({
       sourcePaths: paths,
       rootPath: this.displaySettings.mediaLibraryFolderPath,
       section,
       targetRelPath,
-      operation: this.mediaImportOperation
+      operation: '复制（保留原件）'
     });
     if (res.moves.length > 0 && rewriteLibraryPaths(this.library, res.moves)) {
       this.persist();
     }
     this.refreshMediaLibrary(false);
-    const opLabel = this.mediaImportOperation === '移动（省空间）' ? '移动' : '复制';
-    this.message = `已${opLabel}入库 ${res.importedCount} 项素材${
-      res.skippedCount > 0 ? `（跳过 ${res.skippedCount} 项不匹配或已存在文件）` : ''
-    }。`;
+    if (section === 'fonts') {
+      this.message = `已复制入库 ${res.importedCount} 款字体${
+        res.skippedCount > 0 ? `（跳过 ${res.skippedCount} 项已存在或不支持格式文件）` : ''
+      }。`;
+    } else {
+      this.message = `已复制入库 ${res.importedCount} 项素材${
+        res.skippedCount > 0 ? `（跳过 ${res.skippedCount} 项不匹配或已存在文件）` : ''
+      }。`;
+    }
     return {
       snapshot: this.emitState(),
       importedCount: res.importedCount,
@@ -7714,6 +10534,9 @@ export class StudioController {
     section: MediaLibrarySection,
     targetRelPath: string
   ): StudioStateSnapshot {
+    if (this.locked) {
+      throw new Error('数据文件处于只读锁定保护状态，暂无法修改素材库文件。');
+    }
     const moves = moveFilesInMediaLibrary({
       filePaths,
       rootPath: this.displaySettings.mediaLibraryFolderPath,
@@ -7721,13 +10544,16 @@ export class StudioController {
       targetRelPath
     });
     if (moves.length > 0 && rewriteLibraryPaths(this.library, moves)) {
+      this.invalidateAllUndoStacksForPathMove();
       this.persist();
     }
     if (section === 'effects' && moves.length > 0) {
       this.remapEffectsMetaForMoves(moves);
+    } else if (section === 'fonts' && moves.length > 0) {
+      this.remapEffectsFontIdsForMoves(moves);
     }
     this.refreshMediaLibrary(false);
-    this.message = `已移动 ${moves.length} 项素材。`;
+    this.message = `已移动 ${moves.length} ${section === 'fonts' ? '款字体' : '项素材'}。`;
     return this.emitState();
   }
 
@@ -7735,6 +10561,9 @@ export class StudioController {
     filePath: string,
     newName: string
   ): { snapshot: StudioStateSnapshot; newPath: string } {
+    if (this.locked) {
+      throw new Error('数据文件处于只读锁定保护状态，暂无法修改素材库文件。');
+    }
     const res = renameMediaLibraryFileOnDisk(
       filePath,
       newName,
@@ -7742,9 +10571,11 @@ export class StudioController {
     );
     if (res.move[0] !== res.move[1]) {
       if (rewriteLibraryPaths(this.library, [res.move])) {
+        this.invalidateAllUndoStacksForPathMove();
         this.persist();
       }
       this.remapEffectsMetaForMoves([res.move]);
+      this.remapEffectsFontIdsForMoves([res.move]);
     }
     this.refreshMediaLibrary(false);
     this.message = `已重命名为「${res.newFileName}」。`;
@@ -7752,14 +10583,88 @@ export class StudioController {
   }
 
   async trashMediaLibraryFiles(filePaths: string[]): Promise<StudioStateSnapshot> {
+    if (this.locked) {
+      throw new Error('数据文件处于只读锁定保护状态，暂无法移除素材库文件。');
+    }
     const root = this.displaySettings.mediaLibraryFolderPath;
+    const resolveCanonical = (target: string): string => {
+      try {
+        return fs.realpathSync(target);
+      } catch {
+        return path.resolve(target);
+      }
+    };
+    const sectionRoots = (['effects', 'drama', 'fonts'] as const).map((sec) =>
+      resolveCanonical(path.join(root, sectionFolderName(sec)))
+    );
+    const effectsRoot = sectionRoots[0];
+    const fontsRoot = sectionRoots[2];
+    const isStrictlyInsideDir = (target: string, parentDir: string): boolean => {
+      const rel = path.relative(parentDir, target);
+      return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+    };
+
     let removedCount = 0;
+    let touchedFonts = false;
+    const deletedEffectsKeys: string[] = [];
     for (const p of filePaths) {
+      if (isSymlinkPath(p)) {
+        throw new Error('出于安全限制，不允许通过符号链接移除文件。');
+      }
       const safePath = resolveConfinedPath(root, p, { allowRoot: false });
+      const baseName = path.basename(safePath);
+      if (baseName.startsWith('.')) {
+        throw new Error(`不允许移除系统元数据文件「${baseName}」。`);
+      }
+      const isSectionRoot = sectionRoots.some((sr) => sr === safePath);
+      if (isSectionRoot) {
+        throw new Error(`不允许移除素材库顶级分区目录「${baseName}」。`);
+      }
+      const insideAnySection = sectionRoots.some((sr) => isStrictlyInsideDir(safePath, sr));
+      if (!insideAnySection) {
+        throw new Error('仅允许移除「特效素材」「剧情素材」「字体」分区内的普通文件。');
+      }
       if (fs.existsSync(safePath)) {
+        const st = fs.lstatSync(safePath);
+        if (st.isSymbolicLink() || !st.isFile() || !assetKindFromPath(safePath)) {
+          throw new Error(`仅允许移除受支持的媒体或字体文件：「${baseName}」。`);
+        }
+        if (isStrictlyInsideDir(safePath, fontsRoot)) {
+          touchedFonts = true;
+        }
+        if (isStrictlyInsideDir(safePath, effectsRoot)) {
+          const relKey = path.relative(effectsRoot, safePath).replace(/\\/g, '/');
+          if (relKey) deletedEffectsKeys.push(relKey);
+        }
         await moveToTrashOrDelete(safePath);
         removedCount += 1;
       }
+    }
+    // Remove assetTags & verifiedAssets for deleted effects files (prevents compliance leak on same-name re-import - BUG-010)
+    if (deletedEffectsKeys.length > 0) {
+      const meta = this.ensureEffectsPoolMeta();
+      let metaChanged = false;
+      for (const relKey of deletedEffectsKeys) {
+        const prefix = `${relKey}/`;
+        for (const k of Object.keys(meta.assetTags)) {
+          if (k === relKey || k.startsWith(prefix)) {
+            delete meta.assetTags[k];
+            metaChanged = true;
+          }
+        }
+        for (const k of Object.keys(meta.verifiedAssets)) {
+          if (k === relKey || k.startsWith(prefix)) {
+            delete meta.verifiedAssets[k];
+            metaChanged = true;
+          }
+        }
+      }
+      if (metaChanged) {
+        this.persistEffectsPoolMeta();
+      }
+    }
+    if (touchedFonts) {
+      prunePortableFontAliases(root);
     }
     this.refreshMediaLibrary(false);
     this.message = `已移除 ${removedCount} 项文件。`;
@@ -7784,19 +10689,62 @@ export class StudioController {
   // ==========================================================================
 
   updateDisplaySettings(next: DisplaySettings): StudioStateSnapshot {
+    // Disallow changing settings or rewriting library paths under corrupted-library read-only lock (BUG-017)
+    if (this.locked) return this.emitState();
     const oldMediaRoot = this.displaySettings.mediaLibraryFolderPath;
     const oldNormalized = normalizeMediaLibraryRoot(oldMediaRoot);
-    let normalizedMedia = normalizeMediaLibraryRoot(
-      next.mediaLibraryFolderPath.trim() || getDefaultMediaLibraryFolderPath()
-    );
+    const requestedMediaRaw = next.mediaLibraryFolderPath.trim() || getDefaultMediaLibraryFolderPath();
+    const requestedExportRaw = next.exportFolderPath.trim() || getDefaultExportFolderPath();
+    if (
+      requestedMediaRaw.includes('\0') ||
+      requestedExportRaw.includes('\0') ||
+      isUncPath(requestedMediaRaw) ||
+      isUncPath(requestedExportRaw)
+    ) {
+      throw new Error('目录路径无效或不受安全策略允许。');
+    }
+    let normalizedMedia = normalizeMediaLibraryRoot(requestedMediaRaw);
+    const normalizedExport = path.resolve(requestedExportRaw);
+
+    // Under strict IPC path-grant enforcement, changed root directories must come from native OS folder picker (BUG-062)
+    if (this.enforceStrictPathGrants) {
+      const defMediaNorm = normalizePathForCompare(
+        resolveCanonicalPathAllowMissing(normalizeMediaLibraryRoot(getDefaultMediaLibraryFolderPath()))
+      );
+      const curMediaNorm = normalizePathForCompare(resolveCanonicalPathAllowMissing(oldNormalized));
+      const nextMediaNorm = normalizePathForCompare(resolveCanonicalPathAllowMissing(normalizedMedia));
+      if (
+        nextMediaNorm !== curMediaNorm &&
+        nextMediaNorm !== defMediaNorm &&
+        !this.authorizedFolderPaths.has(nextMediaNorm)
+      ) {
+        throw new Error('请通过系统目录选择器更改本地素材库根目录。');
+      }
+      const defExportNorm = normalizePathForCompare(
+        resolveCanonicalPathAllowMissing(getDefaultExportFolderPath())
+      );
+      const curExportNorm = normalizePathForCompare(
+        resolveCanonicalPathAllowMissing(this.displaySettings.exportFolderPath)
+      );
+      const nextExportNorm = normalizePathForCompare(resolveCanonicalPathAllowMissing(normalizedExport));
+      if (
+        nextExportNorm !== curExportNorm &&
+        nextExportNorm !== defExportNorm &&
+        !this.authorizedFolderPaths.has(nextExportNorm)
+      ) {
+        throw new Error('请通过系统目录选择器更改默认导出成品库目录。');
+      }
+    }
+
     const mediaRootChanged =
       oldNormalized !== normalizedMedia || this.mediaLibrarySnapshot.rootPath !== normalizedMedia;
 
+    let mediaPermWarning: string | null = null;
     if (mediaRootChanged) {
       try {
         ensureStandardMediaLibraryStructure(normalizedMedia);
-      } catch {
-        // non-fatal on read-only path
+      } catch (err) {
+        mediaPermWarning = this.formatMediaLibraryPermissionWarning(normalizedMedia, err);
       }
       normalizedMedia = normalizeMediaLibraryRoot(normalizedMedia);
     }
@@ -7831,16 +10779,21 @@ export class StudioController {
     }
 
     if (mediaRootChanged) {
+      const actualRootSwitch = normalizePathForCompare(oldNormalized) !== normalizePathForCompare(normalizedMedia);
       if (
-        oldNormalized !== normalizedMedia &&
+        actualRootSwitch &&
         rewriteLibraryPaths(this.library, [
           [oldMediaRoot, normalizedMedia],
           [oldNormalized, normalizedMedia]
         ])
       ) {
+        this.invalidateAllUndoStacksForPathMove();
         this.persist();
       }
-      this.syncPortableEffectsPoolMeta(normalizedMedia);
+      this.syncPortableEffectsPoolMeta(normalizedMedia, actualRootSwitch);
+      if (mediaPermWarning) {
+        this.issue = mediaPermWarning;
+      }
       this.message = `已切换本地素材库根目录：${normalizedMedia}`;
       return this.refreshMediaLibrary(false);
     }
@@ -7849,14 +10802,25 @@ export class StudioController {
     return this.emitState();
   }
 
-  toggleQuickAppearance(): StudioStateSnapshot {
-    const nextMode = this.displaySettings.appearance === '白天模式' ? '黑夜模式' : '白天模式';
+  toggleQuickAppearance(systemIsDarkOverride?: boolean): StudioStateSnapshot {
+    if (this.locked) return this.emitState();
+    const cur = this.displaySettings.appearance;
+    const currentlyDark =
+      cur === '黑夜模式'
+        ? true
+        : cur === '白天模式'
+          ? false
+          : typeof systemIsDarkOverride === 'boolean'
+            ? systemIsDarkOverride
+            : Boolean(getElectronModule()?.nativeTheme?.shouldUseDarkColors);
+    const nextMode = currentlyDark ? '白天模式' : '黑夜模式';
     this.updateDisplaySettings({ ...this.displaySettings, appearance: nextMode });
     this.message = `已切换为${nextMode}。`;
     return this.emitState();
   }
 
   async selectMediaLibraryFolder(): Promise<StudioStateSnapshot> {
+    if (this.locked) return this.emitState();
     const picked = await this.pickFilesOrFolders({
       title: '选择本地素材库根目录',
       multiple: false,
@@ -7870,6 +10834,7 @@ export class StudioController {
   }
 
   async selectExportFolder(): Promise<StudioStateSnapshot> {
+    if (this.locked) return this.emitState();
     const picked = await this.pickFilesOrFolders({
       title: '选择默认导出成品库目录',
       multiple: false,
@@ -7891,7 +10856,12 @@ export class StudioController {
     magpieKey: string;
     bailianKey: string;
   }): StudioStateSnapshot {
+    if (this.locked) {
+      throw new Error('当前项目库处于只读保护模式，已禁止修改接口与密钥设置。');
+    }
     const draft: VoiceSettings = structuredClone(params.settings);
+    draft.workspace.region =
+      draft.workspace.region === 'ap-southeast-1' ? 'ap-southeast-1' : 'cn-beijing';
     draft.workspace.id = draft.workspace.id.trim();
     draft.workspace.visualModel = draft.workspace.visualModel.trim() || 'qwen3-vl-plus';
     draft.workspace.asrModel = draft.workspace.asrModel.trim() || 'qwen3-asr-flash-filetrans';
@@ -7900,6 +10870,26 @@ export class StudioController {
     draft.openAI.model = draft.openAI.model.trim() || 'gpt-5.4-mini';
     draft.magpie.baseURL = draft.magpie.baseURL.trim() || 'http://127.0.0.1:3425/v1';
     draft.magpie.model = draft.magpie.model.trim();
+    if (draft.customVisionPricing) {
+      draft.customVisionPricing = {
+        mode:
+          draft.customVisionPricing.mode === 'free' || draft.customVisionPricing.mode === 'custom'
+            ? draft.customVisionPricing.mode
+            : 'auto',
+        inputPerMillionUSD: safeFiniteNumber(
+          draft.customVisionPricing.inputPerMillionUSD,
+          0.75,
+          0,
+          10000
+        ),
+        outputPerMillionUSD: safeFiniteNumber(
+          draft.customVisionPricing.outputPerMillionUSD,
+          4.5,
+          0,
+          10000
+        )
+      };
+    }
 
     if (draft.provider === '阿里云百炼' || draft.vision === '阿里云百炼') {
       validateBailianWorkspace(draft.workspace);
@@ -7920,28 +10910,69 @@ export class StudioController {
       }
     }
 
+    const secretsRepair = this.secrets.repairIfCorrupt();
+
+    // Prevent API key exfiltration via baseURL Origin swap with blank key input (BUG-063)
+    const oldOpenAIOrigin = normalizeUrlOrigin(
+      this.voiceSettings.openAI.baseURL || 'https://api.openai.com/v1'
+    );
+    const newOpenAIOrigin = normalizeUrlOrigin(draft.openAI.baseURL);
+    if (!params.openAIKey.trim() && oldOpenAIOrigin !== newOpenAIOrigin) {
+      this.secrets.delete('OpenAI');
+    } else {
+      this.secrets.set('OpenAI', params.openAIKey);
+    }
+
+    const oldMagpieOrigin = normalizeUrlOrigin(
+      this.voiceSettings.magpie.baseURL || 'http://127.0.0.1:3425/v1'
+    );
+    const newMagpieOrigin = normalizeUrlOrigin(draft.magpie.baseURL);
+    if (!params.magpieKey.trim() && oldMagpieOrigin !== newMagpieOrigin) {
+      this.secrets.delete('Magpie');
+    } else {
+      this.secrets.set('Magpie', params.magpieKey);
+    }
+
     this.secrets.set('Groq', params.groqKey);
     this.secrets.set(bailianKeychainAccount(draft.workspace.region), params.bailianKey);
-    this.secrets.set('OpenAI', params.openAIKey);
-    this.secrets.set('Magpie', params.magpieKey);
     this.voiceSettings = draft;
     if (draft.whisper.customPath) {
       this.diskCache.invalidate(draft.whisper.customPath);
       this.whisperReadyCache.delete(draft.whisper.customPath);
     }
     this.persistPrefs();
+    if (secretsRepair.message) {
+      this.issue = secretsRepair.message;
+    }
     this.message = '接口设置已保存。';
     return this.emitState();
   }
 
   clearMagpieKey(): SecretsAvailability {
+    if (this.locked) return this.secrets.getAvailability();
+    this.secrets.repairIfCorrupt();
     this.secrets.delete('Magpie');
     return this.secrets.getAvailability();
   }
 
   async fetchOpenAIModels(baseURL: string, typedKey: string): Promise<string[]> {
-    const key = typedKey.trim() || this.secrets.get('OpenAI');
-    if (!key) throw new Error('请先填写 OpenAI API Key，再读取可用模型。');
+    const trimmedKey = typedKey.trim();
+    const canFallback =
+      !trimmedKey &&
+      canReuseStoredSecretForBaseURL(
+        baseURL,
+        this.voiceSettings.openAI.baseURL,
+        'https://api.openai.com/v1'
+      );
+    const key = trimmedKey || (canFallback ? this.secrets.get('OpenAI') : '');
+    if (!key) {
+      if (!trimmedKey && Boolean(this.secrets.get('OpenAI'))) {
+        throw new Error(
+          '接口地址与已保存配置不一致，为防止密钥泄露未自动复用旧密钥；请手动输入该地址对应的 OpenAI API Key。'
+        );
+      }
+      throw new Error('请先填写 OpenAI API Key，再读取可用模型。');
+    }
     return await this.aiService.fetchOpenAIModels({ baseURL, model: 'gpt-5.4-mini' }, key);
   }
 
@@ -7950,7 +10981,15 @@ export class StudioController {
     mode: MagpieSettings['mode'],
     typedKey: string
   ): Promise<string[]> {
-    const key = typedKey.trim() || this.secrets.get('Magpie');
+    const trimmedKey = typedKey.trim();
+    const canFallback =
+      !trimmedKey &&
+      canReuseStoredSecretForBaseURL(
+        baseURL,
+        this.voiceSettings.magpie.baseURL,
+        'http://127.0.0.1:3425/v1'
+      );
+    const key = trimmedKey || (canFallback ? this.secrets.get('Magpie') : '');
     return await new MagpieService(this.aiService, { baseURL, model: '', mode }, key).models();
   }
 
@@ -7961,21 +11000,43 @@ export class StudioController {
     magpieKey: string;
     bailianKey: string;
   }): Promise<ConnectionTestReport> {
+    if (this.locked) {
+      throw new Error('当前项目库处于只读保护模式，已禁止发起外部连接测试。');
+    }
+    const normalizedSettings: VoiceSettings = structuredClone(params.settings);
+    const safeBailianRegion: BailianRegion =
+      normalizedSettings.workspace?.region === 'ap-southeast-1' ? 'ap-southeast-1' : 'cn-beijing';
+    if (normalizedSettings.workspace) {
+      normalizedSettings.workspace.region = safeBailianRegion;
+    }
+    const canReuseOpenAI = canReuseStoredSecretForBaseURL(
+      normalizedSettings.openAI.baseURL,
+      this.voiceSettings.openAI.baseURL,
+      'https://api.openai.com/v1'
+    );
+    const canReuseMagpie = canReuseStoredSecretForBaseURL(
+      normalizedSettings.magpie.baseURL,
+      this.voiceSettings.magpie.baseURL,
+      'http://127.0.0.1:3425/v1'
+    );
     return await testConnections({
-      settings: params.settings,
+      settings: normalizedSettings,
       groqKey: params.groqKey.trim() || this.secrets.get('Groq'),
-      openAIKey: params.openAIKey.trim() || this.secrets.get('OpenAI'),
-      magpieKey: params.magpieKey.trim() || this.secrets.get('Magpie'),
+      openAIKey: params.openAIKey.trim() || (canReuseOpenAI ? this.secrets.get('OpenAI') : ''),
+      magpieKey: params.magpieKey.trim() || (canReuseMagpie ? this.secrets.get('Magpie') : ''),
       bailianKey:
         params.bailianKey.trim() ||
-        this.secrets.get(bailianKeychainAccount(params.settings.workspace.region)),
+        this.secrets.get(bailianKeychainAccount(safeBailianRegion)),
       modelsFolder: defaultWhisperModelsFolder(this.storageRoot),
       service: this.aiService
     });
   }
 
   startWhisperDownload(model: WhisperModel): StudioStateSnapshot {
-    if (this.whisperDownload || model === 'custom') return this.emitState();
+    if (this.locked || this.whisperDownload || model === 'custom') return this.emitState();
+    if (!isAllowedPresetWhisperModel(model)) {
+      throw new Error('无效的 Whisper 模型标识，操作已拒绝。');
+    }
     const ctrl = new AbortController();
     this.whisperAbortController = ctrl;
     const meta = WHISPER_MODELS.find((m) => m.id === model);
@@ -7992,6 +11053,7 @@ export class StudioController {
         folder: defaultWhisperModelsFolder(this.storageRoot),
         signal: ctrl.signal,
         onProgress: (written, expected, source) => {
+          if (this.disposed) return;
           this.whisperDownload = { model, written, expected, source };
           this.queueRunner.reportAuxiliaryProgress(`正在下载 ${model}`);
         }
@@ -7999,6 +11061,7 @@ export class StudioController {
       .then(() => {
         this.whisperDownload = null;
         this.whisperAbortController = null;
+        if (this.disposed) return;
         const mp = path.join(defaultWhisperModelsFolder(this.storageRoot), model);
         this.diskCache.invalidate(mp);
         this.whisperReadyCache.delete(mp);
@@ -8010,11 +11073,12 @@ export class StudioController {
         const cancelled = (err as Error)?.name === 'AbortError' || ctrl.signal.aborted;
         this.whisperDownload = null;
         this.whisperAbortController = null;
+        if (this.disposed) return;
         this.queueRunner.reportAuxiliaryProgress('', true);
         if (cancelled) {
           this.message = '已取消 Whisper 模型下载。';
         } else {
-          this.issue = err instanceof Error ? err.message : String(err);
+          this.setIssueIfUnlocked(err instanceof Error ? err.message : String(err));
         }
         this.emitState();
       });
@@ -8028,6 +11092,7 @@ export class StudioController {
   }
 
   removeWhisperModel(model: WhisperModel): StudioStateSnapshot {
+    if (this.locked) return this.emitState();
     const isKnownModel = WHISPER_MODELS.some((m) => m.id === model && m.id !== 'custom');
     if (!isKnownModel) {
       throw new Error('无效的 Whisper 模型标识，操作已拒绝。');
@@ -8054,17 +11119,43 @@ export class StudioController {
     }
   }
 
+  private unwrapMediaProtocolPath(raw: string): string {
+    const trimmed = String(raw ?? '').trim();
+    if (!trimmed.toLowerCase().startsWith('dramacut-media://')) return trimmed;
+    try {
+      const parsed = new URL(trimmed);
+      const q = parsed.searchParams.get('path');
+      return q ? q.trim() : '';
+    } catch {
+      return '';
+    }
+  }
+
+  private isAllowedMediaHelperPath(filePath: string): boolean {
+    const trimmed = this.unwrapMediaProtocolPath(filePath);
+    if (!trimmed || trimmed.includes('\0') || isUncPath(trimmed)) return false;
+    const real = resolveCanonicalPathAllowMissing(trimmed);
+    if (isSensitiveAppMetadataFile(real)) return false;
+    if (!this.enforceStrictPathGrants) return true;
+    if (this.isAllowedMediaProtocolPath(real, { alreadyCanonical: true })) return true;
+    return this.authorizedOpenPaths.has(normalizePathForCompare(real));
+  }
+
   async getMediaAssetThumbMeta(filePath: string): Promise<MediaAssetThumbMeta | null> {
+    if (!this.isAllowedMediaHelperPath(filePath)) return null;
     return await getMediaAssetThumbMetaDisk(filePath, this.storageRoot);
   }
 
   async getMediaAssetThumbMetaBatch(
     filePaths: string[]
   ): Promise<Record<string, MediaAssetThumbMeta>> {
-    return await getMediaAssetThumbMetaBatchDisk(filePaths, this.storageRoot);
+    const allowed = filePaths.filter((p) => this.isAllowedMediaHelperPath(p));
+    if (allowed.length === 0) return {};
+    return await getMediaAssetThumbMetaBatchDisk(allowed, this.storageRoot);
   }
 
   async getTimelineWaveform(filePath: string, bucketCount = 120): Promise<number[]> {
+    if (!this.isAllowedMediaHelperPath(filePath)) return [];
     return await getTimelineAudioWaveformDisk(filePath, bucketCount, this.storageRoot);
   }
 
@@ -8073,6 +11164,7 @@ export class StudioController {
     audioStreamIndex: number | null | undefined = null,
     samplesPerSecond = 20
   ): Promise<{ peaks: number[]; samplesPerSecond: number; duration: number } | null> {
+    if (!this.isAllowedMediaHelperPath(filePath)) return null;
     return await getDetailedAudioWaveformDisk(
       filePath,
       audioStreamIndex,
@@ -8085,6 +11177,7 @@ export class StudioController {
     filePath: string,
     frameCount = 16
   ): Promise<VideoFilmstripDiskInfo | null> {
+    if (!this.isAllowedMediaHelperPath(filePath)) return null;
     return await getVideoFilmstripDisk(filePath, frameCount, this.storageRoot);
   }
 
@@ -8096,10 +11189,19 @@ export class StudioController {
     snapshot: StudioStateSnapshot;
     result: TemplateBundleExportResult;
   } {
+    if (this.locked) {
+      throw new Error('数据文件处于只读锁定保护状态，暂无法导出团队模板包。');
+    }
+    const safeDest = this.validateExportDestinationPath(
+      options.destinationPath,
+      ['.zip'],
+      '团队模板包'
+    );
     const result = exportTemplateBundleDisk({
       library: this.library,
       mediaLibraryRoot: this.displaySettings.mediaLibraryFolderPath,
-      options
+      options: { ...options, destinationPath: safeDest },
+      isAllowedAssetPath: (p) => this.isAllowedMediaProtocolPath(p)
     });
     const totalTemplates =
       result.effectsTemplateCount + result.stitchTemplateCount + result.textStylePresetCount;
@@ -8121,7 +11223,7 @@ export class StudioController {
     result: TemplateBundleImportResult;
   } {
     if (this.locked) {
-      throw new Error('当前正有任务锁定中，暂无法导入团队模板包。');
+      throw new Error('数据文件处于只读锁定保护状态，暂无法导入团队模板包。');
     }
     const result = importTemplateBundleDisk({
       library: this.library,
@@ -8132,6 +11234,7 @@ export class StudioController {
     this.diskCache.clear();
     this.refreshMediaLibrary(false);
     this.refreshEffectsFonts();
+    this.bumpMediaPathRevision();
 
     const importedTotal =
       result.importedEffectsTemplates +
@@ -8147,7 +11250,7 @@ export class StudioController {
     return { snapshot: this.emitState(), result };
   }
 
-  async getLocalImageDimensions(
+  private async getLocalImageDimensionsInternal(
     filePath: string
   ): Promise<{ width: number; height: number } | null> {
     if (!fs.existsSync(filePath)) return null;
@@ -8161,7 +11264,14 @@ export class StudioController {
     }
   }
 
-  async probeAudioDuration(filePath: string): Promise<number> {
+  async getLocalImageDimensions(
+    filePath: string
+  ): Promise<{ width: number; height: number } | null> {
+    if (!this.isAllowedMediaHelperPath(filePath)) return null;
+    return await this.getLocalImageDimensionsInternal(filePath);
+  }
+
+  private async probeAudioDurationInternal(filePath: string): Promise<number> {
     if (!fs.existsSync(filePath)) return 0;
     try {
       return await probeAudioDurationSeconds(filePath);
@@ -8170,25 +11280,50 @@ export class StudioController {
     }
   }
 
+  async probeAudioDuration(filePath: string): Promise<number> {
+    if (!this.isAllowedMediaHelperPath(filePath)) return 0;
+    return await this.probeAudioDurationInternal(filePath);
+  }
+
   async resolvePlayableOverlayProxy(
     filePath: string,
     hasAlphaHint?: boolean
   ): Promise<string> {
-    return await resolvePlayableOverlayProxy(filePath, hasAlphaHint);
+    if (!this.isAllowedMediaHelperPath(filePath)) {
+      throw new Error('出于安全限制，不允许为未授权路径生成代理缓存。');
+    }
+    return await resolvePlayableOverlayProxy(
+      filePath,
+      hasAlphaHint,
+      getOverlayProxyCacheFolder(this.storageRoot)
+    );
+  }
+
+  private sanitizeSFXConfigPaths(config: EffectsTemplateConfig): EffectsTemplateConfig {
+    const safeCustom: Partial<Record<EffectsSFXSlot, string>> = {};
+    if (config && isPlainObject(config.customSFXPaths)) {
+      for (const [k, v] of Object.entries(config.customSFXPaths)) {
+        if (typeof v === 'string' && v.trim() && this.isAllowedMediaProtocolPath(v.trim())) {
+          safeCustom[k as EffectsSFXSlot] = v.trim();
+        }
+      }
+    }
+    return { ...config, customSFXPaths: safeCustom };
   }
 
   getEffectsSFXPaths(config: EffectsTemplateConfig): Record<EffectsSFXSlot, string> {
     const sfxDir = getSFXCacheFolder(this.storageRoot);
+    const safeCfg = this.sanitizeSFXConfigPaths(config);
     return {
-      领奖弹窗: resolvedSFXPath('领奖弹窗', config, sfxDir),
-      金币纸币飞入: resolvedSFXPath('金币纸币飞入', config, sfxDir),
-      提现点击: resolvedSFXPath('提现点击', config, sfxDir),
-      到账提示音: resolvedSFXPath('到账提示音', config, sfxDir)
+      领奖弹窗: resolvedSFXPath('领奖弹窗', safeCfg, sfxDir),
+      金币纸币飞入: resolvedSFXPath('金币纸币飞入', safeCfg, sfxDir),
+      提现点击: resolvedSFXPath('提现点击', safeCfg, sfxDir),
+      到账提示音: resolvedSFXPath('到账提示音', safeCfg, sfxDir)
     };
   }
 
   auditionEffectsSFX(slot: EffectsSFXSlot, config: EffectsTemplateConfig): string {
-    return resolvedSFXPath(slot, config, getSFXCacheFolder(this.storageRoot));
+    return resolvedSFXPath(slot, this.sanitizeSFXConfigPaths(config), getSFXCacheFolder(this.storageRoot));
   }
 
   async getActiveSoundSpans(
@@ -8197,6 +11332,7 @@ export class StudioController {
     start: number,
     duration: number
   ): Promise<Array<{ start: number; end: number }>> {
+    if (!this.isAllowedMediaHelperPath(filePath)) return [];
     return await detectActiveSoundSpans(filePath, audioTrackOrdinal, start, duration);
   }
 
@@ -8205,6 +11341,14 @@ export class StudioController {
     aspectFit: StitchAspectFitMode,
     resolution: ExportResolution
   ): Promise<string> {
+    if (!Array.isArray(slices) || slices.length === 0) {
+      throw new Error('拼接预览片段列表为空。');
+    }
+    for (const s of slices) {
+      if (!s || !this.isAllowedMediaHelperPath(s.path)) {
+        throw new Error('出于安全限制，拼接预览仅允许读取已授权媒体文件。');
+      }
+    }
     const out = path.join(this.storageRoot, 'Cache', `preview-stitch-${makeUUID()}.mp4`);
     fs.mkdirSync(path.dirname(out), { recursive: true });
     await renderStitchBatch({
@@ -8214,7 +11358,7 @@ export class StudioController {
       normalizeAudio: false
     });
     try {
-      pruneStalePreviewCache({ storageRoot: this.storageRoot });
+      pruneStalePreviewCache({ storageRoot: this.storageRoot, includeOsTemp: true });
     } catch {
       // non-fatal maintenance
     }
@@ -8234,7 +11378,7 @@ export class StudioController {
       resolution
     });
     try {
-      pruneStalePreviewCache({ storageRoot: this.storageRoot });
+      pruneStalePreviewCache({ storageRoot: this.storageRoot, includeOsTemp: true });
     } catch {
       // non-fatal maintenance
     }
@@ -8250,6 +11394,14 @@ export class StudioController {
   }
 
   clearStorageCache(categories?: CacheCategoryKey[]): CacheCleanupResult {
+    if (this.locked) {
+      return {
+        freedBytes: 0,
+        deletedFiles: 0,
+        skippedFiles: 0,
+        summary: inspectStorageCache(this.storageRoot)
+      };
+    }
     const res = clearStorageCacheDisk({
       storageRoot: this.storageRoot,
       categories
@@ -8265,6 +11417,112 @@ export class StudioController {
     }
     this.emitState();
     return res;
+  }
+
+  // ==========================================================================
+  // Path Authorization & Export Destination Validation (BUG-058, BUG-062)
+  // ==========================================================================
+
+  authorizeSavePath(filePath: string): void {
+    const trimmed = String(filePath ?? '').trim();
+    if (!trimmed || trimmed.includes('\0') || isUncPath(trimmed)) return;
+    const now = Date.now();
+    for (const [k, v] of this.authorizedSavePaths.entries()) {
+      if (v.expiresAt <= now) this.authorizedSavePaths.delete(k);
+    }
+    this.authorizedSavePaths.set(
+      normalizePathForCompare(resolveCanonicalPathAllowMissing(trimmed)),
+      { expiresAt: now + 30 * 60 * 1000 }
+    );
+  }
+
+  authorizeFolderPath(dirPath: string): void {
+    const trimmed = String(dirPath ?? '').trim();
+    if (!trimmed || trimmed.includes('\0') || isUncPath(trimmed)) return;
+    const norm = normalizePathForCompare(resolveCanonicalPathAllowMissing(trimmed));
+    this.authorizedFolderPaths.add(norm);
+    this.authorizedFolderPaths.add(
+      normalizePathForCompare(resolveCanonicalPathAllowMissing(normalizeMediaLibraryRoot(trimmed)))
+    );
+  }
+
+  authorizeReadFolderPath(dirPath: string): void {
+    const trimmed = String(dirPath ?? '').trim();
+    if (!trimmed || trimmed.includes('\0') || isUncPath(trimmed)) return;
+    this.authorizedReadFolderPaths.add(
+      normalizePathForCompare(resolveCanonicalPathAllowMissing(trimmed))
+    );
+  }
+
+  authorizeOpenPath(filePath: string): void {
+    const trimmed = String(filePath ?? '').trim();
+    if (!trimmed || trimmed.includes('\0') || isUncPath(trimmed)) return;
+    this.authorizedOpenPaths.add(normalizePathForCompare(resolveCanonicalPathAllowMissing(trimmed)));
+  }
+
+  private validateExportDestinationPath(
+    rawDest: string,
+    allowedExts: string[],
+    label: string
+  ): string {
+    const trimmed = String(rawDest ?? '').trim();
+    if (!trimmed || trimmed.includes('\0') || isUncPath(trimmed)) {
+      throw new Error(`${label}导出路径无效或不受安全策略允许。`);
+    }
+    const resolved = path.resolve(trimmed);
+    const canonical = resolveCanonicalPathAllowMissing(resolved);
+    const ext = path.extname(canonical).toLowerCase();
+    if (!allowedExts.includes(ext)) {
+      throw new Error(`${label}导出文件后缀必须为 ${allowedExts.join(' / ')}。`);
+    }
+    if (
+      isSymlinkPath(resolved) ||
+      isSensitiveAppMetadataFile(resolved) ||
+      isSensitiveAppMetadataFile(canonical) ||
+      hasDangerousBundleOrExecExtension(canonical)
+    ) {
+      throw new Error('出于安全限制，不允许覆写符号链接、可执行包或应用内部数据文件。');
+    }
+    if (this.enforceStrictPathGrants) {
+      const normCanon = normalizePathForCompare(canonical);
+      const exportRoot = resolveCanonicalPathAllowMissing(this.displaySettings.exportFolderPath);
+      const inExportDir = isPathUnderRoot(canonical, exportRoot);
+      const grant = this.authorizedSavePaths.get(normCanon);
+      const granted = Boolean(grant && grant.expiresAt > Date.now());
+      if (!inExportDir && !granted) {
+        if (grant) this.authorizedSavePaths.delete(normCanon);
+        throw new Error(`请通过系统保存对话框选择${label}的导出目标路径。`);
+      }
+      if (grant) {
+        // Single-use save grant consumed on export (BUG-058)
+        this.authorizedSavePaths.delete(normCanon);
+      }
+    }
+    return canonical;
+  }
+
+  private validateExportParentDir(rawDir: string): string {
+    const trimmed = String(rawDir ?? '').trim();
+    if (!trimmed || trimmed.includes('\0') || isUncPath(trimmed)) {
+      throw new Error('导出目录路径无效或不受安全策略允许。');
+    }
+    const resolved = path.resolve(trimmed);
+    if (isSymlinkPath(resolved)) {
+      throw new Error('出于安全限制，不允许向符号链接目录批量导出。');
+    }
+    const canonical = resolveCanonicalPathAllowMissing(resolved);
+    if (hasDangerousBundleOrExecExtension(canonical)) {
+      throw new Error('出于安全限制，不允许导出至可执行程序包内部。');
+    }
+    if (this.enforceStrictPathGrants) {
+      const exportRoot = resolveCanonicalPathAllowMissing(this.displaySettings.exportFolderPath);
+      const inExportDir = isPathUnderRoot(canonical, exportRoot);
+      const granted = this.authorizedFolderPaths.has(normalizePathForCompare(canonical));
+      if (!inExportDir && !granted) {
+        throw new Error('请通过系统目录选择器指定批量导出目标目录。');
+      }
+    }
+    return canonical;
   }
 
   // ==========================================================================
@@ -8288,19 +11546,51 @@ export class StudioController {
     if (options.multiple) props.push('multiSelections');
 
     const win = el.BrowserWindow.getFocusedWindow() ?? el.BrowserWindow.getAllWindows()[0];
-    const res = await el.dialog.showOpenDialog(win, {
+    const dialogOpts = {
       title: options.title ?? '选择文件',
       properties: props,
       filters: options.filters
-    });
-    return res.canceled ? [] : res.filePaths;
+    };
+    const res = win
+      ? await el.dialog.showOpenDialog(win, dialogOpts)
+      : await el.dialog.showOpenDialog(dialogOpts);
+    if (res.canceled) return [];
+    for (const picked of res.filePaths) {
+      if (options.directories) {
+        // Multi-selection folder pickers are read-only media imports; never grant write/export permission (BUG-058)
+        if (options.multiple) {
+          this.authorizeReadFolderPath(picked);
+        } else {
+          this.authorizeFolderPath(picked);
+        }
+      } else {
+        this.authorizeOpenPath(picked);
+      }
+    }
+    return res.filePaths;
   }
 
   async pickSavePath(defaultFilename: string, folderPath?: string): Promise<string | null> {
     const el = getElectronModule();
     if (!el?.dialog) return null;
-    const baseDir = folderPath || this.displaySettings.exportFolderPath;
-    fs.mkdirSync(baseDir, { recursive: true });
+    // Never mkdirSync an untrusted renderer-supplied folderPath before user confirmation (BUG-058)
+    let baseDir = this.displaySettings.exportFolderPath;
+    if (folderPath && !folderPath.includes('\0') && !isUncPath(folderPath)) {
+      const candidate = path.resolve(folderPath);
+      if (
+        (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) ||
+        this.isInsideKnownAppDirectory(candidate)
+      ) {
+        baseDir = candidate;
+      }
+    }
+    if (this.isInsideKnownAppDirectory(baseDir)) {
+      try {
+        fs.mkdirSync(baseDir, { recursive: true });
+      } catch {
+        // non-fatal
+      }
+    }
     const isTplZip = defaultFilename.toLowerCase().endsWith('.dramacut-tpl.zip');
     const ext = isTplZip ? '.dramacut-tpl.zip' : path.extname(defaultFilename) || '.mp4';
     const extClean = isTplZip ? 'zip' : ext.replace(/^\./, '').toLowerCase() || 'mp4';
@@ -8319,14 +11609,161 @@ export class StudioController {
       { name: `${extClean.toUpperCase()} 文件`, extensions: [extClean] }
     ];
     const win = el.BrowserWindow.getFocusedWindow() ?? el.BrowserWindow.getAllWindows()[0];
-    const res = await el.dialog.showSaveDialog(win, {
+    const saveOpts = {
       defaultPath: path.join(baseDir, finalName),
       filters
-    });
-    return res.canceled ? null : res.filePath ?? null;
+    };
+    const res = win
+      ? await el.dialog.showSaveDialog(win, saveOpts)
+      : await el.dialog.showSaveDialog(saveOpts);
+    if (res.canceled || !res.filePath) return null;
+    this.authorizeSavePath(res.filePath);
+    return res.filePath;
+  }
+
+  flushSyncNow(): void {
+    this.persistence.flushSync(false);
+  }
+
+  private ensureMediaProtocolCache(): void {
+    // Decoupled from high-frequency stateVersion so slider ticks / UI state emits do not rebuild O(N) path cache (BUG-046)
+    const cacheKey = `${this.mediaPathRevision}|${this.displaySettings.mediaLibraryFolderPath}|${this.displaySettings.exportFolderPath}|${this.lastExportTarget?.path ?? ''}`;
+    if (this.mediaProtocolCacheKey === cacheKey) return;
+
+    const canonical = (p: string): string => resolveCanonicalPathAllowMissing(p);
+    const norm = (p: string): string =>
+      process.platform === 'win32' || process.platform === 'darwin' ? p.toLowerCase() : p;
+
+    const bundledPresets = resolveBundledPresetsRoot();
+    this.mediaProtocolTrustedRoots = [
+      path.join(this.storageRoot, 'Cache'),
+      path.join(this.storageRoot, 'media-thumbs'),
+      path.join(this.storageRoot, 'EffectsOverlayProxyCache'),
+      path.join(this.storageRoot, 'EffectsSFXCache'),
+      path.join(this.storageRoot, 'EffectsAssets'),
+      this.displaySettings.mediaLibraryFolderPath,
+      this.displaySettings.exportFolderPath,
+      getDefaultMediaLibraryFolderPath(),
+      getDefaultExportFolderPath(),
+      ...(bundledPresets ? [bundledPresets] : [])
+    ]
+      .filter(Boolean)
+      .map((r) => canonical(r));
+
+    const allowed = new Set<string>();
+    const seenRaw = new Set<string>();
+    const addRef = (candidate?: string | null): void => {
+      if (!candidate || seenRaw.has(candidate)) return;
+      seenRaw.add(candidate);
+      allowed.add(norm(canonical(candidate)));
+    };
+
+    addRef(this.lastExportTarget?.path);
+    for (const pool of this.library.sharedStitchPool) {
+      addRef(pool.path);
+    }
+    for (const preset of this.library.sharedEffectsPresets ?? []) {
+      addRef(preset.config?.customIconPath);
+      if (preset.config?.customSFXPaths) {
+        for (const p of Object.values(preset.config.customSFXPaths)) addRef(p);
+      }
+    }
+    for (const tpl of this.library.sharedEffectsTemplates ?? []) {
+      for (const layer of tpl.layers ?? []) {
+        addRef(layer.mediaPath);
+        addRef(layer.audioPath);
+      }
+    }
+    for (const proj of this.library.projects) {
+      for (const src of proj.sources) addRef(src.path);
+      for (const exp of proj.exports) addRef(exp.path);
+      for (const item of proj.effects.items) addRef(item.path);
+      for (const ov of proj.effects.overlayItems) addRef(ov.path);
+      for (const layer of proj.effects.layers ?? []) {
+        addRef(layer.mediaPath);
+        addRef(layer.audioPath);
+      }
+      addRef(proj.effects.config.customIconPath);
+      if (proj.effects.config.customSFXPaths) {
+        for (const p of Object.values(proj.effects.config.customSFXPaths)) addRef(p);
+      }
+      for (const slot of proj.stitch.slots) {
+        for (const it of slot.items) {
+          if (it.payload.kind === 'videoFile') {
+            addRef(it.payload.path);
+          } else {
+            for (const ref of it.payload.sourceRefs) addRef(ref.path);
+          }
+        }
+      }
+      for (const combo of proj.stitch.combinations) {
+        for (const seg of combo.segments) {
+          const it = seg.item;
+          if (it.payload.kind === 'videoFile') {
+            addRef(it.payload.path);
+          } else {
+            for (const ref of it.payload.sourceRefs) addRef(ref.path);
+          }
+        }
+      }
+    }
+
+    this.mediaProtocolAllowedFiles = allowed;
+    this.mediaProtocolCacheKey = cacheKey;
+  }
+
+  isAllowedMediaProtocolPath(
+    rawFilePath: string,
+    options?: { alreadyCanonical?: boolean }
+  ): boolean {
+    if (!rawFilePath || rawFilePath.includes('\0') || isUncPath(rawFilePath)) return false;
+    const canonicalTarget = options?.alreadyCanonical
+      ? rawFilePath
+      : resolveCanonicalPathAllowMissing(rawFilePath);
+    // Explicitly block app secrets / config / metadata files even via symlinks or nested links (BUG-061)
+    if (
+      isSensitiveAppMetadataFile(rawFilePath) ||
+      isSensitiveAppMetadataFile(canonicalTarget)
+    ) {
+      return false;
+    }
+
+    // Rebuild cached O(1) authorization index only when mediaPathRevision or roots change (BUG-046)
+    this.ensureMediaProtocolCache();
+
+    // 1. Check trusted app-managed media/cache roots (handles Windows drive roots D:\ — BUG-069)
+    for (const root of this.mediaProtocolTrustedRoots) {
+      if (isPathUnderRoot(canonicalTarget, root)) {
+        return true;
+      }
+    }
+
+    // 2. Allow DramaCut-owned temporary subdirectories in os.tmpdir() (verified UID-owned non-symlink — BUG-061)
+    if (!this.osTmpCanonCache) {
+      this.osTmpCanonCache = resolveCanonicalPathAllowMissing(os.tmpdir());
+    }
+    const osTmpCanon = this.osTmpCanonCache;
+    if (isPathUnderRoot(canonicalTarget, osTmpCanon)) {
+      const relTmp = path.relative(osTmpCanon, canonicalTarget);
+      const firstSeg = relTmp.split(/[\\/]+/)[0] || '';
+      if (/^dramacut-(?:render|stitch|fxv2)-/i.test(firstSeg) || /^dramacut-\d+$/i.test(firstSeg)) {
+        const tmpRoot = path.join(osTmpCanon, firstSeg);
+        if (isOwnedSecureTempDir(tmpRoot)) {
+          return true;
+        }
+      }
+    }
+
+    // 3. O(1) Set lookup for any external media file explicitly referenced in the user's library
+    const targetKey =
+      process.platform === 'win32' || process.platform === 'darwin'
+        ? canonicalTarget.toLowerCase()
+        : canonicalTarget;
+    return this.mediaProtocolAllowedFiles.has(targetKey);
   }
 
   private isInsideKnownAppDirectory(resolvedPath: string): boolean {
+    const canonicalTarget = resolveCanonicalPathAllowMissing(resolvedPath);
     const roots = [
       this.displaySettings.exportFolderPath,
       this.displaySettings.mediaLibraryFolderPath,
@@ -8336,56 +11773,74 @@ export class StudioController {
       getDefaultMediaLibraryFolderPath()
     ]
       .filter(Boolean)
-      .map((r) => path.resolve(r));
-    const norm = (p: string) =>
-      process.platform === 'win32' || process.platform === 'darwin' ? p.toLowerCase() : p;
-    const targetNorm = norm(resolvedPath);
-    return roots.some((root) => {
-      const rootNorm = norm(root);
-      return targetNorm === rootNorm || targetNorm.startsWith(rootNorm + path.sep);
-    });
+      .map((r) => resolveCanonicalPathAllowMissing(r));
+    return roots.some((root) => isPathUnderRoot(canonicalTarget, root));
+  }
+
+  private isAllowedDirectoryToOpen(canonicalDir: string): boolean {
+    if (this.isInsideKnownAppDirectory(canonicalDir)) return true;
+    const normDir = normalizePathForCompare(canonicalDir);
+    for (const g of this.authorizedFolderPaths) {
+      if (normDir === g || isPathUnderRoot(canonicalDir, g)) return true;
+    }
+    for (const g of this.authorizedReadFolderPaths) {
+      if (normDir === g || isPathUnderRoot(canonicalDir, g)) return true;
+    }
+    // Allow opening parent directory of any media file referenced in the user's library
+    this.ensureMediaProtocolCache();
+    for (const fileKey of this.mediaProtocolAllowedFiles) {
+      if (normalizePathForCompare(path.dirname(fileKey)) === normDir) {
+        return true;
+      }
+    }
+    return false;
   }
 
   async openInFileManager(targetPath: string, reveal = false): Promise<void> {
     const trimmed = String(targetPath ?? '').trim();
     if (!trimmed || trimmed.includes('\0')) return;
+    if (isUncPath(trimmed)) {
+      throw new Error('出于安全限制，不允许直接打开网络共享（UNC）路径。');
+    }
     const resolved = path.resolve(trimmed);
+    const canonical = resolveCanonicalPathAllowMissing(resolved);
     const el = getElectronModule();
     if (reveal) {
-      el?.shell?.showItemInFolder(resolved);
+      if (!fs.existsSync(canonical)) {
+        throw new Error('目标文件不存在或已被外部移动/删除。');
+      }
+      el?.shell?.showItemInFolder(canonical);
       return;
     }
-    const ext = path.extname(resolved).toLowerCase();
-    const blockedExts = new Set([
-      '.app',
-      '.exe',
-      '.bat',
-      '.cmd',
-      '.sh',
-      '.command',
-      '.msi',
-      '.dmg',
-      '.pkg',
-      '.vbs',
-      '.ps1',
-      '.scr',
-      '.com'
-    ]);
-    if (blockedExts.has(ext)) {
+    // Check BOTH raw path and resolved symlink realpath (plus all ancestor segments & macOS Contents/Info.plist bundles — BUG-059)
+    if (
+      hasDangerousBundleOrExecExtension(resolved) ||
+      hasDangerousBundleOrExecExtension(canonical) ||
+      isMacAppBundleDirectory(canonical)
+    ) {
       throw new Error('为保障安全，不允许直接打开可执行程序或安装包。');
     }
-    if (!fs.existsSync(resolved)) {
-      if (!this.isInsideKnownAppDirectory(resolved)) {
+    if (isSymlinkPath(resolved)) {
+      throw new Error('为保障安全，不允许直接打开符号链接目标。');
+    }
+    if (!fs.existsSync(canonical)) {
+      if (!this.isInsideKnownAppDirectory(canonical)) {
         throw new Error('目标目录不存在。');
       }
-      fs.mkdirSync(resolved, { recursive: true });
-      this.diskCache.invalidateWithAncestors(resolved, 2);
+      fs.mkdirSync(canonical, { recursive: true });
+      this.diskCache.invalidateWithAncestors(canonical, 2);
     }
-    if (!fs.statSync(resolved).isDirectory()) {
+    if (!fs.statSync(canonical).isDirectory()) {
       throw new Error('仅支持在文件管理器中直接打开文件夹。');
     }
+    if (this.enforceStrictPathGrants && !this.isAllowedDirectoryToOpen(canonical)) {
+      throw new Error('出于安全限制，仅允许打开应用目录或项目关联文件夹。');
+    }
     if (!el?.shell) return;
-    await el.shell.openPath(resolved);
+    const openError = await el.shell.openPath(canonical);
+    if (openError) {
+      throw new Error(`无法在文件管理器中打开目录：${openError}`);
+    }
   }
 }
 

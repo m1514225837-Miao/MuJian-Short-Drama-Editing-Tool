@@ -112,7 +112,7 @@ export const TagCatalogManagerModal: React.FC<{
   };
 
   return (
-    <div className="dc-modal-backdrop" onClick={onClose}>
+    <div className="dc-modal-backdrop" onClick={() => { if (!busy) onClose(); }}>
       <div
         className="dc-modal"
         onClick={(e) => e.stopPropagation()}
@@ -350,12 +350,21 @@ export const TagCatalogManagerModal: React.FC<{
                                 </button>
                                 <button
                                   className="dc-btn dc-btn-xs dc-btn-danger"
+                                  disabled={busy}
                                   title="删除该标签"
-                                  onClick={() =>
-                                    void runStudioAction(() =>
-                                      window.dramacut.deleteEffectsTag(tag.id)
-                                    )
-                                  }
+                                  onClick={async () => {
+                                    if (busy) return;
+                                    setBusy(true);
+                                    setErrMsg('');
+                                    try {
+                                      const snap = await window.dramacut.deleteEffectsTag(tag.id);
+                                      useStudioStore.getState().setSnapshot(snap);
+                                    } catch (err) {
+                                      setErrMsg(formatIPCError(err) || '删除标签失败');
+                                    } finally {
+                                      setBusy(false);
+                                    }
+                                  }}
                                 >
                                   <Trash2 size={11} />
                                 </button>
@@ -371,15 +380,25 @@ export const TagCatalogManagerModal: React.FC<{
                               <button
                                 key={c}
                                 type="button"
+                                disabled={busy}
                                 onClick={async () => {
                                   if (isEditing) {
                                     setEditColor(c);
-                                  } else {
-                                    await runStudioAction(() =>
-                                      window.dramacut.updateEffectsTag(tag.id, { color: c })
-                                    );
+                                    setColorPickerForId(null);
+                                    return;
                                   }
-                                  setColorPickerForId(null);
+                                  if (busy) return;
+                                  setBusy(true);
+                                  setErrMsg('');
+                                  try {
+                                    const snap = await window.dramacut.updateEffectsTag(tag.id, { color: c });
+                                    useStudioStore.getState().setSnapshot(snap);
+                                    setColorPickerForId(null);
+                                  } catch (err) {
+                                    setErrMsg(formatIPCError(err) || '更新标签颜色失败');
+                                  } finally {
+                                    setBusy(false);
+                                  }
                                 }}
                                 style={{
                                   width: 16,
@@ -405,13 +424,26 @@ export const TagCatalogManagerModal: React.FC<{
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: 8, borderTop: '1px solid var(--border)' }}>
           <button
             className="dc-btn dc-btn-xs"
+            disabled={busy}
             title="恢复全部内置标签默认名称与颜色，自定义标签保持不变"
-            onClick={() => void runStudioAction(() => window.dramacut.resetBuiltinEffectsTags())}
+            onClick={async () => {
+              if (busy) return;
+              setBusy(true);
+              setErrMsg('');
+              try {
+                const snap = await window.dramacut.resetBuiltinEffectsTags();
+                useStudioStore.getState().setSnapshot(snap);
+              } catch (err) {
+                setErrMsg(formatIPCError(err) || '恢复默认标签失败');
+              } finally {
+                setBusy(false);
+              }
+            }}
           >
             <RotateCcw size={11} />
             恢复默认内置标签
           </button>
-          <button className="dc-btn dc-btn-primary" onClick={onClose}>
+          <button className="dc-btn dc-btn-primary" disabled={busy} onClick={onClose}>
             完成
           </button>
         </div>
@@ -467,7 +499,7 @@ export const BatchTagAssetsModal: React.FC<{
   };
 
   return (
-    <div className="dc-modal-backdrop" onClick={onClose}>
+    <div className="dc-modal-backdrop" onClick={() => { if (!saving) onClose(); }}>
       <div
         className="dc-modal"
         onClick={(e) => e.stopPropagation()}
@@ -650,7 +682,7 @@ export const SingleAssetTagModal: React.FC<{
   };
 
   return (
-    <div className="dc-modal-backdrop" onClick={onClose}>
+    <div className="dc-modal-backdrop" onClick={() => { if (!saving) onClose(); }}>
       <div
         className="dc-modal"
         onClick={(e) => e.stopPropagation()}
@@ -660,7 +692,7 @@ export const SingleAssetTagModal: React.FC<{
           <strong className="truncate" style={{ fontSize: 13.5 }}>
             编辑特效标签：{fileName}
           </strong>
-          <button onClick={onClose} style={{ color: 'var(--text-secondary)' }}>
+          <button disabled={saving} onClick={onClose} style={{ color: 'var(--text-secondary)' }}>
             <X size={16} />
           </button>
         </div>
@@ -797,16 +829,24 @@ export const SingleAssetTagModal: React.FC<{
             onClick={async () => {
               if (saving) return;
               setSaving(true);
+              // Auto-commit any pending text typed in the new-tag input (BUG-038)
+              const pending = newTag.trim().slice(0, 40);
+              const finalTags =
+                pending && !tags.includes(pending) ? [...tags, pending] : tags;
+              if (pending) {
+                setTags(finalTags);
+                setNewTag('');
+              }
               try {
                 const snap1 = await runStudioAction(() =>
-                  window.dramacut.setEffectsPoolAssetTags(assetKey, tags)
+                  window.dramacut.setEffectsPoolAssetTags(assetKey, finalTags)
                 );
-                if (!snap1) return;
+                if (!snap1 || snap1.issue) return;
                 if (isVerified !== verified) {
                   const snap2 = await runStudioAction(() =>
                     window.dramacut.toggleEffectsPoolAssetVerified(assetKey)
                   );
-                  if (!snap2) return;
+                  if (!snap2 || snap2.issue) return;
                 }
                 onClose();
               } finally {

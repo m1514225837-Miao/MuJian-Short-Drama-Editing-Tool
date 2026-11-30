@@ -74,6 +74,164 @@ export function getAnchorPositionPatch(
   return { anchor, x: spec.x, y: spec.y };
 }
 
+export function getLayerAnchorPositionPatch(
+  anchor: EffectsAnchorPreset,
+  layer: Pick<
+    EffectsLayer,
+    'kind' | 'x' | 'y' | 'width' | 'height' | 'scale' | 'mediaKind' | 'mediaWidth' | 'mediaHeight'
+  >,
+  options?: {
+    canvasW?: number;
+    canvasH?: number;
+    overrideVisualSize?: { width: number; height: number } | null;
+    overrideMediaSize?: { width: number; height: number } | null;
+  }
+): { anchor: EffectsAnchorPreset; x: number; y: number } {
+  if (anchor === 'custom') {
+    return {
+      anchor: 'custom',
+      x: Number.isFinite(layer.x) ? layer.x : 50,
+      y: Number.isFinite(layer.y) ? layer.y : 50
+    };
+  }
+  const canvasW = options?.canvasW ?? 540;
+  const canvasH = options?.canvasH ?? 960;
+  const contentRect = options?.overrideVisualSize
+    ? options.overrideVisualSize
+    : resolveLayerContentPixelRect(layer, canvasW, canvasH, options?.overrideMediaSize);
+  const halfW = ((contentRect.width / Math.max(1, canvasW)) * 100) / 2;
+  const halfH = ((contentRect.height / Math.max(1, canvasH)) * 100) / 2;
+
+  const isLeft = anchor === 'tl' || anchor === 'ml' || anchor === 'bl';
+  const isRight = anchor === 'tr' || anchor === 'mr' || anchor === 'br';
+  const isTop = anchor === 'top' || anchor === 'tl' || anchor === 'tc' || anchor === 'tr';
+  const isBottom = anchor === 'bottom' || anchor === 'bl' || anchor === 'bc' || anchor === 'br';
+
+  const clampPos = (v: number) => Math.max(-50, Math.min(150, v));
+  const rawX = isLeft
+    ? Math.floor(clampPos(halfW) * 100) / 100
+    : isRight
+      ? Math.ceil(clampPos(100 - halfW) * 100) / 100
+      : 50;
+  const rawY = isTop
+    ? Math.floor(clampPos(halfH) * 100) / 100
+    : isBottom
+      ? Math.ceil(clampPos(100 - halfH) * 100) / 100
+      : 50;
+
+  return {
+    anchor,
+    x: Number(rawX.toFixed(2)),
+    y: Number(rawY.toFixed(2))
+  };
+}
+
+export interface LayerStageDragSnapResult {
+  x: number;
+  y: number;
+  snappedCenterX: boolean;
+  snappedCenterY: boolean;
+  snappedLeft: boolean;
+  snappedRight: boolean;
+  snappedTop: boolean;
+  snappedBottom: boolean;
+}
+
+export function computeLayerStageDragPosition(params: {
+  rawX: number;
+  rawY: number;
+  visualWidthPct: number;
+  visualHeightPct: number;
+  disableSnap?: boolean;
+}): LayerStageDragSnapResult {
+  const halfW = Math.max(0.5, params.visualWidthPct / 2);
+  const halfH = Math.max(0.5, params.visualHeightPct / 2);
+
+  // Allow dragging freely to and slightly past canvas edges (for thin strips & stickers with transparent margins)
+  // while always keeping a small clickable sliver inside the stage.
+  const minX = Math.max(-50, Math.min(0, 4 - halfW));
+  const maxX = Math.min(150, Math.max(100, 96 + halfW));
+  const minY = Math.max(-50, Math.min(0, 3 - halfH));
+  const maxY = Math.min(150, Math.max(100, 97 + halfH));
+
+  let nx = Math.max(minX, Math.min(maxX, params.rawX));
+  let ny = Math.max(minY, Math.min(maxY, params.rawY));
+
+  let snappedCenterX = false;
+  let snappedCenterY = false;
+  let snappedLeft = false;
+  let snappedRight = false;
+  let snappedTop = false;
+  let snappedBottom = false;
+
+  if (!params.disableSnap) {
+    const centerTol = 2.0;
+    const edgeTol = 1.6;
+    const leftTarget = Math.floor(halfW * 100) / 100;
+    const rightTarget = Math.ceil((100 - halfW) * 100) / 100;
+    const topTarget = Math.floor(halfH * 100) / 100;
+    const bottomTarget = Math.ceil((100 - halfH) * 100) / 100;
+
+    const xCandidates: Array<{
+      target: number;
+      dist: number;
+      tol: number;
+      kind: 'center' | 'left' | 'right';
+    }> = [{ target: 50, dist: Math.abs(nx - 50), tol: centerTol, kind: 'center' }];
+    if (halfW < 49.5) {
+      xCandidates.push(
+        { target: leftTarget, dist: Math.abs(nx - leftTarget), tol: edgeTol, kind: 'left' },
+        { target: rightTarget, dist: Math.abs(nx - rightTarget), tol: edgeTol, kind: 'right' }
+      );
+    }
+    const bestX = xCandidates
+      .filter((c) => c.dist <= c.tol)
+      .sort((a, b) => a.dist - b.dist)[0];
+    if (bestX) {
+      nx = bestX.target;
+      if (bestX.kind === 'center') snappedCenterX = true;
+      else if (bestX.kind === 'left') snappedLeft = true;
+      else snappedRight = true;
+    }
+
+    const yCandidates: Array<{
+      target: number;
+      dist: number;
+      tol: number;
+      kind: 'center' | 'top' | 'bottom';
+    }> = [{ target: 50, dist: Math.abs(ny - 50), tol: 1.6, kind: 'center' }];
+    if (halfH < 49.5) {
+      yCandidates.push(
+        { target: topTarget, dist: Math.abs(ny - topTarget), tol: edgeTol, kind: 'top' },
+        { target: bottomTarget, dist: Math.abs(ny - bottomTarget), tol: edgeTol, kind: 'bottom' }
+      );
+    }
+    const bestY = yCandidates
+      .filter((c) => c.dist <= c.tol)
+      .sort((a, b) => a.dist - b.dist)[0];
+    if (bestY) {
+      ny = bestY.target;
+      if (bestY.kind === 'center') snappedCenterY = true;
+      else if (bestY.kind === 'top') snappedTop = true;
+      else snappedBottom = true;
+    }
+  }
+
+  const xPrecision = snappedLeft || snappedRight ? 2 : 1;
+  const yPrecision = snappedTop || snappedBottom ? 2 : 1;
+
+  return {
+    x: Number(nx.toFixed(xPrecision)),
+    y: Number(ny.toFixed(yPrecision)),
+    snappedCenterX,
+    snappedCenterY,
+    snappedLeft,
+    snappedRight,
+    snappedTop,
+    snappedBottom
+  };
+}
+
 export function anchorDisplayLabel(anchor: EffectsAnchorPreset): string {
   if (anchor === 'custom') return '自定义位置';
   return ANCHOR_PRESET_SPECS[anchor]?.label ?? '自定义位置';
@@ -353,12 +511,18 @@ export function normalizeEffectsPoolMeta(raw?: Partial<EffectsPoolMeta> | null):
     }
   }
 
+  const updatedAt =
+    typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt) && raw.updatedAt > 0
+      ? raw.updatedAt
+      : undefined;
+
   return {
     assetTags,
     verifiedAssets,
     tagPresets,
     tagCatalog: orderedCatalog,
-    deletedBuiltinTagIds: Array.from(deletedSet)
+    deletedBuiltinTagIds: Array.from(deletedSet),
+    ...(updatedAt !== undefined ? { updatedAt } : {})
   };
 }
 
@@ -901,8 +1065,8 @@ export function createMediaEffectLayer(params: {
     ownerVideoID: null,
     slotBinding: '整条视频',
     anchor: params.anchor ?? (hasCustomPos ? 'custom' : preset.anchor),
-    x: hasCustomPos ? Number(Math.max(4, Math.min(96, params.x!)).toFixed(1)) : preset.x,
-    y: hasCustomPos ? Number(Math.max(4, Math.min(96, params.y!)).toFixed(1)) : preset.y,
+    x: hasCustomPos ? Number(Math.max(-50, Math.min(150, params.x!)).toFixed(2)) : preset.x,
+    y: hasCustomPos ? Number(Math.max(-50, Math.min(150, params.y!)).toFixed(2)) : preset.y,
     width: preset.width,
     height: preset.height,
     scale: 1.0,
@@ -1323,8 +1487,8 @@ export function createTextTitleLayer(params: {
     ownerVideoID: null,
     slotBinding: '整条视频',
     anchor: params.anchor ?? (hasCustomPos ? 'custom' : 'center'),
-    x: hasCustomPos ? Number(Math.max(4, Math.min(96, params.x!)).toFixed(1)) : 50,
-    y: hasCustomPos ? Number(Math.max(4, Math.min(96, params.y!)).toFixed(1)) : 28,
+    x: hasCustomPos ? Number(Math.max(-50, Math.min(150, params.x!)).toFixed(2)) : 50,
+    y: hasCustomPos ? Number(Math.max(-50, Math.min(150, params.y!)).toFixed(2)) : 28,
     width: 88,
     height: 14,
     scale: 1.0,
@@ -1389,8 +1553,8 @@ export function createTextDisclaimerLayer(params: {
     ownerVideoID: null,
     slotBinding: '整条视频',
     anchor: params.anchor ?? (hasCustomPos ? 'custom' : preset.anchor),
-    x: hasCustomPos ? Number(Math.max(4, Math.min(96, params.x!)).toFixed(1)) : preset.x,
-    y: hasCustomPos ? Number(Math.max(4, Math.min(96, params.y!)).toFixed(1)) : preset.y,
+    x: hasCustomPos ? Number(Math.max(-50, Math.min(150, params.x!)).toFixed(2)) : preset.x,
+    y: hasCustomPos ? Number(Math.max(-50, Math.min(150, params.y!)).toFixed(2)) : preset.y,
     width: preset.width,
     height: preset.height,
     scale: 1.0,
@@ -1454,8 +1618,8 @@ export function createDynamicBannerLayer(params: {
     ownerVideoID: null,
     slotBinding: '整条视频',
     anchor: params.anchor ?? (hasCustomPos ? 'custom' : preset.anchor),
-    x: hasCustomPos ? Number(Math.max(4, Math.min(96, params.x!)).toFixed(1)) : preset.x,
-    y: hasCustomPos ? Number(Math.max(4, Math.min(96, params.y!)).toFixed(1)) : preset.y,
+    x: hasCustomPos ? Number(Math.max(-50, Math.min(150, params.x!)).toFixed(2)) : preset.x,
+    y: hasCustomPos ? Number(Math.max(-50, Math.min(150, params.y!)).toFixed(2)) : preset.y,
     width: preset.width,
     height: preset.height,
     scale: 1.0,
@@ -1959,6 +2123,85 @@ export function groupVisualLayersIntoTracks(
   }
 
   return rows.sort((a, b) => b.zIndex - a.zIndex);
+}
+
+export interface VisualTrackRect {
+  trackID: string;
+  top: number;
+  bottom: number;
+}
+
+/**
+ * Computes the vertical track insertion slot (0..trackRects.length in top-to-bottom descending z-order)
+ * when dragging one or more visual clips vertically across the timeline (Jianying-style new-layer insertion).
+ * Returns null if the pointer stays within the source track's deadzone or maps to a no-op position.
+ */
+export function computeVerticalDropInsertIndex(params: {
+  pointerY: number;
+  trackRects: VisualTrackRect[];
+  sourceTrackIndex: number;
+  isSoleClipOnSourceTrack: boolean;
+  /** Optional list of track indices where ALL visible clips on each track are moving together. */
+  fullyMovedTrackIndices?: number[];
+}): number | null {
+  const { pointerY, trackRects, sourceTrackIndex, isSoleClipOnSourceTrack } = params;
+  const n = trackRects.length;
+  if (n === 0 || sourceTrackIndex < 0 || sourceTrackIndex >= n) return null;
+
+  const srcRect = trackRects[sourceTrackIndex];
+  const srcH = Math.max(1, srcRect.bottom - srcRect.top);
+  const edgeZone = Math.min(5, Math.max(3, srcH * 0.16));
+
+  if (!isSoleClipOnSourceTrack) {
+    if (pointerY >= srcRect.top + edgeZone && pointerY <= srcRect.bottom - edgeZone) {
+      return null;
+    }
+  } else if (pointerY >= srcRect.top && pointerY <= srcRect.bottom) {
+    return null;
+  }
+
+  let insertIndex: number;
+  if (pointerY < trackRects[0].top) {
+    insertIndex = 0;
+  } else if (pointerY > trackRects[n - 1].bottom) {
+    insertIndex = n;
+  } else {
+    insertIndex = n;
+    for (let i = 0; i < n; i++) {
+      const r = trackRects[i];
+      const mid = (r.top + r.bottom) / 2;
+      if (pointerY <= mid) {
+        insertIndex = i;
+        break;
+      }
+      if (pointerY <= r.bottom) {
+        insertIndex = i + 1;
+        break;
+      }
+      const nextR = trackRects[i + 1];
+      if (nextR && pointerY < nextR.top) {
+        insertIndex = i + 1;
+        break;
+      }
+    }
+  }
+
+  const fullyMoved = params.fullyMovedTrackIndices;
+  if (fullyMoved && fullyMoved.length > 0) {
+    if (isSoleClipOnSourceTrack) {
+      const sorted = Array.from(new Set(fullyMoved)).sort((a, b) => a - b);
+      const isContiguous = sorted[sorted.length - 1] - sorted[0] + 1 === sorted.length;
+      if (isContiguous && insertIndex >= sorted[0] && insertIndex <= sorted[sorted.length - 1] + 1) {
+        return null;
+      }
+    }
+  } else if (isSoleClipOnSourceTrack) {
+    if (insertIndex === sourceTrackIndex || insertIndex === sourceTrackIndex + 1) {
+      return null;
+    }
+  }
+
+  return insertIndex;
 }
 
 export interface TimelineRulerTick {
@@ -2660,7 +2903,9 @@ export function applyMainTrackRippleSync(params: {
     item.slotSpans = nextSpans;
   }
 
-  // 1. Shift `fromStart` overlay & audio layers visible on this video
+  const boundaryEps = delta > 0 ? STRICT_EPS : EPS;
+
+  // 1. Shift & straddle-resize `fromStart` overlay & audio layers (and their keyframes) visible on this video (BUG-032)
   for (const layer of layers) {
     if (!isLayerVisibleOnVideo(layer, item)) continue;
     const eff = getEffectiveLayerForVideo(layer, item);
@@ -2672,10 +2917,29 @@ export function applyMainTrackRippleSync(params: {
       continue;
     }
     const effStart = rng.outOfBounds ? Math.max(0, Number(eff.startOffset) || 0) : rng.start;
+    const effEnd = rng.outOfBounds
+      ? effStart + Math.max(0.1, Number(eff.duration) || 0)
+      : rng.end;
+
+    const mapAbsTime = (t: number): number => {
+      if (deletedWindow) {
+        if (t <= deletedWindow.start + STRICT_EPS) return t;
+        if (t >= deletedWindow.end - STRICT_EPS) return Math.max(0, t + delta);
+        return deletedWindow.start;
+      }
+      if (rescaledWindow) {
+        if (t <= rescaledWindow.start + STRICT_EPS) return t;
+        if (t >= rescaledWindow.end - STRICT_EPS) return Math.max(0, t + delta);
+        return rescaledWindow.start + (t - rescaledWindow.start) * rescaledWindow.scale;
+      }
+      return t >= pivot - boundaryEps ? Math.max(0, t + delta) : t;
+    };
 
     let nextStartOffset: number | null = null;
+    let nextDuration: number | null = null;
+    let nextKeyframes: EffectsLayerKeyframe[] | null = null;
+
     if (deletedWindow && effStart >= deletedWindow.start + STRICT_EPS && effStart < deletedWindow.end - STRICT_EPS) {
-      // Layer began inside the deleted/cut-away window -> clamp cleanly to the cut point (never backward into previous seg)
       const shiftBack = effStart - deletedWindow.start;
       nextStartOffset = Math.max(0, Number((Math.max(0, eff.startOffset) - shiftBack).toFixed(2)));
     } else if (
@@ -2683,16 +2947,51 @@ export function applyMainTrackRippleSync(params: {
       effStart >= rescaledWindow.start + STRICT_EPS &&
       effStart < rescaledWindow.end - STRICT_EPS
     ) {
-      // Layer began inside a sped-up/slowed-down segment -> rescale offset proportionally
       const newTimelineStart =
         rescaledWindow.start + (effStart - rescaledWindow.start) * rescaledWindow.scale;
       const offsetDelta = newTimelineStart - effStart;
       nextStartOffset = Math.max(0, Number((Math.max(0, eff.startOffset) + offsetDelta).toFixed(2)));
-    } else if (deletedWindow ? effStart >= deletedWindow.end - EPS : effStart >= pivot - EPS) {
+    } else if (deletedWindow ? effStart >= deletedWindow.end - EPS : effStart >= pivot - boundaryEps) {
       nextStartOffset = Math.max(0, Number((Math.max(0, eff.startOffset) + delta).toFixed(2)));
     }
 
-    if (nextStartOffset === null || Math.abs(nextStartOffset - eff.startOffset) < 0.005) {
+    // Handle layers straddling a deleted / expanded window or crossing a rescaled segment boundary (BUG-032)
+    // Note: layers wholly inside a rescaled segment keep their own overlay duration (only startOffset scales - P2-01).
+    const straddlesEdit = deletedWindow
+      ? effStart < deletedWindow.end - STRICT_EPS && effEnd > deletedWindow.start + STRICT_EPS
+      : rescaledWindow
+        ? effStart < rescaledWindow.end - STRICT_EPS && effEnd > rescaledWindow.end + STRICT_EPS
+        : effStart < pivot - boundaryEps && effEnd > pivot + STRICT_EPS;
+
+    if (straddlesEdit) {
+      const mappedStart = mapAbsTime(effStart);
+      const mappedEnd = mapAbsTime(effEnd);
+      const curDur = Math.max(0.1, effEnd - effStart);
+      const mappedDur = Math.max(0.1, Number((mappedEnd - mappedStart).toFixed(2)));
+      if (Math.abs(mappedDur - curDur) >= 0.01) {
+        nextDuration = mappedDur;
+      }
+      if (Array.isArray(eff.keyframes) && eff.keyframes.length > 0) {
+        let kfChanged = false;
+        const remapped = eff.keyframes.map((kf) => {
+          const absT = effStart + Math.max(0, Number(kf.time) || 0);
+          const newAbsT = mapAbsTime(absT);
+          const localT = Math.max(
+            0,
+            Math.min(mappedDur, Number((newAbsT - mappedStart).toFixed(3)))
+          );
+          if (Math.abs(localT - kf.time) >= 0.005) kfChanged = true;
+          return { ...kf, time: localT };
+        });
+        if (kfChanged) {
+          nextKeyframes = sortLayerKeyframes(remapped);
+        }
+      }
+    }
+
+    const startChanged =
+      nextStartOffset !== null && Math.abs(nextStartOffset - eff.startOffset) >= 0.005;
+    if (!startChanged && nextDuration === null && nextKeyframes === null) {
       continue;
     }
 
@@ -2701,12 +3000,18 @@ export function applyMainTrackRippleSync(params: {
       if (!item.layerOverrides) item.layerOverrides = {};
       item.layerOverrides[layer.id] = {
         ...(item.layerOverrides[layer.id] ?? {}),
-        startOffset: nextStartOffset
+        ...(startChanged ? { startOffset: nextStartOffset! } : {}),
+        ...(nextDuration !== null ? { duration: nextDuration } : {}),
+        ...(nextKeyframes !== null ? { keyframes: nextKeyframes } : {})
       };
     } else {
-      layer.startOffset = nextStartOffset;
-      if (item.layerOverrides?.[layer.id]?.startOffset !== undefined) {
-        delete item.layerOverrides[layer.id].startOffset;
+      if (startChanged) layer.startOffset = nextStartOffset!;
+      if (nextDuration !== null) layer.duration = nextDuration;
+      if (nextKeyframes !== null) layer.keyframes = nextKeyframes;
+      if (item.layerOverrides?.[layer.id]) {
+        if (startChanged) delete item.layerOverrides[layer.id].startOffset;
+        if (nextDuration !== null) delete item.layerOverrides[layer.id].duration;
+        if (nextKeyframes !== null) delete item.layerOverrides[layer.id].keyframes;
         if (Object.keys(item.layerOverrides[layer.id]).length === 0) {
           delete item.layerOverrides[layer.id];
           if (Object.keys(item.layerOverrides).length === 0) {
@@ -2769,12 +3074,12 @@ export function applyMainTrackRippleSync(params: {
           nextCues.push(cue);
         }
       } else {
-        if (cue.start >= pivot - EPS) {
+        if (cue.start >= pivot - boundaryEps) {
           const ns = Math.max(0, Number((cue.start + delta).toFixed(3)));
           const ne = Math.max(ns + 0.1, Number((cue.end + delta).toFixed(3)));
           nextCues.push({ ...cue, start: ns, end: ne });
           result.shiftedCueCount += 1;
-        } else if (cue.end > pivot + EPS) {
+        } else if (cue.end > pivot + boundaryEps) {
           const ne = Math.max(cue.start + 0.1, Number((cue.end + delta).toFixed(3)));
           nextCues.push({ ...cue, end: ne });
           result.shiftedCueCount += 1;
@@ -2823,7 +3128,7 @@ export function applyMainTrackRippleSync(params: {
           nextMarkers.push(marker);
         }
       } else {
-        if (marker.time >= pivot - EPS) {
+        if (marker.time >= pivot - boundaryEps) {
           nextMarkers.push({
             ...marker,
             time: Math.max(0, Number((marker.time + delta).toFixed(3)))
@@ -2891,10 +3196,10 @@ export function upsertLayerKeyframe(
   const clean: EffectsLayerKeyframe = {
     id: point.id || makeID(),
     time: cleanTime,
-    x: Number(Math.max(0, Math.min(100, safeX)).toFixed(1)),
-    y: Number(Math.max(0, Math.min(100, safeY)).toFixed(1)),
+    x: Number(Math.max(-50, Math.min(150, safeX)).toFixed(2)),
+    y: Number(Math.max(-50, Math.min(150, safeY)).toFixed(2)),
     width: Number(Math.max(4, Math.min(100, safeW)).toFixed(1)),
-    height: Number(Math.max(3, Math.min(100, safeH)).toFixed(1)),
+    height: Number(Math.max(2, Math.min(100, safeH)).toFixed(1)),
     scale: Number(Math.max(0.25, Math.min(2.5, safeScale)).toFixed(2)),
     opacity: Number(Math.max(0.05, Math.min(1, safeOpacity)).toFixed(2))
   };
@@ -3104,11 +3409,23 @@ export interface LayerFFmpegMotionSpec {
   cxExpr: string;
   cyExpr: string;
   scaleRatioExpr: string;
+  scaleXRatioExpr: string;
+  scaleYRatioExpr: string;
   needsDynamicScale: boolean;
+  opacityRatioExpr: string;
+  needsDynamicOpacity: boolean;
   fadeInDur: number;
   fadeOutDur: number;
   baseScale: number;
   baseOpacity: number;
+}
+
+const MAX_FFMPEG_SCALE_RATIO = 3.5;
+const MIN_FFMPEG_SCALE_RATIO = 0.1;
+
+function clampScaleRatio(v: number): number {
+  if (!Number.isFinite(v)) return 1;
+  return Math.max(MIN_FFMPEG_SCALE_RATIO, Math.min(MAX_FFMPEG_SCALE_RATIO, v));
 }
 
 export function buildLayerFFmpegMotionSpec(
@@ -3133,6 +3450,8 @@ export function buildLayerFFmpegMotionSpec(
   const kfs = sortLayerKeyframes(layer.keyframes);
   const rawScale = Number(layer.scale);
   const baseScale = Math.max(0.25, Math.min(2.5, Number.isFinite(rawScale) && rawScale > 0 ? rawScale : 1));
+  const baseW = Math.max(1, Number.isFinite(Number(layer.width)) ? Number(layer.width) : 50);
+  const baseH = Math.max(1, Number.isFinite(Number(layer.height)) ? Number(layer.height) : 20);
   const rawOpacity = layer.opacity != null ? Number(layer.opacity) : 1;
   const baseOpacity = Math.max(0.05, Math.min(1, Number.isFinite(rawOpacity) ? rawOpacity : 1));
   const t0 = range.start;
@@ -3170,30 +3489,76 @@ export function buildLayerFFmpegMotionSpec(
     hasPositionMotion = true;
   }
 
-  // Scale ratio relative to baseScale
+  // Scale ratio relative to baseScale & base width/height, safely clamped against FFmpeg OOM (BUG-021)
   let scaleRatioExpr = '1';
+  let scaleXRatioExpr = '1';
+  let scaleYRatioExpr = '1';
   let needsDynamicScale = false;
   if (kfs.length >= 2) {
-    const ratios = kfs.map((k) => ({ t: t0 + k.time, v: k.scale / baseScale }));
-    const varies = ratios.some((r) => Math.abs(r.v - 1) > 0.015);
-    if (varies) {
-      scaleRatioExpr = buildPiecewiseLinearFFmpegExpr(ratios);
+    const ratios = kfs.map((k) => ({ t: t0 + k.time, v: clampScaleRatio(k.scale / baseScale) }));
+    const xRatios = kfs.map((k) => ({
+      t: t0 + k.time,
+      v: clampScaleRatio((k.scale / baseScale) * (k.width / baseW))
+    }));
+    const yRatios = kfs.map((k) => ({
+      t: t0 + k.time,
+      v: clampScaleRatio((k.scale / baseScale) * (k.height / baseH))
+    }));
+    const variesS = ratios.some((r) => Math.abs(r.v - 1) > 0.015);
+    const variesX = xRatios.some((r) => Math.abs(r.v - 1) > 0.015);
+    const variesY = yRatios.some((r) => Math.abs(r.v - 1) > 0.015);
+    if (variesS || variesX || variesY) {
+      scaleRatioExpr = variesS ? buildPiecewiseLinearFFmpegExpr(ratios) : '1';
+      scaleXRatioExpr = variesX ? buildPiecewiseLinearFFmpegExpr(xRatios) : scaleRatioExpr;
+      scaleYRatioExpr = variesY ? buildPiecewiseLinearFFmpegExpr(yRatios) : scaleRatioExpr;
       needsDynamicScale = true;
     }
   } else if (kfs.length === 1) {
-    const ratio = kfs[0].scale / baseScale;
-    if (Math.abs(ratio - 1) > 0.015) {
+    const ratio = clampScaleRatio(kfs[0].scale / baseScale);
+    const rx = clampScaleRatio(ratio * (kfs[0].width / baseW));
+    const ry = clampScaleRatio(ratio * (kfs[0].height / baseH));
+    if (Math.abs(ratio - 1) > 0.015 || Math.abs(rx - 1) > 0.015 || Math.abs(ry - 1) > 0.015) {
       scaleRatioExpr = ratio.toFixed(3);
+      scaleXRatioExpr = rx.toFixed(3);
+      scaleYRatioExpr = ry.toFixed(3);
       needsDynamicScale = true;
     }
   }
   if (enterDur > 0 && layer.enterAnim === 'pop') {
-    scaleRatioExpr = `(${scaleRatioExpr})*(0.45+0.55*(1-pow(1-clip((t-${t0.toFixed(3)})/${enterDur.toFixed(3)},0,1),3)))`;
+    const popFactor = `(0.45+0.55*(1-pow(1-clip((t-${t0.toFixed(3)})/${enterDur.toFixed(3)},0,1),3)))`;
+    scaleRatioExpr = `(${scaleRatioExpr})*${popFactor}`;
+    scaleXRatioExpr = `(${scaleXRatioExpr})*${popFactor}`;
+    scaleYRatioExpr = `(${scaleYRatioExpr})*${popFactor}`;
     needsDynamicScale = true;
   }
   if (exitDur > 0 && layer.exitAnim === 'pop') {
-    scaleRatioExpr = `(${scaleRatioExpr})*(0.45+0.55*(1-pow(1-clip((${t1.toFixed(3)}-t)/${exitDur.toFixed(3)},0,1),3)))`;
+    const popFactor = `(0.45+0.55*(1-pow(1-clip((${t1.toFixed(3)}-t)/${exitDur.toFixed(3)},0,1),3)))`;
+    scaleRatioExpr = `(${scaleRatioExpr})*${popFactor}`;
+    scaleXRatioExpr = `(${scaleXRatioExpr})*${popFactor}`;
+    scaleYRatioExpr = `(${scaleYRatioExpr})*${popFactor}`;
     needsDynamicScale = true;
+  }
+
+  // Keyframe opacity ratio expression (BUG-021)
+  let opacityRatioExpr = '1';
+  let needsDynamicOpacity = false;
+  if (kfs.length >= 2) {
+    const opRatios = kfs.map((k) => ({
+      t: t0 + k.time,
+      v: Math.max(0, Math.min(1, k.opacity)) / Math.max(0.05, baseOpacity)
+    }));
+    const variesOp = opRatios.some((r) => Math.abs(r.v - 1) > 0.015);
+    if (variesOp) {
+      // FFmpeg geq uses uppercase `T` for timestamp
+      opacityRatioExpr = buildPiecewiseLinearFFmpegExpr(opRatios).replace(/\bt\b/g, 'T');
+      needsDynamicOpacity = true;
+    }
+  } else if (kfs.length === 1) {
+    const opRatio = Math.max(0, Math.min(1, kfs[0].opacity)) / Math.max(0.05, baseOpacity);
+    if (Math.abs(opRatio - 1) > 0.015) {
+      opacityRatioExpr = opRatio.toFixed(3);
+      needsDynamicOpacity = true;
+    }
   }
 
   let fadeInDur = 0;
@@ -3207,11 +3572,15 @@ export function buildLayerFFmpegMotionSpec(
 
   return {
     animated,
-    needsTransform: hasPositionMotion || needsDynamicScale,
+    needsTransform: hasPositionMotion || needsDynamicScale || needsDynamicOpacity,
     cxExpr,
     cyExpr,
     scaleRatioExpr,
+    scaleXRatioExpr,
+    scaleYRatioExpr,
     needsDynamicScale,
+    opacityRatioExpr,
+    needsDynamicOpacity,
     fadeInDur,
     fadeOutDur,
     baseScale,
@@ -3589,7 +3958,7 @@ export function resolveLayerPixelRect(
   const rawX = Number.isFinite(layer.x) ? layer.x : 50;
   const rawY = Number.isFinite(layer.y) ? layer.y : 50;
   const w = Math.max(12, Math.round(((Math.max(4, Math.min(100, rawW)) / 100) * canvasW) * scale));
-  const h = Math.max(12, Math.round(((Math.max(3, Math.min(100, rawH)) / 100) * canvasH) * scale));
+  const h = Math.max(12, Math.round(((Math.max(2, Math.min(100, rawH)) / 100) * canvasH) * scale));
   const cx = (Math.max(-50, Math.min(150, rawX)) / 100) * canvasW;
   const cy = (Math.max(-50, Math.min(150, rawY)) / 100) * canvasH;
   return {
@@ -3597,6 +3966,49 @@ export function resolveLayerPixelRect(
     y: Math.round(cy - h / 2),
     width: w,
     height: h
+  };
+}
+
+export function resolveLayerContentPixelRect(
+  layer: Pick<
+    EffectsLayer,
+    'kind' | 'x' | 'y' | 'width' | 'height' | 'scale' | 'mediaKind' | 'mediaWidth' | 'mediaHeight'
+  >,
+  canvasW: number,
+  canvasH: number,
+  overrideMediaSize?: { width: number; height: number } | null
+): { x: number; y: number; width: number; height: number } {
+  const rect = resolveLayerPixelRect(layer, canvasW, canvasH);
+  if (layer.kind !== 'media') return rect;
+
+  const mw =
+    overrideMediaSize && overrideMediaSize.width > 0
+      ? overrideMediaSize.width
+      : Number(layer.mediaWidth) > 0
+        ? Number(layer.mediaWidth)
+        : 0;
+  const mh =
+    overrideMediaSize && overrideMediaSize.height > 0
+      ? overrideMediaSize.height
+      : Number(layer.mediaHeight) > 0
+        ? Number(layer.mediaHeight)
+        : 0;
+  if (mw <= 0 || mh <= 0) return rect;
+
+  const mRatio = mw / mh;
+  const rRatio = rect.width / Math.max(1, rect.height);
+  const drawW = mRatio > rRatio ? rect.width : rect.height * mRatio;
+  const drawH = mRatio > rRatio ? rect.width / mRatio : rect.height;
+  const rawX = Number.isFinite(layer.x) ? layer.x : 50;
+  const rawY = Number.isFinite(layer.y) ? layer.y : 50;
+  const cx = (Math.max(-50, Math.min(150, rawX)) / 100) * canvasW;
+  const cy = (Math.max(-50, Math.min(150, rawY)) / 100) * canvasH;
+
+  return {
+    x: cx - drawW / 2,
+    y: cy - drawH / 2,
+    width: drawW,
+    height: drawH
   };
 }
 
@@ -3674,6 +4086,56 @@ function drawRoundedRectPath(
   ctx.closePath();
 }
 
+const MAX_RENDER_TEXT_GRAPHEMES = 2000;
+const GRAPHEME_SEGMENTER =
+  typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
+    ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+    : null;
+
+/** Grapheme-cluster safe splitter so ZWJ emojis (👨‍👩‍👧‍👦) and flags (🇺🇸) are never torn apart (BUG-003). */
+export function splitGraphemes(text: string, maxClusters = 0): string[] {
+  if (!text) return [];
+  if (GRAPHEME_SEGMENTER) {
+    const out: string[] = [];
+    for (const seg of GRAPHEME_SEGMENTER.segment(text)) {
+      out.push(seg.segment);
+      if (maxClusters > 0 && out.length >= maxClusters) break;
+    }
+    return out;
+  }
+  const arr = Array.from(text);
+  return maxClusters > 0 && arr.length > maxClusters ? arr.slice(0, maxClusters) : arr;
+}
+
+/** O(log N) binary-search grapheme truncation with ellipsis (replaces O(N^2) while-slice loop - BUG-003). */
+function truncateTextToFitWidth(
+  ctx: EffectsV2Canvas2DLike,
+  rawText: string,
+  maxWidth: number
+): string {
+  const clusters = splitGraphemes(rawText, 240);
+  const full = clusters.join('');
+  if (clusters.length <= 1 || ctx.measureText(full).width <= maxWidth) {
+    return full;
+  }
+  const ellipsisW = ctx.measureText('…').width;
+  const targetW = Math.max(8, maxWidth - ellipsisW);
+  let lo = 1;
+  let hi = clusters.length - 1;
+  let best = 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const candidate = clusters.slice(0, mid).join('');
+    if (ctx.measureText(candidate).width <= targetW) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return `${clusters.slice(0, best).join('')}…`;
+}
+
 function measureTextWidthWithSpacing(
   ctx: EffectsV2Canvas2DLike,
   text: string,
@@ -3683,39 +4145,52 @@ function measureTextWidthWithSpacing(
   if (Math.abs(letterSpacingPx) < 0.05) {
     return ctx.measureText(text).width;
   }
-  const chars = Array.from(text);
+  const clusters = splitGraphemes(text, MAX_RENDER_TEXT_GRAPHEMES);
   let width = 0;
-  for (let i = 0; i < chars.length; i++) {
-    width += ctx.measureText(chars[i]).width;
-    if (i < chars.length - 1) width += letterSpacingPx;
+  for (let i = 0; i < clusters.length; i++) {
+    width += ctx.measureText(clusters[i]).width;
+    if (i < clusters.length - 1) width += letterSpacingPx;
   }
   return Math.max(0, width);
 }
 
+/** O(N) grapheme-safe line wrapper with incremental running width (eliminates O(N^2) UI freeze on 100k text - BUG-003). */
 function wrapTextLines(
   ctx: EffectsV2Canvas2DLike,
   text: string,
   maxWidth: number,
   letterSpacingPx = 0
 ): string[] {
-  const paragraphs = text.split('\n');
+  const capped = splitGraphemes(text, MAX_RENDER_TEXT_GRAPHEMES).join('');
+  const paragraphs = capped.split('\n');
   const lines: string[] = [];
+  const hasSpacing = Math.abs(letterSpacingPx) >= 0.05;
+  const MAX_LINES = 48;
+
   for (const para of paragraphs) {
+    if (lines.length >= MAX_LINES) break;
     if (!para) {
       lines.push('');
       continue;
     }
+    const clusters = splitGraphemes(para);
     let current = '';
-    for (const ch of Array.from(para)) {
-      const next = current + ch;
-      if (measureTextWidthWithSpacing(ctx, next, letterSpacingPx) > maxWidth && current.length > 0) {
+    let currentWidth = 0;
+    for (let i = 0; i < clusters.length; i += 1) {
+      const ch = clusters[i];
+      const chWidth = ctx.measureText(ch).width;
+      const nextWidth = current.length === 0 ? chWidth : currentWidth + (hasSpacing ? letterSpacingPx : 0) + chWidth;
+      if (nextWidth > maxWidth && current.length > 0) {
         lines.push(current);
+        if (lines.length >= MAX_LINES) break;
         current = ch;
+        currentWidth = chWidth;
       } else {
-        current = next;
+        current += ch;
+        currentWidth = nextWidth;
       }
     }
-    if (current) lines.push(current);
+    if (current && lines.length < MAX_LINES) lines.push(current);
   }
   return lines.length > 0 ? lines : [''];
 }
@@ -3737,14 +4212,14 @@ function renderLineWithSpacing(
     else ctx.fillText(line, anchorX, y);
     return;
   }
-  const chars = Array.from(line);
+  const clusters = splitGraphemes(line, MAX_RENDER_TEXT_GRAPHEMES);
   const totalW = measureTextWidthWithSpacing(ctx, line, letterSpacingPx);
   let cursorX =
     align === 'center' ? anchorX - totalW / 2 : align === 'right' ? anchorX - totalW : anchorX;
   const prevAlign = ctx.textAlign;
   ctx.textAlign = 'left';
-  for (let i = 0; i < chars.length; i++) {
-    const ch = chars[i];
+  for (let i = 0; i < clusters.length; i++) {
+    const ch = clusters[i];
     if (mode === 'stroke') ctx.strokeText!(ch, cursorX, y);
     else ctx.fillText(ch, cursorX, y);
     cursorX += ctx.measureText(ch).width + letterSpacingPx;
@@ -3908,16 +4383,24 @@ export function drawDynamicBannerOnCanvas(
   const subFontSize = Math.max(10, Math.round(h * 0.19));
   const amountFontSize = Math.max(13, Math.round(h * 0.27));
 
-  // Top row: App Name + Amount
+  // Top row: App Name + Amount (shrink & clamp extreme amount text so it never overflows left edge - BUG-003)
   const topY = y + Math.round(h * 0.34);
   ctx.textBaseline = 'middle';
 
-  // Measure Amount on right first so long App Name never overlaps Amount
-  const amountText = layer.bannerAmountText || '+$50.00';
+  const rowTotalW = Math.max(60, textRight - textLeft);
+  const maxAmountW = Math.max(48, Math.round(rowTotalW * 0.52));
+  const rawAmountText = splitGraphemes(layer.bannerAmountText || '+$50.00', 48).join('');
   ctx.textAlign = 'right';
   ctx.fillStyle = accent;
-  ctx.font = `800 ${amountFontSize}px -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif`;
-  const amountWidth = ctx.measureText(amountText).width + 10;
+  let effAmountFontSize = amountFontSize;
+  ctx.font = `800 ${effAmountFontSize}px -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif`;
+  const rawAmountW = ctx.measureText(rawAmountText).width;
+  if (rawAmountW > maxAmountW && rawAmountW > 0) {
+    effAmountFontSize = Math.max(10, Math.floor((effAmountFontSize * maxAmountW) / rawAmountW));
+    ctx.font = `800 ${effAmountFontSize}px -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif`;
+  }
+  const amountText = truncateTextToFitWidth(ctx, rawAmountText, maxAmountW);
+  const amountWidth = Math.min(maxAmountW, ctx.measureText(amountText).width) + 10;
   ctx.fillText(amountText, textRight, topY);
 
   ctx.textAlign = 'left';
@@ -3925,11 +4408,7 @@ export function drawDynamicBannerOnCanvas(
   ctx.font = `700 ${titleFontSize}px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif`;
   const rawTitle = layer.bannerAppName || '银行到账通知';
   const maxTitleW = Math.max(36, textRight - textLeft - amountWidth);
-  let title = rawTitle;
-  while (title.length > 2 && ctx.measureText(title + '…').width > maxTitleW) {
-    title = title.slice(0, -1);
-  }
-  if (title !== rawTitle) title += '…';
+  const title = truncateTextToFitWidth(ctx, rawTitle, maxTitleW);
   ctx.fillText(title, textLeft, topY);
 
   // Bottom row: Subtitle + time label
@@ -3937,14 +4416,11 @@ export function drawDynamicBannerOnCanvas(
   ctx.textAlign = 'left';
   ctx.fillStyle = 'rgba(226, 232, 240, 0.85)';
   ctx.font = `500 ${subFontSize}px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif`;
-  const timeText = layer.bannerTimeLabel || '刚刚';
-  const timeWidth = ctx.measureText(timeText).width + 12;
+  const maxTimeW = Math.max(36, Math.round(rowTotalW * 0.35));
+  const timeText = truncateTextToFitWidth(ctx, layer.bannerTimeLabel || '刚刚', maxTimeW);
+  const timeWidth = Math.min(maxTimeW, ctx.measureText(timeText).width) + 12;
   const maxSubW = Math.max(40, textRight - textLeft - timeWidth);
-  let sub = layer.bannerSubText || '您已收到一笔奖励转账';
-  while (sub.length > 2 && ctx.measureText(sub + '…').width > maxSubW) {
-    sub = sub.slice(0, -1);
-  }
-  if (sub !== (layer.bannerSubText || '您已收到一笔奖励转账')) sub += '…';
+  const sub = truncateTextToFitWidth(ctx, layer.bannerSubText || '您已收到一笔奖励转账', maxSubW);
   ctx.fillText(sub, textLeft, botY);
 
   ctx.textAlign = 'right';
@@ -4378,26 +4854,27 @@ export function splitSubtitleCueAt(
   const t = Number(splitTime.toFixed(3));
   const ratio = (t - cue.start) / Math.max(0.05, cue.end - cue.start);
 
+  // Grapheme-safe subtitle splitting so Emoji & surrogate pairs are never severed (BUG-003)
   const splitStringSmart = (raw: string): [string, string] => {
     const clean = raw.trim();
-    if (clean.length <= 2) return [clean, clean];
-    const targetIdx = Math.max(1, Math.min(clean.length - 1, Math.round(clean.length * ratio)));
-    // Look for punctuation / space near targetIdx
+    const clusters = splitGraphemes(clean);
+    if (clusters.length <= 2) return [clean, clean];
+    const targetIdx = Math.max(1, Math.min(clusters.length - 1, Math.round(clusters.length * ratio)));
     let best = -1;
     let bestDist = Infinity;
-    for (let i = 1; i < clean.length - 1; i++) {
-      const ch = clean[i];
-      if (/[，。！？、；：,.!?;:\s]/.test(ch)) {
+    for (let i = 1; i < clusters.length - 1; i++) {
+      const ch = clusters[i];
+      if (/^[，。！？、；：,.!?;:\s]$/.test(ch)) {
         const d = Math.abs(i - targetIdx);
-        if (d < bestDist && d <= Math.max(4, Math.floor(clean.length * 0.3))) {
+        if (d < bestDist && d <= Math.max(4, Math.floor(clusters.length * 0.3))) {
           bestDist = d;
           best = i;
         }
       }
     }
     const cut = best >= 0 ? best + 1 : targetIdx;
-    const leftText = clean.slice(0, cut).trim();
-    const rightText = clean.slice(cut).trim();
+    const leftText = clusters.slice(0, cut).join('').trim();
+    const rightText = clusters.slice(cut).join('').trim();
     if (!leftText || !rightText) return [clean, clean];
     return [leftText, rightText];
   };
@@ -4499,22 +4976,76 @@ export function resolveCueDisplayLines(
   return { primary: orig, secondary: '' };
 }
 
+interface SubtitleCueIndex {
+  sorted: SubtitleCue[];
+  maxDuration: number;
+}
+
+const subtitleCueIndexCache = new WeakMap<ReadonlyArray<SubtitleCue>, SubtitleCueIndex>();
+
+function getSubtitleCueIndex(cues: ReadonlyArray<SubtitleCue>): SubtitleCueIndex {
+  const cached = subtitleCueIndexCache.get(cues);
+  if (cached) return cached;
+  let maxDuration = 0;
+  const enabledCues: SubtitleCue[] = [];
+  for (let i = 0; i < cues.length; i += 1) {
+    const c = cues[i];
+    if (!c.enabled) continue;
+    enabledCues.push(c);
+    const dur = c.end - c.start;
+    if (dur > maxDuration) maxDuration = dur;
+  }
+  // JS Array.prototype.sort is stable (ES2019+), preserving original order for equal start times
+  enabledCues.sort((a, b) => a.start - b.start);
+  const entry: SubtitleCueIndex = { sorted: enabledCues, maxDuration: Math.max(0, maxDuration) };
+  subtitleCueIndexCache.set(cues, entry);
+  return entry;
+}
+
 export function getActiveSubtitleCueAtTime(
   cues: ReadonlyArray<SubtitleCue> | null | undefined,
   config: EffectsSubtitleConfig | null | undefined,
   t: number
 ): SubtitleCue | null {
   if (!config?.enabled || !cues || cues.length === 0) return null;
-  let matched: SubtitleCue | null = null;
-  for (const cue of cues) {
-    if (!cue.enabled) continue;
-    if (t >= cue.start - 0.001 && t <= cue.end + 0.001) {
-      if (!matched || cue.start >= matched.start) {
-        matched = cue;
+  if (cues.length <= 24) {
+    let matched: SubtitleCue | null = null;
+    for (const cue of cues) {
+      if (!cue.enabled) continue;
+      if (t >= cue.start - 0.001 && t <= cue.end + 0.001) {
+        if (!matched || cue.start >= matched.start) {
+          matched = cue;
+        }
       }
     }
+    return matched;
   }
-  return matched;
+  // O(log N) binary search for large subtitle tracks (e.g. 1,000+ cues - BUG-049)
+  const { sorted, maxDuration } = getSubtitleCueIndex(cues);
+  if (sorted.length === 0) return null;
+  let lo = 0;
+  let hi = sorted.length - 1;
+  let rightMost = -1;
+  const limit = t + 0.001;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (sorted[mid].start <= limit) {
+      rightMost = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (rightMost < 0) return null;
+  const minPossibleStart = t - maxDuration - 0.002;
+  for (let i = rightMost; i >= 0; i -= 1) {
+    const cue = sorted[i];
+    if (cue.start < minPossibleStart) break;
+    if (t >= cue.start - 0.001 && t <= cue.end + 0.001) {
+      return cue;
+    }
+  }
+  return null;
 }
 
 /**
@@ -4654,33 +5185,122 @@ export function parseSRTTimestamp(raw: string): number | null {
   return Number((h * 3600 + min * 60 + sec + ms / 1000).toFixed(3));
 }
 
+/**
+ * Auto-decodes raw text bytes supporting UTF-16 LE/BE (BOM or NUL-pattern sniff),
+ * UTF-8 (with or without BOM), and legacy Chinese GBK/GB18030 SRT files (BUG-011).
+ */
+export function decodeSubtitleBufferAuto(bytes: Uint8Array): string {
+  if (!bytes || bytes.length === 0) return '';
+  // 1. UTF-8 BOM (EF BB BF)
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    return new TextDecoder('utf-8').decode(bytes.subarray(3));
+  }
+  // 2. UTF-16 LE BOM (FF FE)
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    return new TextDecoder('utf-16le').decode(bytes.subarray(2));
+  }
+  // 3. UTF-16 BE BOM (FE FF)
+  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    return new TextDecoder('utf-16be').decode(bytes.subarray(2));
+  }
+  // 4. BOM-less UTF-16 heuristic (many alternating NUL bytes in first 256 bytes)
+  const sampleLen = Math.min(bytes.length, 256);
+  let evenZero = 0;
+  let oddZero = 0;
+  for (let i = 0; i < sampleLen; i += 1) {
+    if (bytes[i] === 0) {
+      if (i % 2 === 0) evenZero += 1;
+      else oddZero += 1;
+    }
+  }
+  if (oddZero > sampleLen * 0.2 && evenZero < oddZero * 0.25) {
+    try {
+      return new TextDecoder('utf-16le').decode(bytes);
+    } catch {
+      // fall through
+    }
+  }
+  if (evenZero > sampleLen * 0.2 && oddZero < evenZero * 0.25) {
+    try {
+      return new TextDecoder('utf-16be').decode(bytes);
+    } catch {
+      // fall through
+    }
+  }
+  // 5. Strict UTF-8 validation; if invalid byte sequences appear, fall back to GB18030/GBK
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    for (const enc of ['gb18030', 'gbk']) {
+      try {
+        return new TextDecoder(enc).decode(bytes);
+      } catch {
+        // try next encoding
+      }
+    }
+    return new TextDecoder('utf-8').decode(bytes);
+  }
+}
+
+function tryParseSRTTimeLine(line: string): { start: number; end: number } | null {
+  if (!line.includes('-->')) return null;
+  const timeParts = line.split('-->');
+  if (timeParts.length < 2) return null;
+  const start = parseSRTTimestamp(timeParts[0]);
+  const end = parseSRTTimestamp(timeParts[1].trim().split(/\s+/)[0]);
+  if (start == null || end == null || !(end > start + 0.04)) return null;
+  return { start, end };
+}
+
 export function parseSRTToSubtitleCues(
   srtText: string,
   workMode: SubtitleWorkMode = 'addAll',
   options?: { splitSecondLineAsTranslation?: boolean }
 ): SubtitleCue[] {
   const clean = srtText.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
-  const blocks = clean.split(/\n[ \t]*\n+/);
+  const rawLines = clean.split('\n');
   const cues: SubtitleCue[] = [];
 
-  for (const block of blocks) {
-    const lines = block
-      .split('\n')
-      .map((l) => l.trimEnd())
-      .filter((l) => l.trim().length > 0);
-    if (lines.length < 2) continue;
+  // Line-oriented tolerant SRT parser: detects every timestamp line even when blank separators are omitted (BUG-011)
+  interface PendingCue {
+    start: number;
+    end: number;
+    lines: string[];
+  }
+  const pending: PendingCue[] = [];
+  let current: PendingCue | null = null;
 
-    let timeLineIdx = lines.findIndex((l) => l.includes('-->'));
-    if (timeLineIdx < 0) continue;
+  for (let i = 0; i < rawLines.length; i += 1) {
+    const trimmed = rawLines[i].trim();
+    if (!trimmed) {
+      if (current) {
+        pending.push(current);
+        current = null;
+      }
+      continue;
+    }
+    const parsedTime = tryParseSRTTimeLine(trimmed);
+    if (parsedTime) {
+      // If a previous cue was still open (no blank line between entries), strip trailing numeric index line from it
+      if (current) {
+        if (current.lines.length > 0 && /^\d{1,6}$/.test(current.lines[current.lines.length - 1])) {
+          current.lines.pop();
+        }
+        pending.push(current);
+      }
+      current = { start: parsedTime.start, end: parsedTime.end, lines: [] };
+      continue;
+    }
+    if (current) {
+      current.lines.push(trimmed);
+    }
+  }
+  if (current) {
+    pending.push(current);
+  }
 
-    const timeParts = lines[timeLineIdx].split('-->');
-    if (timeParts.length < 2) continue;
-    const start = parseSRTTimestamp(timeParts[0]);
-    const end = parseSRTTimestamp(timeParts[1].trim().split(/\s+/)[0]);
-    if (start == null || end == null || !(end > start + 0.04)) continue;
-
-    const textLines = lines
-      .slice(timeLineIdx + 1)
+  for (const item of pending) {
+    const textLines = item.lines
       .map((l) =>
         l
           .replace(/<\/?(?:[a-z][a-z0-9]*)(?:\s[^>]*)?>/gi, '')
@@ -4699,8 +5319,8 @@ export function parseSRTToSubtitleCues(
 
     cues.push({
       id: makeID(),
-      start,
-      end,
+      start: item.start,
+      end: item.end,
       text: primaryText,
       translation,
       originalText: primaryText,

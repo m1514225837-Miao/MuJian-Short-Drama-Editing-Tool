@@ -1,4 +1,6 @@
 import type {
+  AnalysisCostEstimate,
+  AnalysisVisionDetail,
   BailianRegion,
   CacheCategoryKey,
   CacheCleanupResult,
@@ -8,6 +10,7 @@ import type {
   CutStyle,
   DedupProfile,
   DisplaySettings,
+  DramaFocusStyle,
   EffectsAnchorPreset,
   EffectsEvent,
   EffectsEventKind,
@@ -31,6 +34,7 @@ import type {
   EffectsWalletBadgeStyle,
   ExportRecord,
   ExportResolution,
+  ExportReviewStatus,
   ImportConflictSession,
   JobProgressEvent,
   LocalMediaFile,
@@ -122,7 +126,18 @@ export interface DramaCutAPI {
   ) => Promise<StudioStateSnapshot>;
   deleteProject: (id: string) => Promise<StudioStateSnapshot>;
   retryProject: (id: string) => Promise<StudioStateSnapshot>;
+  updateProjectMeta: (
+    projectID: string,
+    patch: { pinned?: boolean; archived?: boolean }
+  ) => Promise<StudioStateSnapshot>;
   removeExportRecord: (projectID: string, exportID: string) => Promise<StudioStateSnapshot>;
+  removeExportRecords: (projectID: string, exportIDs: string[]) => Promise<StudioStateSnapshot>;
+  setExportRecordsReviewStatus: (
+    projectID: string,
+    exportIDs: string[],
+    reviewStatus: ExportReviewStatus
+  ) => Promise<StudioStateSnapshot>;
+  cleanMissingExportRecords: (projectID: string) => Promise<StudioStateSnapshot>;
 
   // Montage Workbench
   addSources: (paths: string[]) => Promise<StudioStateSnapshot>;
@@ -145,6 +160,8 @@ export interface DramaCutAPI {
         | 'budget'
         | 'focusStyle'
         | 'customFocusPrompt'
+        | 'storyContext'
+        | 'analysisVisionDetail'
         | 'translationTarget'
         | 'showTranslation'
         | 'preferredCutStyle'
@@ -170,7 +187,29 @@ export interface DramaCutAPI {
   redoTimeline: () => Promise<StudioStateSnapshot>;
 
   // AI Tasks & Queue
-  estimateAnalysis: (sourceIDs: string[], includeAnalyzed: boolean, keepTranscript: boolean) => Promise<{ voice: number; vision: number }>;
+  estimateAnalysis: (
+    sourceIDs: string[],
+    includeAnalyzed: boolean,
+    keepTranscript: boolean,
+    options?: {
+      visionDetail?: AnalysisVisionDetail;
+      focusStyle?: DramaFocusStyle;
+      customFocusPrompt?: string;
+      storyContext?: string;
+    }
+  ) => Promise<AnalysisCostEstimate>;
+  saveAnalysisPromptPreset: (preset: {
+    name: string;
+    focusStyle: DramaFocusStyle;
+    storyContext?: string;
+    customFocusPrompt: string;
+  }) => Promise<StudioStateSnapshot>;
+  deleteAnalysisPromptPreset: (presetID: string) => Promise<StudioStateSnapshot>;
+  polishAnalysisFocusPrompt: (params: {
+    focusStyle: DramaFocusStyle;
+    draft: string;
+    storyContext?: string;
+  }) => Promise<{ polished: string; usedAI: boolean; cost: number }>;
   enqueueAnalyze: (params: {
     checkedIDs: string[];
     includeAnalyzed: boolean;
@@ -189,6 +228,12 @@ export interface DramaCutAPI {
   ) => Promise<StudioStateSnapshot>;
   sendMontageToEffects: () => Promise<StudioStateSnapshot>;
   sendExportRecordToEffects: (record: ExportRecord, projectID: string) => Promise<StudioStateSnapshot>;
+  sendExportRecordsToEffects: (records: ExportRecord[], projectID: string) => Promise<StudioStateSnapshot>;
+  sendExportRecordsToStitch: (
+    records: ExportRecord[],
+    projectID: string,
+    slotID?: string | null
+  ) => Promise<StudioStateSnapshot>;
 
   // Stitch Workbench
   applyStitchTemplate: (
@@ -267,6 +312,7 @@ export interface DramaCutAPI {
     note: string
   ) => Promise<StudioStateSnapshot>;
   insertSharedPoolItemToSlot: (presetID: string, slotID: string) => Promise<StudioStateSnapshot>;
+  insertSharedPoolItemsToSlot: (presetIDs: string[], slotID: string) => Promise<StudioStateSnapshot>;
   removeSharedPoolItem: (presetID: string) => Promise<StudioStateSnapshot>;
   enqueueStitchBatchExport: (
     customParentDir?: string | null,
@@ -366,6 +412,15 @@ export interface DramaCutAPI {
   reorderEffectsLayerZ: (
     layerID: string,
     direction: 'up' | 'down'
+  ) => Promise<StudioStateSnapshot>;
+  moveEffectsLayersToTrackSlot: (
+    layerIDs: string[],
+    insertIndex: number,
+    options?: {
+      timingUpdates?: Array<{ layerID: string; patch: EffectsLayerOverride }>;
+      videoItemID?: string | null;
+      moveWholeTrack?: boolean;
+    }
   ) => Promise<StudioStateSnapshot>;
   pasteEffectsLayer: (
     sourceLayer: EffectsLayer,
@@ -618,12 +673,21 @@ export interface DramaCutAPI {
   removeWhisperModel: (model: WhisperModel) => Promise<StudioStateSnapshot>;
   clearIssue: () => Promise<StudioStateSnapshot>;
   setStatusMessage: (msg: string) => Promise<StudioStateSnapshot>;
+  openStorageFolder?: () => Promise<void>;
+  resetCorruptLibrary?: () => Promise<StudioStateSnapshot>;
 
   // Events & Dropped File Utility
+  initialTheme?: 'dark' | 'light';
+  execNativeEditCommand?: (cmd: 'undo' | 'redo') => void;
+  updateEffectsPoolAssetMeta?: (
+    assetKey: string,
+    patch: { tags?: string[]; verified?: boolean }
+  ) => Promise<StudioStateSnapshot>;
   getPathForDroppedFile: (file: File) => string;
   onStateUpdated: (listener: (state: StudioStateSnapshot) => void) => () => void;
   onJobProgress: (listener: (progress: JobProgressEvent) => void) => () => void;
   onMenuCommand: (listener: (command: 'open-settings' | 'undo' | 'redo') => void) => () => void;
+  onNativeThemeUpdated?: (listener: (systemIsDark: boolean) => void) => () => void;
   onRenderEffectsLayerPNGRequest: (
     listener: (req: {
       requestId: string;
@@ -640,9 +704,12 @@ export interface DramaCutAPI {
       height: number;
       cue: SubtitleCue;
       config: EffectsSubtitleConfig;
+      cropBand?: { y: number; height: number };
     }) => void
   ) => () => void;
   sendRenderedEffectsSubtitlePNG: (requestId: string, pngBytes: Uint8Array | null) => void;
+  onCancelOffscreenRender?: (listener: (requestId: string) => void) => () => void;
+  sendOffscreenRenderHeartbeat?: (requestId: string) => void;
   reportRendererError: (payload: {
     source: string;
     message: string;

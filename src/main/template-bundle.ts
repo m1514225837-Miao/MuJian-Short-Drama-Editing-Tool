@@ -21,8 +21,10 @@ import {
   normalizeEffectsPoolMeta,
   resolveAssetTags
 } from '../shared/effects-v2';
+import { renameFileWithRetrySync } from './disk-and-secrets';
 import {
   ensureFontsFolder,
+  isSupportedFontExtension,
   renameEffectsFontAlias,
   scanEffectsFonts
 } from './effects-fonts';
@@ -35,10 +37,27 @@ import {
 } from './media-library-fs';
 import {
   createZipBuffer,
+  normalizeZipEntryName,
   readZipEntries,
   readZipEntryByName,
   type ZipInputEntry
 } from './zip-archive';
+import {
+  isPlainObject,
+  isSensitiveAppMetadataFile,
+  isSymlinkPath,
+  isUncPath,
+  parseJsonStripBom,
+  sanitizeLayerIdForFilename,
+  validateAudioBufferMagic,
+  validateFontBufferMagic,
+  validateImageBufferMagic,
+  validateVideoBufferMagic
+} from './security-utils';
+
+const MAX_TEMPLATE_BUNDLE_FILE_BYTES = 1024 * 1024 * 1024; // 1 GB max archive size
+const MAX_TEMPLATE_MANIFEST_BYTES = 16 * 1024 * 1024; // 16 MB max manifest.json size
+const MAX_TEMPLATE_IMPORT_TOTAL_BYTES = 1024 * 1024 * 1024; // 1 GB max extracted total
 
 const BUNDLE_MANIFEST_FILENAME = 'manifest.json';
 const BUNDLE_ASSET_PREFIX = 'bundle://';
@@ -50,7 +69,18 @@ function sha256Buffer(buf: Buffer): string {
 }
 
 function sha256File(filePath: string): string {
-  return sha256Buffer(fs.readFileSync(filePath));
+  const hash = crypto.createHash('sha256');
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const chunk = Buffer.allocUnsafe(64 * 1024);
+    let bytesRead = 0;
+    while ((bytesRead = fs.readSync(fd, chunk, 0, chunk.length, null)) > 0) {
+      hash.update(bytesRead === chunk.length ? chunk : chunk.subarray(0, bytesRead));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return hash.digest('hex');
 }
 
 function safeRealpath(target: string): string {
@@ -73,12 +103,13 @@ const WINDOWS_RESERVED_STEM_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
  */
 export function sanitizePortableFileName(rawName: string, fallback = 'asset'): string {
   const base = path.basename(rawName || '').replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').trim();
-  const collapsed = base.replace(/\.+$/, '').trim();
+  const collapsed = base.replace(/^\.+/, '').replace(/\.+$/, '').trim();
   if (!collapsed || collapsed === '.' || collapsed === '..') {
     return fallback;
   }
   const ext = path.extname(collapsed);
   let stem = ext ? collapsed.slice(0, -ext.length) : collapsed;
+  stem = stem.replace(/^\.+/, '').trim();
   if (!stem) {
     stem = fallback;
   }
@@ -112,7 +143,7 @@ function writeBufferAtomicSync(destPath: string, data: Buffer): void {
   const tmpPath = `${destPath}.${crypto.randomUUID()}.tmp`;
   fs.writeFileSync(tmpPath, data);
   try {
-    fs.renameSync(tmpPath, destPath);
+    renameFileWithRetrySync(tmpPath, destPath);
   } catch (err) {
     try {
       if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
@@ -137,9 +168,21 @@ export function exportTemplateBundle(params: {
   library: Library;
   mediaLibraryRoot: string;
   options: TemplateBundleExportOptions;
+  /** Optional access-control predicate to restrict which local asset paths may be bundled (BUG-062). */
+  isAllowedAssetPath?: (filePath: string) => boolean;
 }): TemplateBundleExportResult {
-  const { library, mediaLibraryRoot, options } = params;
-  const destPath = path.resolve(options.destinationPath);
+  const { library, mediaLibraryRoot, options, isAllowedAssetPath } = params;
+  const rawDest = String(options.destinationPath ?? '').trim();
+  if (!rawDest || rawDest.includes('\0') || isUncPath(rawDest)) {
+    throw new Error('模板包导出路径无效或不受支持。');
+  }
+  const destPath = path.resolve(rawDest);
+  if (!/\.zip$/i.test(destPath)) {
+    throw new Error('模板包导出路径必须以 .dramacut-tpl.zip 或 .zip 结尾。');
+  }
+  if (isSymlinkPath(destPath) || isSensitiveAppMetadataFile(destPath)) {
+    throw new Error('出于安全限制，不允许覆写符号链接或应用内部数据文件。');
+  }
 
   const allEffects = library.sharedEffectsTemplates ?? [];
   const allStitch = library.sharedStitchTemplates ?? [];
@@ -200,30 +243,41 @@ export function exportTemplateBundle(params: {
   const bundleLocalAsset = (rawPath?: string | null): string | undefined => {
     const trimmed = (rawPath ?? '').trim();
     if (!trimmed) return undefined;
-    if (!fs.existsSync(trimmed)) {
+    if (trimmed.includes('\0') || isUncPath(trimmed) || !fs.existsSync(trimmed)) {
       missingAssetPaths.add(trimmed);
-      return trimmed;
+      return '';
     }
     let stat: fs.Stats;
     try {
       stat = fs.statSync(trimmed);
       if (!stat.isFile()) {
         missingAssetPaths.add(trimmed);
-        return trimmed;
+        return '';
       }
     } catch {
       missingAssetPaths.add(trimmed);
-      return trimmed;
+      return '';
     }
 
     const stdPath = safeRealpath(trimmed);
+    const detectedKind = assetKindFromPath(stdPath);
+    // Reject non-media, sensitive app metadata, or unauthorized paths (BUG-062)
+    if (
+      isSensitiveAppMetadataFile(stdPath) ||
+      !detectedKind ||
+      detectedKind === 'font' ||
+      (isAllowedAssetPath && !isAllowedAssetPath(stdPath))
+    ) {
+      missingAssetPaths.add(trimmed);
+      return '';
+    }
     const data = fs.readFileSync(stdPath);
     const sha256 = sha256Buffer(data);
 
     let entry = assetBySha.get(sha256);
     if (!entry) {
       const fileName = path.basename(stdPath);
-      const kind = assetKindFromPath(stdPath) ?? 'video';
+      const kind = detectedKind;
       let relFolderHint = '';
       let tags: string[] | undefined;
       let verified = false;
@@ -391,15 +445,91 @@ function parseManifestBuffer(buf: Buffer | null): TemplateBundleManifest {
   if (!buf) {
     throw new Error('该压缩包缺少 manifest.json，不是有效的幕剪团队模板包。');
   }
+  if (buf.length > MAX_TEMPLATE_MANIFEST_BYTES) {
+    throw new Error('模板包 manifest.json 体积超出安全上限，已拒绝解析。');
+  }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(buf.toString('utf8'));
+    parsed = parseJsonStripBom(buf.toString('utf8'));
   } catch {
     throw new Error('模板包 manifest.json 解析失败（文件可能已损坏）。');
   }
   const m = parsed as Partial<TemplateBundleManifest>;
-  if (!m || typeof m !== 'object' || m.schemaVersion !== 1 || m.appName !== 'DramaCut Studio') {
+  if (!isPlainObject(m) || m.schemaVersion !== 1 || m.appName !== 'DramaCut Studio') {
     throw new Error('不支持的模板包格式或版本（仅支持幕剪 Studio schemaVersion=1 模板包）。');
+  }
+  const effectsTemplates = Array.isArray(m.effectsTemplates) ? m.effectsTemplates : [];
+  for (const tpl of effectsTemplates) {
+    if (!isPlainObject(tpl) || !Array.isArray(tpl.layers)) {
+      throw new Error('模板包 manifest.json 中的特效模板结构损坏（缺少 layers 数组）。');
+    }
+    if (typeof tpl.name !== 'string' || !tpl.name.trim()) {
+      throw new Error('模板包 manifest.json 中的特效模板名称无效。');
+    }
+    if (
+      tpl.subtitleConfig !== undefined &&
+      tpl.subtitleConfig !== null &&
+      (!isPlainObject(tpl.subtitleConfig) ||
+        (tpl.subtitleConfig.fontId !== undefined &&
+          tpl.subtitleConfig.fontId !== null &&
+          typeof tpl.subtitleConfig.fontId !== 'string'))
+    ) {
+      throw new Error('模板包 manifest.json 中的字幕字体配置损坏。');
+    }
+    for (const layer of tpl.layers) {
+      if (!isPlainObject(layer)) {
+        throw new Error('模板包 manifest.json 中的特效图层结构损坏。');
+      }
+      if (
+        layer.fontId !== undefined &&
+        layer.fontId !== null &&
+        typeof layer.fontId !== 'string'
+      ) {
+        throw new Error('模板包 manifest.json 中的图层字体字段格式无效。');
+      }
+      if (
+        layer.mediaPath !== undefined &&
+        layer.mediaPath !== null &&
+        typeof layer.mediaPath !== 'string'
+      ) {
+        throw new Error('模板包 manifest.json 中的图层素材路径字段无效。');
+      }
+      if (
+        layer.audioPath !== undefined &&
+        layer.audioPath !== null &&
+        typeof layer.audioPath !== 'string'
+      ) {
+        throw new Error('模板包 manifest.json 中的图层音频路径字段无效。');
+      }
+    }
+  }
+  const stitchTemplates = Array.isArray(m.stitchTemplates) ? m.stitchTemplates : [];
+  for (const tpl of stitchTemplates) {
+    if (!isPlainObject(tpl) || !Array.isArray(tpl.slots)) {
+      throw new Error('模板包 manifest.json 中的拼接模板结构损坏（缺少 slots 数组）。');
+    }
+    if (typeof tpl.name !== 'string' || !tpl.name.trim()) {
+      throw new Error('模板包 manifest.json 中的拼接模板名称无效。');
+    }
+    if (!tpl.slots.every(isPlainObject)) {
+      throw new Error('模板包 manifest.json 中的拼接槽位结构损坏。');
+    }
+  }
+  const textStylePresets = Array.isArray(m.textStylePresets) ? m.textStylePresets : [];
+  for (const preset of textStylePresets) {
+    if (!isPlainObject(preset) || !isPlainObject(preset.style)) {
+      throw new Error('模板包 manifest.json 中的文字样式预设结构损坏。');
+    }
+    if (typeof preset.name !== 'string' || !preset.name.trim()) {
+      throw new Error('模板包 manifest.json 中的文字样式预设名称无效。');
+    }
+    if (
+      preset.style.fontId !== undefined &&
+      preset.style.fontId !== null &&
+      typeof preset.style.fontId !== 'string'
+    ) {
+      throw new Error('模板包 manifest.json 中的文字样式字体字段格式无效。');
+    }
   }
   return {
     schemaVersion: 1,
@@ -407,23 +537,45 @@ function parseManifestBuffer(buf: Buffer | null): TemplateBundleManifest {
     bundleName: String(m.bundleName || '团队模板包'),
     createdAt: Number(m.createdAt) || Date.now(),
     sourcePlatform: String(m.sourcePlatform || 'unknown'),
-    effectsTemplates: Array.isArray(m.effectsTemplates) ? m.effectsTemplates : [],
-    stitchTemplates: Array.isArray(m.stitchTemplates) ? m.stitchTemplates : [],
-    textStylePresets: Array.isArray(m.textStylePresets) ? m.textStylePresets : [],
+    effectsTemplates: effectsTemplates as EffectsMultiLayerTemplate[],
+    stitchTemplates: stitchTemplates as CustomStitchTemplate[],
+    textStylePresets: textStylePresets as EffectsTextStylePreset[],
     tagCatalog: Array.isArray(m.tagCatalog) ? m.tagCatalog : undefined,
-    tagPresets: m.tagPresets && typeof m.tagPresets === 'object' ? m.tagPresets : undefined,
+    tagPresets: isPlainObject(m.tagPresets)
+      ? (m.tagPresets as TemplateBundleManifest['tagPresets'])
+      : undefined,
     assets: Array.isArray(m.assets) ? m.assets : [],
     fonts: Array.isArray(m.fonts) ? m.fonts : []
   };
 }
 
-export function inspectTemplateBundle(zipPath: string): TemplateBundleInspectReport {
-  const absPath = path.resolve(zipPath);
+function readBundleZipBufferSafely(rawZipPath: string): { absPath: string; buf: Buffer } {
+  if (!rawZipPath || rawZipPath.includes('\0') || isUncPath(rawZipPath)) {
+    throw new Error('出于安全限制，不允许从网络共享路径或非法路径读取模板包。');
+  }
+  const absPath = path.resolve(rawZipPath);
   if (!fs.existsSync(absPath)) {
     throw new Error('未找到指定的模板包文件。');
   }
-  const buf = fs.readFileSync(absPath);
-  const manifestBuf = readZipEntryByName(buf, BUNDLE_MANIFEST_FILENAME);
+  const stat = fs.statSync(absPath);
+  if (!stat.isFile()) {
+    throw new Error('指定的模板包路径不是有效文件。');
+  }
+  if (stat.size <= 0) {
+    throw new Error('模板包文件为空（0 字节）。');
+  }
+  if (stat.size > MAX_TEMPLATE_BUNDLE_FILE_BYTES) {
+    throw new Error('模板包文件体积超过 1GB 安全上限，已拒绝读取。');
+  }
+  return { absPath, buf: fs.readFileSync(absPath) };
+}
+
+export function inspectTemplateBundle(zipPath: string): TemplateBundleInspectReport {
+  const { absPath, buf } = readBundleZipBufferSafely(zipPath);
+  const manifestBuf = readZipEntryByName(buf, BUNDLE_MANIFEST_FILENAME, {
+    maxEntryBytes: MAX_TEMPLATE_MANIFEST_BYTES,
+    maxTotalBytes: MAX_TEMPLATE_MANIFEST_BYTES
+  });
   const manifest = parseManifestBuffer(manifestBuf);
 
   const totalAssetBytes =
@@ -484,15 +636,35 @@ export function importTemplateBundle(params: {
   options: TemplateBundleImportOptions;
 }): TemplateBundleImportResult {
   const { library, mediaLibraryRoot, options } = params;
-  const absZipPath = path.resolve(options.zipPath);
-  if (!fs.existsSync(absZipPath)) {
-    throw new Error('未找到指定的模板包文件。');
-  }
+  const { buf: zipBuf } = readBundleZipBufferSafely(options.zipPath);
+  // 1. Always read & validate manifest.json FIRST under tight 16MB cap before extracting any payload (BUG-007)
+  const manifestBuf = readZipEntryByName(zipBuf, BUNDLE_MANIFEST_FILENAME, {
+    maxEntryBytes: MAX_TEMPLATE_MANIFEST_BYTES,
+    maxTotalBytes: MAX_TEMPLATE_MANIFEST_BYTES
+  });
+  const manifest = parseManifestBuffer(manifestBuf);
 
-  const zipBuf = fs.readFileSync(absZipPath);
-  const entries = readZipEntries(zipBuf);
+  // 2. Only extract archive entries explicitly declared in the validated manifest, under strict size/total budgets
+  const allowedArchivePaths = new Set<string>();
+  for (const a of manifest.assets) {
+    if (a && typeof a === 'object' && typeof a.archivePath === 'string' && a.archivePath.trim()) {
+      allowedArchivePaths.add(normalizeZipEntryName(a.archivePath));
+    }
+  }
+  for (const f of manifest.fonts) {
+    if (f && typeof f === 'object' && typeof f.archivePath === 'string' && f.archivePath.trim()) {
+      allowedArchivePaths.add(normalizeZipEntryName(f.archivePath));
+    }
+  }
+  const entries =
+    allowedArchivePaths.size > 0
+      ? readZipEntries(zipBuf, {
+          filter: (name) => allowedArchivePaths.has(name),
+          maxEntryBytes: 512 * 1024 * 1024,
+          maxTotalBytes: MAX_TEMPLATE_IMPORT_TOTAL_BYTES
+        })
+      : [];
   const entryMap = new Map(entries.map((e) => [e.name, e.data]));
-  const manifest = parseManifestBuffer(entryMap.get(BUNDLE_MANIFEST_FILENAME) ?? null);
 
   // Ensure destination library folders exist
   const effectsMediaRoot = path.join(path.resolve(mediaLibraryRoot), sectionFolderName('effects'));
@@ -539,264 +711,397 @@ export function importTemplateBundle(params: {
     return null;
   };
 
-  // Normalize pool meta so we can merge tags, catalog & presets cleanly
-  const poolMeta = normalizeEffectsPoolMeta(library.effectsPoolMeta);
-
-  // 1. Extract or reuse bundled media assets
-  const assetUriToLocalPath = new Map<string, string>();
-  let importedAssets = 0;
-  let reusedAssets = 0;
-
+  // Pre-validate all manifest assets & fonts (extensions, paths, SHA-256 integrity) BEFORE writing anything to disk
+  const validatedAssets: Array<{
+    asset: TemplateBundleAssetEntry;
+    normalizedArchivePath: string;
+    rawBytes: Buffer;
+    actualSha: string;
+    safeFileName: string;
+  }> = [];
   for (const asset of manifest.assets) {
-    const rawBytes = entryMap.get(asset.archivePath);
-    if (!rawBytes) continue;
-    const actualSha = sha256Buffer(rawBytes);
-
-    const existingPath = findExistingAssetBySha(rawBytes.length, actualSha);
-    let localPath: string;
-    if (existingPath) {
-      localPath = existingPath;
-      reusedAssets += 1;
-    } else {
-      const safeRelFolder = sanitizePortableRelFolder(asset.relFolderHint) || DEFAULT_IMPORT_SUBFOLDER;
-      const targetDir = path.join(stdEffectsRoot, ...safeRelFolder.split('/'));
-      fs.mkdirSync(targetDir, { recursive: true });
-      const safeFileName = sanitizePortableFileName(asset.originalFileName, `asset_${actualSha.slice(0, 8)}`);
-      const destFile = uniqueDestinationPath(targetDir, safeFileName);
-      writeBufferAtomicSync(destFile, rawBytes);
-      localPath = safeRealpath(destFile);
-      existingPathBySha.set(actualSha, localPath);
-      importedAssets += 1;
+    if (!asset || typeof asset !== 'object' || typeof asset.archivePath !== 'string') {
+      throw new Error('模板包 manifest.json 包含无效的素材条目。');
     }
-
-    assetUriToLocalPath.set(`${BUNDLE_ASSET_PREFIX}${asset.archivePath}`, localPath);
-
-    // Attach bundled tags & verified flag if asset had them
-    const relFile = toPosixRelative(stdEffectsRoot, localPath);
-    const relFolder = path.posix.dirname(relFile) === '.' ? '' : path.posix.dirname(relFile);
-    const assetKey = effectsPoolAssetKey({
-      folderRelativePath: relFolder,
-      fileName: path.posix.basename(relFile),
-      path: localPath
-    });
-    if (Array.isArray(asset.tags) && asset.tags.length > 0) {
-      if (!Object.prototype.hasOwnProperty.call(poolMeta.assetTags, assetKey)) {
-        poolMeta.assetTags[assetKey] = Array.from(
-          new Set(asset.tags.map((t) => String(t).trim()).filter(Boolean))
+    const normalizedArchivePath = normalizeZipEntryName(asset.archivePath);
+    const rawBytes = entryMap.get(normalizedArchivePath);
+    if (!rawBytes) continue;
+    if (rawBytes.length <= 0) {
+      throw new Error(
+        `模板包素材「${asset.originalFileName || normalizedArchivePath}」为空文件（0 字节），已拒绝导入。`
+      );
+    }
+    const actualSha = sha256Buffer(rawBytes);
+    const expectedSha = typeof asset.sha256 === 'string' ? asset.sha256.trim().toLowerCase() : '';
+    if (expectedSha && actualSha !== expectedSha) {
+      throw new Error(
+        `模板包素材「${asset.originalFileName || normalizedArchivePath}」SHA-256 校验失败，文件可能已损坏或被篡改。`
+      );
+    }
+    const safeFileName = sanitizePortableFileName(
+      asset.originalFileName,
+      `asset_${actualSha.slice(0, 8)}`
+    );
+    const assetKind = assetKindFromPath(safeFileName);
+    if (!assetKind || assetKind === 'font') {
+      throw new Error(
+        `模板包包含不受支持或不安全的素材文件类型「${asset.originalFileName || safeFileName}」，已拒绝导入。`
+      );
+    }
+    if (assetKind === 'image') {
+      const magic = validateImageBufferMagic(rawBytes);
+      if (!magic.valid) {
+        throw new Error(
+          `模板包图片素材「${asset.originalFileName || safeFileName}」校验失败：${magic.reason}`
+        );
+      }
+    } else if (assetKind === 'video') {
+      const magic = validateVideoBufferMagic(rawBytes);
+      if (!magic.valid) {
+        throw new Error(
+          `模板包视频素材「${asset.originalFileName || safeFileName}」校验失败：${magic.reason}`
+        );
+      }
+    } else if (assetKind === 'audio') {
+      const magic = validateAudioBufferMagic(rawBytes);
+      if (!magic.valid) {
+        throw new Error(
+          `模板包音频素材「${asset.originalFileName || safeFileName}」校验失败：${magic.reason}`
         );
       }
     }
-    if (asset.verified) {
-      poolMeta.verifiedAssets[assetKey] = true;
+    validatedAssets.push({ asset, normalizedArchivePath, rawBytes, actualSha, safeFileName });
+  }
+
+  const validatedFonts: Array<{
+    font: TemplateBundleFontEntry;
+    normalizedArchivePath: string;
+    rawBytes: Buffer;
+    actualSha: string;
+    safeName: string;
+  }> = [];
+  for (const font of manifest.fonts) {
+    if (!font || typeof font !== 'object' || typeof font.archivePath !== 'string') {
+      throw new Error('模板包 manifest.json 包含无效的字体条目。');
     }
+    const normalizedArchivePath = normalizeZipEntryName(font.archivePath);
+    const rawBytes = entryMap.get(normalizedArchivePath);
+    if (!rawBytes) continue;
+    if (rawBytes.length <= 0) {
+      throw new Error(
+        `模板包字体「${font.fileName || normalizedArchivePath}」为空文件（0 字节），已拒绝导入。`
+      );
+    }
+    const actualSha = sha256Buffer(rawBytes);
+    const expectedSha = typeof font.sha256 === 'string' ? font.sha256.trim().toLowerCase() : '';
+    if (expectedSha && actualSha !== expectedSha) {
+      throw new Error(
+        `模板包字体「${font.fileName || normalizedArchivePath}」SHA-256 校验失败，文件可能已损坏或被篡改。`
+      );
+    }
+    const safeName = sanitizePortableFileName(font.fileName, `font_${actualSha.slice(0, 8)}.ttf`);
+    if (!isSupportedFontExtension(path.extname(safeName))) {
+      throw new Error(
+        `模板包包含不受支持或不安全的字体文件类型「${font.fileName || safeName}」，已拒绝导入。`
+      );
+    }
+    const fontMagic = validateFontBufferMagic(rawBytes);
+    if (!fontMagic.valid) {
+      throw new Error(
+        `模板包字体「${font.fileName || safeName}」校验失败：${fontMagic.reason}`
+      );
+    }
+    validatedFonts.push({ font, normalizedArchivePath, rawBytes, actualSha, safeName });
   }
 
-  // 2. Extract or reuse bundled custom fonts
-  const existingFonts = scanEffectsFonts(mediaLibraryRoot).fonts;
-  const existingFontsBySize = new Map<number, typeof existingFonts>();
-  for (const f of existingFonts) {
-    const bucket = existingFontsBySize.get(f.fileSizeBytes);
-    if (bucket) bucket.push(f);
-    else existingFontsBySize.set(f.fileSizeBytes, [f]);
-  }
-  const fontShaByPath = new Map<string, string>();
-  const fontIdBySha = new Map<string, string>();
+  // Normalize pool meta so we can merge tags, catalog & presets cleanly
+  const poolMeta = normalizeEffectsPoolMeta(library.effectsPoolMeta);
 
-  const findExistingFontIdBySha = (sizeBytes: number, targetSha: string): string | null => {
-    const cached = fontIdBySha.get(targetSha);
-    if (cached) return cached;
-    const candidates = existingFontsBySize.get(sizeBytes);
-    if (!candidates || candidates.length === 0) return null;
-    for (const f of candidates) {
-      let fSha = fontShaByPath.get(f.path);
-      if (!fSha) {
-        try {
-          fSha = sha256File(f.path);
-          fontShaByPath.set(f.path, fSha);
-          fontIdBySha.set(fSha, f.id);
-        } catch {
+  // Track newly written files so we can roll back cleanly if import fails mid-way
+  const writtenFiles: string[] = [];
+
+  try {
+    // 1. Extract or reuse bundled media assets
+    const assetUriToLocalPath = new Map<string, string>();
+    let importedAssets = 0;
+    let reusedAssets = 0;
+
+    for (const { asset, normalizedArchivePath, rawBytes, actualSha, safeFileName } of validatedAssets) {
+      const existingPath = findExistingAssetBySha(rawBytes.length, actualSha);
+      let localPath: string;
+      if (existingPath) {
+        localPath = existingPath;
+        reusedAssets += 1;
+      } else {
+        const safeRelFolder = sanitizePortableRelFolder(asset.relFolderHint) || DEFAULT_IMPORT_SUBFOLDER;
+        const targetDir = path.join(stdEffectsRoot, ...safeRelFolder.split('/'));
+        fs.mkdirSync(targetDir, { recursive: true });
+        const destFile = uniqueDestinationPath(targetDir, safeFileName);
+        writeBufferAtomicSync(destFile, rawBytes);
+        writtenFiles.push(destFile);
+        localPath = safeRealpath(destFile);
+        existingPathBySha.set(actualSha, localPath);
+        importedAssets += 1;
+      }
+
+      assetUriToLocalPath.set(`${BUNDLE_ASSET_PREFIX}${asset.archivePath}`, localPath);
+      assetUriToLocalPath.set(`${BUNDLE_ASSET_PREFIX}${normalizedArchivePath}`, localPath);
+
+      // Attach bundled tags & verified flag if asset had them
+      const relFile = toPosixRelative(stdEffectsRoot, localPath);
+      const relFolder = path.posix.dirname(relFile) === '.' ? '' : path.posix.dirname(relFile);
+      const assetKey = effectsPoolAssetKey({
+        folderRelativePath: relFolder,
+        fileName: path.posix.basename(relFile),
+        path: localPath
+      });
+      if (Array.isArray(asset.tags) && asset.tags.length > 0) {
+        if (!Object.prototype.hasOwnProperty.call(poolMeta.assetTags, assetKey)) {
+          poolMeta.assetTags[assetKey] = Array.from(
+            new Set(asset.tags.map((t) => String(t).trim()).filter(Boolean))
+          );
+        }
+      }
+      if (asset.verified) {
+        poolMeta.verifiedAssets[assetKey] = true;
+      }
+    }
+
+    // 2. Extract or reuse bundled custom fonts
+    const existingFonts = scanEffectsFonts(mediaLibraryRoot).fonts;
+    const existingFontsBySize = new Map<number, typeof existingFonts>();
+    for (const f of existingFonts) {
+      const bucket = existingFontsBySize.get(f.fileSizeBytes);
+      if (bucket) bucket.push(f);
+      else existingFontsBySize.set(f.fileSizeBytes, [f]);
+    }
+    const fontShaByPath = new Map<string, string>();
+    const fontIdBySha = new Map<string, string>();
+
+    const findExistingFontIdBySha = (sizeBytes: number, targetSha: string): string | null => {
+      const cached = fontIdBySha.get(targetSha);
+      if (cached) return cached;
+      const candidates = existingFontsBySize.get(sizeBytes);
+      if (!candidates || candidates.length === 0) return null;
+      for (const f of candidates) {
+        let fSha = fontShaByPath.get(f.path);
+        if (!fSha) {
+          try {
+            fSha = sha256File(f.path);
+            fontShaByPath.set(f.path, fSha);
+            fontIdBySha.set(fSha, f.id);
+          } catch {
+            continue;
+          }
+        }
+        if (fSha === targetSha) return f.id;
+      }
+      return null;
+    };
+
+    const fontUriToLocalId = new Map<string, string>();
+    const pendingFontAliases: Array<{ fontId: string; alias: string }> = [];
+    let importedFonts = 0;
+    let reusedFonts = 0;
+
+    for (const { font, normalizedArchivePath, rawBytes, actualSha, safeName } of validatedFonts) {
+      const existingId = findExistingFontIdBySha(rawBytes.length, actualSha);
+      let localFontId: string;
+      if (existingId) {
+        localFontId = existingId;
+        reusedFonts += 1;
+      } else {
+        const destFile = uniqueDestinationPath(stdFontsDir, safeName);
+        writeBufferAtomicSync(destFile, rawBytes);
+        writtenFiles.push(destFile);
+        localFontId = toPosixRelative(stdFontsDir, safeRealpath(destFile));
+        fontIdBySha.set(actualSha, localFontId);
+        if (typeof font.customName === 'string' && font.customName.trim()) {
+          // Defer writing `.dramacut-fonts.json` until after all templates stage cleanly (BUG-007)
+          pendingFontAliases.push({ fontId: localFontId, alias: font.customName });
+        }
+        importedFonts += 1;
+      }
+
+      fontUriToLocalId.set(`${BUNDLE_FONT_PREFIX}${font.archivePath}`, localFontId);
+      fontUriToLocalId.set(`${BUNDLE_FONT_PREFIX}${normalizedArchivePath}`, localFontId);
+      if (font.originalFontId) {
+        fontUriToLocalId.set(font.originalFontId, localFontId);
+      }
+    }
+
+    // 3. Merge custom tag definitions & tag placement presets
+    if (manifest.tagCatalog && manifest.tagCatalog.length > 0) {
+      const existingTagNames = new Set((poolMeta.tagCatalog ?? []).map((t) => t.name));
+      const existingTagIds = new Set((poolMeta.tagCatalog ?? []).map((t) => t.id));
+      for (const tagDef of manifest.tagCatalog) {
+        if (!tagDef?.name || existingTagNames.has(tagDef.name) || existingTagIds.has(tagDef.id)) {
           continue;
         }
+        poolMeta.tagCatalog = [...(poolMeta.tagCatalog ?? []), structuredClone(tagDef)];
+        existingTagNames.add(tagDef.name);
+        existingTagIds.add(tagDef.id);
       }
-      if (fSha === targetSha) return f.id;
     }
-    return null;
-  };
-
-  const fontUriToLocalId = new Map<string, string>();
-  let importedFonts = 0;
-  let reusedFonts = 0;
-
-  for (const font of manifest.fonts) {
-    const rawBytes = entryMap.get(font.archivePath);
-    if (!rawBytes) continue;
-    const actualSha = sha256Buffer(rawBytes);
-
-    const existingId = findExistingFontIdBySha(rawBytes.length, actualSha);
-    let localFontId: string;
-    if (existingId) {
-      localFontId = existingId;
-      reusedFonts += 1;
-    } else {
-      const safeName = sanitizePortableFileName(font.fileName, `font_${actualSha.slice(0, 8)}.ttf`);
-      const destFile = uniqueDestinationPath(stdFontsDir, safeName);
-      writeBufferAtomicSync(destFile, rawBytes);
-      localFontId = toPosixRelative(stdFontsDir, safeRealpath(destFile));
-      fontIdBySha.set(actualSha, localFontId);
-      if (font.customName) {
-        try {
-          renameEffectsFontAlias(mediaLibraryRoot, localFontId, font.customName);
-        } catch {
-          // non-fatal
+    if (manifest.tagPresets) {
+      for (const [tagName, preset] of Object.entries(manifest.tagPresets)) {
+        if (!poolMeta.tagPresets[tagName]) {
+          poolMeta.tagPresets[tagName] = structuredClone(preset);
         }
       }
-      importedFonts += 1;
     }
 
-    fontUriToLocalId.set(`${BUNDLE_FONT_PREFIX}${font.archivePath}`, localFontId);
-    if (font.originalFontId) {
-      fontUriToLocalId.set(font.originalFontId, localFontId);
-    }
-  }
-
-  // 3. Merge custom tag definitions & tag placement presets
-  if (manifest.tagCatalog && manifest.tagCatalog.length > 0) {
-    const existingTagNames = new Set((poolMeta.tagCatalog ?? []).map((t) => t.name));
-    const existingTagIds = new Set((poolMeta.tagCatalog ?? []).map((t) => t.id));
-    for (const tagDef of manifest.tagCatalog) {
-      if (!tagDef?.name || existingTagNames.has(tagDef.name) || existingTagIds.has(tagDef.id)) {
-        continue;
+    // Helpers to rewrite template references to local paths / local fontIds
+    const remapAssetPath = (raw?: string): string | undefined => {
+      if (!raw) return raw;
+      if (assetUriToLocalPath.has(raw)) {
+        return assetUriToLocalPath.get(raw)!;
       }
-      poolMeta.tagCatalog = [...(poolMeta.tagCatalog ?? []), structuredClone(tagDef)];
-      existingTagNames.add(tagDef.name);
-      existingTagIds.add(tagDef.id);
-    }
-  }
-  if (manifest.tagPresets) {
-    for (const [tagName, preset] of Object.entries(manifest.tagPresets)) {
-      if (!poolMeta.tagPresets[tagName]) {
-        poolMeta.tagPresets[tagName] = structuredClone(preset);
-      }
-    }
-  }
-  library.effectsPoolMeta = normalizeEffectsPoolMeta(poolMeta);
-
-  // Helpers to rewrite template references to local paths / local fontIds
-  const remapAssetPath = (raw?: string): string | undefined => {
-    if (!raw) return raw;
-    if (assetUriToLocalPath.has(raw)) {
-      return assetUriToLocalPath.get(raw)!;
-    }
-    if (raw.startsWith(BUNDLE_ASSET_PREFIX)) {
+      // Never retain arbitrary local paths from untrusted template manifests
       return '';
-    }
-    return raw;
-  };
+    };
 
-  const remapFontId = (raw?: string | null): string | null | undefined => {
-    if (!raw) return raw;
-    if (fontUriToLocalId.has(raw)) {
-      return fontUriToLocalId.get(raw)!;
-    }
-    if (raw.startsWith(BUNDLE_FONT_PREFIX)) {
-      return null;
-    }
-    return raw;
-  };
+    const remapFontId = (raw?: string | null): string | null | undefined => {
+      if (!raw) return raw;
+      if (fontUriToLocalId.has(raw)) {
+        return fontUriToLocalId.get(raw)!;
+      }
+      if (raw.startsWith(BUNDLE_FONT_PREFIX)) {
+        return null;
+      }
+      return raw;
+    };
 
-  // 4. Import Effects templates
-  if (!library.sharedEffectsTemplates) library.sharedEffectsTemplates = [];
-  let importedEffectsTemplates = 0;
-  let skippedEffectsTemplates = 0;
-  for (const tpl of manifest.effectsTemplates) {
-    const status = applyConflictPolicy({
-      existingList: library.sharedEffectsTemplates,
-      incoming: tpl,
-      policy: options.conflictPolicy,
-      prepareNewItem: (raw, resolvedName) => {
-        const copy = structuredClone(raw);
-        copy.id = crypto.randomUUID().toUpperCase();
-        copy.name = resolvedName;
-        copy.createdAt = Date.now();
-        copy.layers = copy.layers.map((layer) => ({
-          ...layer,
-          mediaPath: remapAssetPath(layer.mediaPath),
-          audioPath: remapAssetPath(layer.audioPath),
-          fontId: remapFontId(layer.fontId) ?? null
-        }));
-        if (copy.subtitleConfig?.fontId) {
-          copy.subtitleConfig = {
-            ...copy.subtitleConfig,
-            fontId: remapFontId(copy.subtitleConfig.fontId) ?? null
-          };
+    // Stage library mutations on cloned arrays and commit atomically once all succeed
+    const nextEffectsTemplates = [...(library.sharedEffectsTemplates ?? [])];
+    let importedEffectsTemplates = 0;
+    let skippedEffectsTemplates = 0;
+    for (const tpl of manifest.effectsTemplates) {
+      const status = applyConflictPolicy({
+        existingList: nextEffectsTemplates,
+        incoming: tpl,
+        policy: options.conflictPolicy,
+        prepareNewItem: (raw, resolvedName) => {
+          const copy = structuredClone(raw);
+          copy.id = crypto.randomUUID().toUpperCase();
+          copy.name = resolvedName;
+          copy.createdAt = Date.now();
+          copy.layers = copy.layers.map((layer, layerIdx) => ({
+            ...layer,
+            // Re-sign/sanitize layer.id on import to prevent path injection in export temp filenames (BUG-007)
+            id: sanitizeLayerIdForFilename(
+              typeof layer.id === 'string' && /^[A-Za-z0-9_-]{1,48}$/.test(layer.id)
+                ? layer.id
+                : crypto.randomUUID().toUpperCase(),
+              layerIdx
+            ),
+            mediaPath: remapAssetPath(layer.mediaPath),
+            audioPath: remapAssetPath(layer.audioPath),
+            fontId: remapFontId(layer.fontId) ?? null
+          }));
+          if (copy.subtitleConfig?.fontId) {
+            copy.subtitleConfig = {
+              ...copy.subtitleConfig,
+              fontId: remapFontId(copy.subtitleConfig.fontId) ?? null
+            };
+          }
+          return copy;
         }
-        return copy;
-      }
-    });
-    if (status === 'imported') importedEffectsTemplates += 1;
-    else skippedEffectsTemplates += 1;
-  }
+      });
+      if (status === 'imported') importedEffectsTemplates += 1;
+      else skippedEffectsTemplates += 1;
+    }
 
-  // 5. Import Stitch templates
-  if (!library.sharedStitchTemplates) library.sharedStitchTemplates = [];
-  let importedStitchTemplates = 0;
-  let skippedStitchTemplates = 0;
-  for (const tpl of manifest.stitchTemplates) {
-    const status = applyConflictPolicy({
-      existingList: library.sharedStitchTemplates,
-      incoming: tpl,
-      policy: options.conflictPolicy,
-      prepareNewItem: (raw, resolvedName) => {
-        const copy = structuredClone(raw);
-        copy.id = crypto.randomUUID().toUpperCase();
-        copy.name = resolvedName;
-        copy.updatedAt = Date.now();
-        return copy;
-      }
-    });
-    if (status === 'imported') importedStitchTemplates += 1;
-    else skippedStitchTemplates += 1;
-  }
-
-  // 6. Import Text Style Presets
-  if (!library.sharedTextStylePresets) library.sharedTextStylePresets = [];
-  let importedTextStylePresets = 0;
-  let skippedTextStylePresets = 0;
-  for (const preset of manifest.textStylePresets) {
-    const status = applyConflictPolicy({
-      existingList: library.sharedTextStylePresets,
-      incoming: preset,
-      policy: options.conflictPolicy,
-      prepareNewItem: (raw, resolvedName) => {
-        const copy = structuredClone(raw);
-        copy.id = crypto.randomUUID().toUpperCase();
-        copy.name = resolvedName;
-        copy.builtin = false;
-        copy.createdAt = Date.now();
-        if (copy.style?.fontId) {
-          copy.style = {
-            ...copy.style,
-            fontId: remapFontId(copy.style.fontId) ?? null
-          };
+    const nextStitchTemplates = [...(library.sharedStitchTemplates ?? [])];
+    let importedStitchTemplates = 0;
+    let skippedStitchTemplates = 0;
+    for (const tpl of manifest.stitchTemplates) {
+      const status = applyConflictPolicy({
+        existingList: nextStitchTemplates,
+        incoming: tpl,
+        policy: options.conflictPolicy,
+        prepareNewItem: (raw, resolvedName) => {
+          const copy = structuredClone(raw);
+          copy.id = crypto.randomUUID().toUpperCase();
+          copy.name = resolvedName;
+          copy.createdAt =
+            typeof copy.createdAt === 'number' && Number.isFinite(copy.createdAt)
+              ? copy.createdAt
+              : Date.now();
+          copy.updatedAt = Date.now();
+          return copy;
         }
-        return copy;
-      }
-    });
-    if (status === 'imported') importedTextStylePresets += 1;
-    else skippedTextStylePresets += 1;
-  }
+      });
+      if (status === 'imported') importedStitchTemplates += 1;
+      else skippedStitchTemplates += 1;
+    }
 
-  return {
-    bundleName: manifest.bundleName,
-    importedEffectsTemplates,
-    skippedEffectsTemplates,
-    importedStitchTemplates,
-    skippedStitchTemplates,
-    importedTextStylePresets,
-    skippedTextStylePresets,
-    importedAssets,
-    reusedAssets,
-    importedFonts,
-    reusedFonts
-  };
+    const nextTextStylePresets = [...(library.sharedTextStylePresets ?? [])];
+    let importedTextStylePresets = 0;
+    let skippedTextStylePresets = 0;
+    for (const preset of manifest.textStylePresets) {
+      const status = applyConflictPolicy({
+        existingList: nextTextStylePresets,
+        incoming: preset,
+        policy: options.conflictPolicy,
+        prepareNewItem: (raw, resolvedName) => {
+          const copy = structuredClone(raw);
+          copy.id = crypto.randomUUID().toUpperCase();
+          copy.name = resolvedName;
+          copy.builtin = false;
+          copy.createdAt = Date.now();
+          if (copy.style?.fontId) {
+            copy.style = {
+              ...copy.style,
+              fontId: remapFontId(copy.style.fontId) ?? null
+            };
+          }
+          return copy;
+        }
+      });
+      if (status === 'imported') importedTextStylePresets += 1;
+      else skippedTextStylePresets += 1;
+    }
+
+    // Apply deferred font aliases only after all staging succeeds so failures never leave orphan metadata
+    for (const { fontId, alias } of pendingFontAliases) {
+      try {
+        renameEffectsFontAlias(mediaLibraryRoot, fontId, alias);
+      } catch {
+        // non-fatal
+      }
+    }
+
+    // Commit staged mutations to library
+    library.effectsPoolMeta = normalizeEffectsPoolMeta({
+      ...poolMeta,
+      updatedAt: Date.now()
+    });
+    library.sharedEffectsTemplates = nextEffectsTemplates;
+    library.sharedStitchTemplates = nextStitchTemplates;
+    library.sharedTextStylePresets = nextTextStylePresets;
+
+    return {
+      bundleName: manifest.bundleName,
+      importedEffectsTemplates,
+      skippedEffectsTemplates,
+      importedStitchTemplates,
+      skippedStitchTemplates,
+      importedTextStylePresets,
+      skippedTextStylePresets,
+      importedAssets,
+      reusedAssets,
+      importedFonts,
+      reusedFonts
+    };
+  } catch (err) {
+    for (const fp of writtenFiles) {
+      try {
+        if (fs.existsSync(fp)) fs.unlinkSync(fp);
+      } catch {
+        // ignore rollback cleanup failure
+      }
+    }
+    throw err;
+  }
 }

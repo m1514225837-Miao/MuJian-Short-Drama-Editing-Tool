@@ -15,20 +15,26 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Settings2,
   Sparkles,
   Tag,
   Trash2,
+  Type,
   Wand2,
   X
 } from 'lucide-react';
 import type {
+  EffectsFontItem,
   LocalMediaFile,
+  LocalMediaFolder,
   MediaAssetKind,
-  MediaLibrarySection
+  MediaLibrarySection,
+  SectionMediaSnapshot
 } from '@shared/types';
 import {
+  DEFAULT_TEXT_FONT_STACK,
   defaultEffectsPoolMeta,
   effectsPoolAssetKey,
   normalizeEffectsPoolMeta,
@@ -43,8 +49,27 @@ import {
   sortMediaEntries
 } from '@shared/media-search';
 import { clock, fileManagerLabel, formatFileSize, formatShortDate, pathStem, toMediaURL } from '@shared/theme';
+import {
+  isComposingEvent,
+  isEditableKeyboardTarget,
+  isPrimaryMod,
+  matchPhysicalKey
+} from '@shared/shortcuts';
 import { LayoutMetrics } from '@shared/episode-parser';
-import { formatIPCError, getCurrentProject, runStudioAction, useStudioStore } from '../store/useStudioStore';
+import {
+  formatIPCError,
+  getCurrentProject,
+  requestConfirm,
+  runStudioAction,
+  useStudioStore
+} from '../store/useStudioStore';
+import { useVirtualGrid } from '../hooks/useVirtualWindow';
+import { useClampedMenuPosition } from '../hooks/useClampedMenuPosition';
+import {
+  getEffectsFontLoadStatus,
+  prioritizeEffectsFontLoad,
+  subscribeEffectsFontsLoaded
+} from '../utils/effectsFontLoader';
 import {
   VerticalSplitHandle,
   loadSplitNum,
@@ -65,6 +90,376 @@ import {
 } from './TagManagerModal';
 
 const RECENT_SEARCH_KEY = 'dramacut.mediaLibrary.recentSearches.v1';
+
+const FONT_PREVIEW_SAMPLES: Array<{ label: string; text: string }> = [
+  { label: '中英数字', text: 'Aa 爆款短剧 +$50.00' },
+  { label: '短剧标题', text: '总裁逆袭！点击解锁全集' },
+  { label: '英文金额', text: 'CASH BONUS +$1,250.00' },
+  { label: '免责声明', text: '* 实际金额以 App 到账为准' }
+];
+
+type FontFormatFilter = 'all' | 'ttf' | 'otf' | 'woff';
+
+function sectionDisplayTitle(sec: MediaLibrarySection): string {
+  if (sec === 'effects') return '特效素材';
+  if (sec === 'fonts') return '字体素材';
+  return '剧情素材';
+}
+
+function sectionShortTitle(sec: MediaLibrarySection): string {
+  if (sec === 'effects') return '特效';
+  if (sec === 'fonts') return '字体';
+  return '剧情';
+}
+
+// ============================================================================
+// Font Specimen Cover & Inspector Stage (for Fonts Section)
+// ============================================================================
+
+const FontSpecimenCover: React.FC<{
+  file: LocalMediaFile;
+  font: EffectsFontItem | null;
+  previewText: string;
+  previewSize: number;
+  usedByLabels: string[];
+  topLeftSlot?: React.ReactNode;
+  topRightSlot?: React.ReactNode;
+  bottomActionSlot?: React.ReactNode;
+}> = ({
+  file,
+  font,
+  previewText,
+  previewSize,
+  usedByLabels,
+  topLeftSlot,
+  topRightSlot,
+  bottomActionSlot
+}) => {
+  const hostRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!font) return;
+    const el = hostRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      prioritizeEffectsFontLoad(font);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          prioritizeEffectsFontLoad(font);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: '220px' }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [font]);
+
+  const loadStatus = font ? getEffectsFontLoadStatus(font.id) : null;
+  const familyStack = font
+    ? `"${font.cssFamily}", ${DEFAULT_TEXT_FONT_STACK}`
+    : DEFAULT_TEXT_FONT_STACK;
+  const sample = previewText.trim() || font?.displayName || pathStem(file.fileName);
+
+  return (
+    <div
+      ref={hostRef}
+      style={{
+        position: 'relative',
+        width: '100%',
+        height: 112,
+        backgroundColor: 'var(--stage-bg)',
+        overflow: 'hidden',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        padding: '24px 12px 18px',
+        userSelect: 'none'
+      }}
+    >
+      {/* Live Typography Specimen */}
+      <div
+        style={{
+          width: '100%',
+          textAlign: 'center',
+          color: '#FFFFFF',
+          fontFamily: familyStack,
+          fontSize: previewSize,
+          lineHeight: 1.28,
+          wordBreak: 'break-word',
+          display: '-webkit-box',
+          WebkitLineClamp: 2,
+          WebkitBoxOrient: 'vertical',
+          overflow: 'hidden'
+        }}
+      >
+        {sample}
+      </div>
+
+      {/* Top Left Checkbox Slot */}
+      {topLeftSlot && (
+        <div
+          className="dc-card-hover-layer"
+          style={{ position: 'absolute', top: 7, left: 7, zIndex: 4 }}
+        >
+          {topLeftSlot}
+        </div>
+      )}
+
+      {/* Top Right Format Badge + Lightbox Button */}
+      <div
+        style={{
+          position: 'absolute',
+          top: 6,
+          right: 6,
+          zIndex: 4,
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: 4
+        }}
+      >
+        <span
+          className="mono"
+          style={{
+            fontSize: 9.5,
+            fontWeight: 600,
+            padding: '1px 5px',
+            borderRadius: 4,
+            background: 'rgba(6, 8, 12, 0.72)',
+            color: 'rgba(255, 255, 255, 0.84)',
+            textTransform: 'uppercase'
+          }}
+        >
+          {file.fileExtension}
+        </span>
+        {topRightSlot && <div className="dc-card-hover-layer">{topRightSlot}</div>}
+      </div>
+
+      {/* Bottom Left Status Badge */}
+      {(loadStatus === 'error' || usedByLabels.length > 0) && (
+        <div
+          style={{
+            position: 'absolute',
+            bottom: 6,
+            left: 7,
+            zIndex: 3,
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 4
+          }}
+        >
+          {usedByLabels.length > 0 && (
+            <span
+              title={`当前项目引用：${usedByLabels.join('、')}`}
+              style={{
+                fontSize: 9.5,
+                padding: '1px 5px',
+                borderRadius: 4,
+                background: 'color-mix(in srgb, var(--accent) 88%, #000)',
+                color: '#FFFFFF',
+                fontWeight: 600
+              }}
+            >
+              使用中 ({usedByLabels.length})
+            </span>
+          )}
+          {loadStatus === 'error' && (
+            <span
+              style={{
+                fontSize: 9.5,
+                padding: '1px 5px',
+                borderRadius: 4,
+                background: 'rgba(239, 68, 68, 0.85)',
+                color: '#FFFFFF',
+                fontWeight: 600
+              }}
+            >
+              解析异常
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* Hover Bottom Action Bar */}
+      {bottomActionSlot && (
+        <div
+          className="dc-card-hover-layer"
+          style={{
+            position: 'absolute',
+            left: 0,
+            right: 0,
+            bottom: 0,
+            padding: '16px 8px 7px',
+            background: 'linear-gradient(to top, rgba(6, 8, 12, 0.92), rgba(6, 8, 12, 0))',
+            zIndex: 5,
+            display: 'flex',
+            alignItems: 'center'
+          }}
+        >
+          {bottomActionSlot}
+        </div>
+      )}
+    </div>
+  );
+};
+
+const FontInspectorStage: React.FC<{
+  file: LocalMediaFile;
+  font: EffectsFontItem | null;
+  previewText: string;
+  onChangePreviewText?: (next: string) => void;
+  isLightbox: boolean;
+}> = ({ file, font, previewText, onChangePreviewText, isLightbox }) => {
+  useEffect(() => {
+    if (font) prioritizeEffectsFontLoad(font);
+  }, [font]);
+
+  const loadStatus = font ? getEffectsFontLoadStatus(font.id) : null;
+  const familyStack = font
+    ? `"${font.cssFamily}", ${DEFAULT_TEXT_FONT_STACK}`
+    : DEFAULT_TEXT_FONT_STACK;
+  const displaySample = previewText.trim() || font?.displayName || pathStem(file.fileName);
+
+  return (
+    <div
+      style={{
+        width: '100%',
+        height: isLightbox ? '100%' : 'auto',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: isLightbox ? 10 : 8
+      }}
+    >
+      {isLightbox && onChangePreviewText && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6, flexShrink: 0 }}>
+          <input
+            className="dc-input"
+            value={previewText}
+            onChange={(e) => onChangePreviewText(e.target.value)}
+            placeholder="输入任意中文 / 英文 / 数字实时试字…"
+            style={{ fontSize: 12.5, padding: '6px 10px' }}
+          />
+          <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+            <span style={{ fontSize: 10.5, color: 'var(--text-tertiary)' }}>快捷样字：</span>
+            {FONT_PREVIEW_SAMPLES.map((s) => (
+              <button
+                key={s.label}
+                type="button"
+                className="dc-btn dc-btn-xs"
+                style={{ fontSize: 10.5, padding: '1px 7px' }}
+                onClick={() => onChangePreviewText(s.text)}
+              >
+                {s.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div
+        style={{
+          flex: isLightbox ? 1 : undefined,
+          minHeight: isLightbox ? 0 : 165,
+          overflowY: 'auto',
+          padding: isLightbox ? '22px 20px' : '14px 12px',
+          borderRadius: 9,
+          background: 'var(--stage-bg)',
+          border: '1px solid var(--border)',
+          color: '#FFFFFF',
+          display: 'flex',
+          flexDirection: 'column',
+          justifyContent: isLightbox ? 'center' : 'flex-start',
+          gap: isLightbox ? 18 : 10
+        }}
+      >
+        {loadStatus === 'error' && (
+          <div
+            style={{
+              padding: '6px 9px',
+              borderRadius: 6,
+              background: 'rgba(239, 68, 68, 0.2)',
+              border: '1px solid rgba(239, 68, 68, 0.5)',
+              color: '#FCA5A5',
+              fontSize: 11
+            }}
+          >
+            该字体文件解析异常，预览与导出可能回退为系统默认字体。
+          </div>
+        )}
+
+        <div>
+          {isLightbox && (
+            <div style={{ fontSize: 10, color: 'rgba(255,255,255,0.45)', marginBottom: 4 }}>
+              40px · 主标题字样
+            </div>
+          )}
+          <div
+            style={{
+              fontFamily: familyStack,
+              fontSize: isLightbox ? 40 : 24,
+              lineHeight: 1.28,
+              wordBreak: 'break-word'
+            }}
+          >
+            {displaySample}
+          </div>
+        </div>
+
+        {isLightbox && (
+          <div style={{ borderTop: '1px solid rgba(255,255,255,0.1)', paddingTop: 14 }}>
+            <div style={{ fontSize: 10, color: 'rgba(255,255,255,0.45)', marginBottom: 4 }}>
+              24px · 副标题 / 字幕字样
+            </div>
+            <div
+              style={{
+                fontFamily: familyStack,
+                fontSize: 24,
+                lineHeight: 1.4,
+                color: 'rgba(255,255,255,0.92)',
+                wordBreak: 'break-word'
+              }}
+            >
+              {displaySample}
+            </div>
+          </div>
+        )}
+
+        <div style={{ borderTop: '1px solid rgba(255,255,255,0.1)', paddingTop: isLightbox ? 14 : 8 }}>
+          {isLightbox && (
+            <div style={{ fontSize: 10, color: 'rgba(255,255,255,0.45)', marginBottom: 4 }}>
+              字符集与金额数字
+            </div>
+          )}
+          <div
+            style={{
+              fontFamily: familyStack,
+              fontSize: isLightbox ? 18 : 13,
+              lineHeight: 1.5,
+              color: 'rgba(255,255,255,0.84)',
+              wordBreak: 'break-word'
+            }}
+          >
+            ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz
+          </div>
+          <div
+            style={{
+              fontFamily: familyStack,
+              fontSize: isLightbox ? 20 : 14,
+              lineHeight: 1.5,
+              marginTop: 4,
+              color: 'rgba(255,255,255,0.92)',
+              wordBreak: 'break-word'
+            }}
+          >
+            0123456789  +$50.00  ¥1,280.00  99.9%  !?@#%&
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
 
 function loadRecentSearches(): string[] {
   try {
@@ -187,6 +582,13 @@ export const MediaLibraryView: React.FC = () => {
   const [tagMatchMode, setTagMatchMode] = useState<TagMatchMode>('all');
   const [tagsExpanded, setTagsExpanded] = useState(false);
   const [kindFilter, setKindFilter] = useState<'all' | MediaAssetKind>('all');
+  const [fontFormatFilter, setFontFormatFilter] = useState<FontFormatFilter>('all');
+  const [fontPreviewText, setFontPreviewText] = useState<string>('');
+  const [fontPreviewSize, setFontPreviewSize] = useState<number>(24);
+  const [editingFontAlias, setEditingFontAlias] = useState<{
+    fontId: string;
+    draft: string;
+  } | null>(null);
   const [sortBy, setSortBy] = useState<MediaSortBy>('modifiedAt');
   const [sortDir, setSortDir] = useState<MediaSortDir>('desc');
 
@@ -212,18 +614,24 @@ export const MediaLibraryView: React.FC = () => {
     text: string;
     error: string;
   } | null>(null);
+  const [renamingFileSubmitting, setRenamingFileSubmitting] = useState(false);
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
     file: LocalMediaFile;
   } | null>(null);
+  const clampedContextMenu = useClampedMenuPosition(contextMenu, {
+    estWidth: 210,
+    estHeight: 380
+  });
   const [stitchPushPicker, setStitchPushPicker] = useState<{
     x: number;
     y: number;
     files: LocalMediaFile[];
   } | null>(null);
 
-  const currentStitchSlots = getCurrentProject(snapshot)?.stitch.slots ?? [];
+  const currentProject = getCurrentProject(snapshot);
+  const currentStitchSlots = currentProject?.stitch.slots ?? [];
 
   useEffect(() => {
     if (!stitchPushPicker) return;
@@ -239,10 +647,14 @@ export const MediaLibraryView: React.FC = () => {
     };
   }, [stitchPushPicker]);
 
-  // Trigger re-render when cached thumbnails/durations arrive
+  // Trigger re-render when cached thumbnails/durations or custom font faces arrive
   const [thumbRevision, setThumbRevision] = useState(0);
   useEffect(() => {
     return subscribeMediaThumbCache(() => setThumbRevision((n) => n + 1));
+  }, []);
+  const [, setFontLoadRev] = useState(0);
+  useEffect(() => {
+    return subscribeEffectsFontsLoaded(() => setFontLoadRev((n) => n + 1));
   }, []);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -270,7 +682,93 @@ export const MediaLibraryView: React.FC = () => {
   );
 
   const ml = snapshot?.mediaLibrarySnapshot;
-  const activeSnap = section === 'effects' ? ml?.effects : ml?.drama;
+  const effectsFonts = snapshot?.effectsFontsSnapshot?.fonts ?? [];
+  // Fallback synthesized from effectsFontsSnapshot so HMR / older main snapshots never white-screen or show 0
+  const fallbackFontsSnap = useMemo<SectionMediaSnapshot>(() => {
+    const ef = snapshot?.effectsFontsSnapshot;
+    const fontsRoot = ef?.rootPath || (ml?.rootPath ? `${ml.rootPath}/字体` : '');
+    const folderCounts = new Map<string, number>();
+    const files: LocalMediaFile[] = effectsFonts.map((f) => {
+      const slashIdx = f.id.lastIndexOf('/');
+      const relFolder = slashIdx >= 0 ? f.id.slice(0, slashIdx) : '';
+      if (relFolder) {
+        const parts = relFolder.split('/').filter(Boolean);
+        let acc = '';
+        for (const part of parts) {
+          acc = acc ? `${acc}/${part}` : part;
+          folderCounts.set(acc, (folderCounts.get(acc) ?? 0) + 1);
+        }
+      }
+      const folderLabel = relFolder ? relFolder.slice(relFolder.lastIndexOf('/') + 1) : '全部字体';
+      return {
+        id: f.path,
+        path: f.path,
+        fileName: f.fileName,
+        fileExtension: f.fileExtension,
+        kind: 'font',
+        folderRelativePath: relFolder,
+        folderLabel,
+        fileSizeBytes: f.fileSizeBytes,
+        modifiedAt: f.modifiedAt
+      };
+    });
+    const folders: LocalMediaFolder[] = [
+      { id: 'fonts::', title: '全部字体', relativePath: '', depth: 0, count: files.length },
+      ...Array.from(folderCounts.keys())
+        .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }))
+        .map((rel) => {
+          const parts = rel.split('/').filter(Boolean);
+          return {
+            id: `fonts::${rel}`,
+            title: parts[parts.length - 1] ?? rel,
+            relativePath: rel,
+            depth: parts.length,
+            count: folderCounts.get(rel) ?? 0
+          };
+        })
+    ];
+    return {
+      section: 'fonts',
+      rootPath: fontsRoot,
+      rootExists: Boolean(ef?.rootExists),
+      folders,
+      files
+    };
+  }, [snapshot?.effectsFontsSnapshot, effectsFonts, ml?.rootPath]);
+
+  const hasMainFontsSection = Boolean(ml?.fonts);
+  const fontsSnap = ml?.fonts ?? fallbackFontsSnap;
+  const activeSnap =
+    section === 'effects' ? ml?.effects : section === 'fonts' ? fontsSnap : ml?.drama;
+  const effectsFontByPath = useMemo(() => {
+    const map = new Map<string, EffectsFontItem>();
+    for (const f of effectsFonts) {
+      map.set(f.path, f);
+    }
+    return map;
+  }, [effectsFonts]);
+
+  // Track which fonts are referenced in the active project (layers + subtitle config)
+  const usedFontMap = useMemo(() => {
+    const map = new Map<string, string[]>();
+    const proj = getCurrentProject(snapshot);
+    if (!proj) return map;
+    for (const layer of proj.effects.layers ?? []) {
+      if (layer.kind === 'text' && layer.fontId) {
+        const list = map.get(layer.fontId) ?? [];
+        list.push(layer.name || '文字图层');
+        map.set(layer.fontId, list);
+      }
+    }
+    const subFontId = proj.effects.subtitleConfig?.fontId;
+    if (subFontId) {
+      const list = map.get(subFontId) ?? [];
+      list.push('字幕样式');
+      map.set(subFontId, list);
+    }
+    return map;
+  }, [snapshot]);
+
   const poolMeta = useMemo(
     () => normalizeEffectsPoolMeta(snapshot?.library.effectsPoolMeta ?? defaultEffectsPoolMeta()),
     [snapshot?.library.effectsPoolMeta]
@@ -290,6 +788,7 @@ export const MediaLibraryView: React.FC = () => {
     setLightboxPath(null);
     setRenamingFolder(null);
     setSelectedTags([]);
+    setEditingFontAlias(null);
   }, [ml?.rootPath]);
 
   // Keep selectedFolder & inspect/lightbox valid if files change on disk
@@ -307,34 +806,48 @@ export const MediaLibraryView: React.FC = () => {
     }
   }, [activeSnap, selectedFolder, inspectFilePath, lightboxPath]);
 
-  // Preload durations/thumbs in background when user sorts by duration
+  // Preload durations/thumbs in background when user sorts by duration, aborting on sort/section change or unmount (BUG-057)
   useEffect(() => {
-    if (sortBy === 'duration' && activeSnap && activeSnap.files.length > 0) {
-      void preloadMediaThumbMetaBatch(activeSnap.files);
+    if (section !== 'fonts' && sortBy === 'duration' && activeSnap && activeSnap.files.length > 0) {
+      const ac = new AbortController();
+      void preloadMediaThumbMetaBatch(activeSnap.files, ac.signal);
+      return () => ac.abort();
     }
-  }, [sortBy, activeSnap]);
+    return undefined;
+  }, [section, sortBy, activeSnap]);
 
-  // Enrich active files with resolved tags, cached thumb meta, verified status
+  // Enrich active files with resolved tags, cached thumb meta, verified status, and font metadata
+  // Only re-enrich on thumbRevision when thumb metadata actually affects tags (effects) or sort order (duration) (BUG-049)
+  const effectiveThumbRev = section === 'effects' || sortBy === 'duration' ? thumbRevision : 0;
   const enrichedEntries = useMemo(() => {
     if (!activeSnap) return [];
     return activeSnap.files.map((file) => {
-      const thumbMeta = getCachedMediaThumbMeta(file);
+      const isFont = section === 'fonts' || file.kind === 'font';
+      const fontMeta = isFont ? effectsFontByPath.get(file.path) ?? null : null;
+      const thumbMeta = isFont ? null : getCachedMediaThumbMeta(file);
       const key = effectsPoolAssetKey(file);
       const tags =
         section === 'effects'
           ? resolveAssetTags(file, poolMeta, { hasAlpha: thumbMeta?.hasAlpha })
           : [];
       const verified = section === 'effects' ? Boolean(poolMeta.verifiedAssets[key]) : false;
+      const displayName = fontMeta?.displayName ?? (isFont ? pathStem(file.fileName) : undefined);
+      const extraSearchTexts = fontMeta
+        ? [fontMeta.displayName, fontMeta.detectedName, fontMeta.id]
+        : undefined;
       return {
         file,
         key,
         tags,
         verified,
         thumbMeta,
+        fontMeta,
+        displayName,
+        extraSearchTexts,
         duration: thumbMeta?.duration ?? 0
       };
     });
-  }, [activeSnap, section, poolMeta, thumbRevision]);
+  }, [activeSnap, section, poolMeta, effectiveThumbRev, effectsFontByPath]);
 
   // Usage counts per tag across effects section
   const tagUsageCounts = useMemo(() => {
@@ -377,7 +890,7 @@ export const MediaLibraryView: React.FC = () => {
 
   // Filtered + Sorted list
   const filteredEntries = useMemo(() => {
-    const filtered = filterMediaEntries(enrichedEntries, {
+    let filtered = filterMediaEntries(enrichedEntries, {
       query: search,
       selectedFolder,
       searchScope,
@@ -385,6 +898,13 @@ export const MediaLibraryView: React.FC = () => {
       tagMatchMode,
       kindFilter: section === 'effects' ? kindFilter : 'all'
     });
+    if (section === 'fonts' && fontFormatFilter !== 'all') {
+      filtered = filtered.filter((e) => {
+        const ext = e.file.fileExtension.toLowerCase();
+        if (fontFormatFilter === 'woff') return ext === 'woff' || ext === 'woff2';
+        return ext === fontFormatFilter;
+      });
+    }
     return sortMediaEntries(filtered, sortBy, sortDir);
   }, [
     enrichedEntries,
@@ -395,6 +915,7 @@ export const MediaLibraryView: React.FC = () => {
     selectedTags,
     tagMatchMode,
     kindFilter,
+    fontFormatFilter,
     sortBy,
     sortDir
   ]);
@@ -403,6 +924,16 @@ export const MediaLibraryView: React.FC = () => {
     () => enrichedEntries.find((e) => e.file.path === inspectFilePath) ?? null,
     [enrichedEntries, inspectFilePath]
   );
+
+  // Virtualize large media galleries (5,000+ cards - BUG-049)
+  const galleryVirtual = useVirtualGrid({
+    itemCount: filteredEntries.length,
+    minCardWidth: section === 'fonts' ? 236 : section === 'effects' ? 198 : 168,
+    gap: 12,
+    estimateRowHeight: section === 'fonts' ? 190 : section === 'effects' ? 228 : 244,
+    overscanRows: 3,
+    horizontalPadding: 28
+  });
 
   const lightboxIndex = useMemo(
     () => (lightboxPath ? filteredEntries.findIndex((e) => e.file.path === lightboxPath) : -1),
@@ -464,6 +995,10 @@ export const MediaLibraryView: React.FC = () => {
       if (hasGlobalModal) return;
 
       if (e.key === 'Escape') {
+        if (editingFontAlias) {
+          setEditingFontAlias(null);
+          return;
+        }
         if (renameFileTarget) {
           setRenameFileTarget(null);
           return;
@@ -483,10 +1018,11 @@ export const MediaLibraryView: React.FC = () => {
         }
       }
 
+      if (isComposingEvent(e)) return;
       if (showTagManager || showBatchTagModal || singleTagTarget || renameFileTarget) return;
 
-      const mod = e.metaKey || e.ctrlKey;
-      if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k') {
+      const platform = useStudioStore.getState().snapshot?.platform ?? 'darwin';
+      if (isPrimaryMod(e, platform) && !e.altKey && !e.shiftKey && matchPhysicalKey(e, 'KeyK')) {
         e.preventDefault();
         searchInputRef.current?.focus();
         searchInputRef.current?.select();
@@ -494,16 +1030,10 @@ export const MediaLibraryView: React.FC = () => {
         return;
       }
 
-      const target = e.target as HTMLElement | null;
-      const isInputFocused =
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT' ||
-          target.isContentEditable);
-      if (isInputFocused) return;
+      if (isEditableKeyboardTarget(e.target)) return;
 
       if (e.code === 'Space') {
+        if (e.repeat) return;
         e.preventDefault();
         if (lightboxPath) {
           setLightboxPath(null);
@@ -541,7 +1071,8 @@ export const MediaLibraryView: React.FC = () => {
     showTagManager,
     showBatchTagModal,
     singleTagTarget,
-    renameFileTarget
+    renameFileTarget,
+    editingFontAlias
   ]);
 
   const pickedEntries = useMemo(
@@ -565,8 +1096,25 @@ export const MediaLibraryView: React.FC = () => {
     search.trim() ||
       selectedTags.length > 0 ||
       (section === 'effects' && kindFilter !== 'all') ||
+      (section === 'fonts' && fontFormatFilter !== 'all') ||
       selectedFolder
   );
+
+  const switchSection = (next: MediaLibrarySection) => {
+    setSection(next);
+    setSelectedFolder('');
+    setSelectedPaths({});
+    setSelectedTags([]);
+    setKindFilter('all');
+    setFontFormatFilter('all');
+    if (next === 'fonts' && sortBy === 'duration') {
+      setSortBy('name');
+    }
+    setDrawerOpen(false);
+    setInspectFilePath(null);
+    setLightboxPath(null);
+    setEditingFontAlias(null);
+  };
 
   const toggleTagFilter = (tagName: string) => {
     setSelectedTags((prev) =>
@@ -580,25 +1128,64 @@ export const MediaLibraryView: React.FC = () => {
     if (snap) useStudioStore.getState().setSnapshot(snap);
   };
 
-  const handleImportExternal = async () => {
+  const ingestPathsForActiveSection = async (paths: string[], targetRelPath: string) => {
+    if (paths.length === 0) return;
+    if (section === 'fonts' && !hasMainFontsSection) {
+      const res = await window.dramacut.importEffectsFonts(paths);
+      useStudioStore.getState().setSnapshot(res.snapshot);
+      return;
+    }
+    const res = await window.dramacut.ingestPathsToMediaLibrary(paths, section, targetRelPath);
+    useStudioStore.getState().setSnapshot(res.snapshot);
+  };
+
+  const handleImportExternal = async (options?: { pickFilesOnly?: boolean }) => {
     try {
+      const isFontFiles = section === 'fonts' && Boolean(options?.pickFilesOnly);
       const paths = await window.dramacut.pickFilesOrFolders({
-        title: `导入到「${section === 'effects' ? '特效素材' : '剧情素材'}」`,
+        title: isFontFiles
+          ? '选择要导入的字体文件（.ttf / .otf / .woff / .woff2）'
+          : `导入文件夹到「${sectionDisplayTitle(section)}」`,
         multiple: true,
-        directories: true
+        directories: !isFontFiles,
+        filters: isFontFiles
+          ? [{ name: '字体文件', extensions: ['ttf', 'otf', 'woff', 'woff2'] }]
+          : undefined
       });
-      if (paths.length > 0) {
-        const res = await window.dramacut.ingestPathsToMediaLibrary(paths, section, selectedFolder);
-        useStudioStore.getState().setSnapshot(res.snapshot);
-      }
+      await ingestPathsForActiveSection(paths, selectedFolder);
     } catch (err) {
       await reportDirectError(err);
     }
   };
 
+  const handleApplyFontToEffects = async (font: EffectsFontItem | null, file: LocalMediaFile) => {
+    const fallbackId = file.folderRelativePath
+      ? `${file.folderRelativePath}/${file.fileName}`
+      : file.fileName;
+    const fontId = font?.id ?? fallbackId;
+    const fontLabel = font?.displayName ?? pathStem(file.fileName);
+    const snap = await runStudioAction(() =>
+      window.dramacut.addEffectsBuiltinLayer('text', {
+        textVariant: 'title',
+        fontId,
+        fontLabel
+      })
+    );
+    if (snap) setActiveModule('effects');
+  };
+
+  const handleCommitFontAlias = async (fontId: string, nextAlias: string) => {
+    const snap = await runStudioAction(() => window.dramacut.renameEffectsFont(fontId, nextAlias));
+    if (snap) setEditingFontAlias(null);
+  };
+
   const handleCreateCategory = async () => {
     const trimmed = newCategoryName.trim();
     if (!trimmed) return;
+    if (section === 'fonts' && !hasMainFontsSection) {
+      await reportDirectError('主进程尚未更新，请重启应用以启用字体子分类目录管理。');
+      return;
+    }
     try {
       const res = await window.dramacut.createMediaCategory(section, trimmed, selectedFolder);
       useStudioStore.getState().setSnapshot(res.snapshot);
@@ -615,6 +1202,10 @@ export const MediaLibraryView: React.FC = () => {
     const trimmed = nextText.trim();
     setRenamingFolder(null);
     if (!trimmed || trimmed === originalTitle) return;
+    if (section === 'fonts' && !hasMainFontsSection) {
+      await reportDirectError('主进程尚未更新，请重启应用以启用字体子分类目录管理。');
+      return;
+    }
     try {
       const res = await window.dramacut.renameMediaCategory(section, folderRelPath, trimmed);
       useStudioStore.getState().setSnapshot(res.snapshot);
@@ -663,6 +1254,10 @@ export const MediaLibraryView: React.FC = () => {
 
   const renderInspectorPanel = (entry: (typeof enrichedEntries)[number], isLightbox: boolean) => {
     const m = entry.thumbMeta;
+    const isFont = section === 'fonts' || entry.file.kind === 'font';
+    const fontMeta = entry.fontMeta;
+    const usedByLabels = fontMeta ? usedFontMap.get(fontMeta.id) ?? [] : [];
+    const isEditingAlias = Boolean(fontMeta && editingFontAlias?.fontId === fontMeta.id);
     const isBank = entry.tags.some((t) => t.includes('到账') || t.includes('银行'));
     return (
       <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
@@ -679,13 +1274,19 @@ export const MediaLibraryView: React.FC = () => {
           }}
         >
           <strong style={{ fontSize: 12.5 }}>
-            {isLightbox ? '素材详情与标签' : '素材预览与标签'}
+            {isFont
+              ? isLightbox
+                ? '字体详情与名称'
+                : '字体预览与详情'
+              : isLightbox
+                ? '素材详情与标签'
+                : '素材预览与标签'}
           </strong>
           <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
             {!isLightbox && (
               <button
                 className="dc-btn dc-btn-xs"
-                title="居中大屏预览 (Space)"
+                title={isFont ? '居中大屏试字 (Space)' : '居中大屏预览 (Space)'}
                 onClick={() => setLightboxPath(entry.file.path)}
               >
                 <Maximize2 size={11} />
@@ -694,7 +1295,11 @@ export const MediaLibraryView: React.FC = () => {
             )}
             <button
               className="dc-btn dc-btn-xs"
-              onClick={() => (isLightbox ? setLightboxPath(null) : setDrawerOpen(false))}
+              onClick={() => {
+                setEditingFontAlias(null);
+                if (isLightbox) setLightboxPath(null);
+                else setDrawerOpen(false);
+              }}
             >
               <X size={12} />
             </button>
@@ -713,29 +1318,125 @@ export const MediaLibraryView: React.FC = () => {
             gap: 12
           }}
         >
-          {!isLightbox && !lightboxPath && <InspectorMediaPlayer file={entry.file} maxHeight={210} />}
+          {!isLightbox && !lightboxPath && (
+            isFont ? (
+              <FontInspectorStage
+                file={entry.file}
+                font={fontMeta}
+                previewText={fontPreviewText}
+                isLightbox={false}
+              />
+            ) : (
+              <InspectorMediaPlayer file={entry.file} maxHeight={210} />
+            )
+          )}
 
-          {/* File Name + Rename */}
+          {/* Title / Display Alias (Font) or File Name + Rename */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-            <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 6 }}>
-              <div style={{ fontSize: 12.5, fontWeight: 700, wordBreak: 'break-all', lineHeight: 1.35 }}>
-                {entry.file.fileName}
+            {isFont && fontMeta ? (
+              isEditingAlias && editingFontAlias ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <div style={{ fontSize: 10.5, color: 'var(--text-tertiary)' }}>
+                    编辑字体展示名称（保存在 .dramacut-fonts.json，不修改原文件）
+                  </div>
+                  <input
+                    className="dc-input"
+                    autoFocus
+                    value={editingFontAlias.draft}
+                    onChange={(e) =>
+                      setEditingFontAlias({ fontId: fontMeta.id, draft: e.target.value })
+                    }
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                        void handleCommitFontAlias(fontMeta.id, editingFontAlias.draft);
+                      } else if (e.key === 'Escape') {
+                        e.stopPropagation();
+                        setEditingFontAlias(null);
+                      }
+                    }}
+                  />
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                    <button
+                      type="button"
+                      className="dc-btn dc-btn-xs dc-btn-primary"
+                      onClick={() =>
+                        void handleCommitFontAlias(fontMeta.id, editingFontAlias.draft)
+                      }
+                    >
+                      保存名称
+                    </button>
+                    {fontMeta.customName && (
+                      <button
+                        type="button"
+                        className="dc-btn dc-btn-xs"
+                        title={`恢复自动识别名称：${fontMeta.detectedName}`}
+                        onClick={() => void handleCommitFontAlias(fontMeta.id, '')}
+                      >
+                        <RotateCcw size={10} />
+                        还原
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="dc-btn dc-btn-xs"
+                      onClick={() => setEditingFontAlias(null)}
+                    >
+                      取消
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 6 }}>
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ fontSize: 13, fontWeight: 700, wordBreak: 'break-word', lineHeight: 1.35 }}>
+                      {fontMeta.displayName}
+                    </div>
+                    <div
+                      className="truncate"
+                      title={entry.file.fileName}
+                      style={{ fontSize: 10.5, color: 'var(--text-tertiary)', marginTop: 2 }}
+                    >
+                      文件：{entry.file.fileName}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="dc-btn dc-btn-xs"
+                    style={{ flexShrink: 0 }}
+                    title="修改展示名称（别名）"
+                    onClick={() =>
+                      setEditingFontAlias({
+                        fontId: fontMeta.id,
+                        draft: fontMeta.displayName
+                      })
+                    }
+                  >
+                    <Pencil size={10} />
+                    改名
+                  </button>
+                </div>
+              )
+            ) : (
+              <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 6 }}>
+                <div style={{ fontSize: 12.5, fontWeight: 700, wordBreak: 'break-all', lineHeight: 1.35 }}>
+                  {entry.file.fileName}
+                </div>
+                <button
+                  className="dc-btn dc-btn-xs"
+                  style={{ flexShrink: 0 }}
+                  title="重命名文件"
+                  onClick={() =>
+                    setRenameFileTarget({
+                      file: entry.file,
+                      text: pathStem(entry.file.fileName),
+                      error: ''
+                    })
+                  }
+                >
+                  <Pencil size={10} />
+                </button>
               </div>
-              <button
-                className="dc-btn dc-btn-xs"
-                style={{ flexShrink: 0 }}
-                title="重命名文件"
-                onClick={() =>
-                  setRenameFileTarget({
-                    file: entry.file,
-                    text: pathStem(entry.file.fileName),
-                    error: ''
-                  })
-                }
-              >
-                <Pencil size={10} />
-              </button>
-            </div>
+            )}
 
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6, fontSize: 11 }}>
               <div style={{ padding: '5px 8px', borderRadius: 6, background: 'var(--card)', border: '1px solid var(--border)' }}>
@@ -748,16 +1449,18 @@ export const MediaLibraryView: React.FC = () => {
               </div>
               <div style={{ padding: '5px 8px', borderRadius: 6, background: 'var(--card)', border: '1px solid var(--border)' }}>
                 <div style={{ fontSize: 10, color: 'var(--text-tertiary)' }}>
-                  {entry.file.kind === 'image' ? '画面尺寸' : '时长 / 规格'}
+                  {isFont ? '字体格式' : entry.file.kind === 'image' ? '画面尺寸' : '时长 / 规格'}
                 </div>
                 <div className="mono" style={{ marginTop: 1 }}>
-                  {entry.file.kind === 'image'
-                    ? m && m.width > 0
-                      ? `${m.width}×${m.height}`
-                      : entry.file.fileExtension.toUpperCase()
-                    : m && m.duration > 0
-                      ? `${clock(m.duration)}${m.width > 0 ? ` · ${m.width}×${m.height}` : ''}`
-                      : entry.file.fileExtension.toUpperCase()}
+                  {isFont
+                    ? entry.file.fileExtension.toUpperCase()
+                    : entry.file.kind === 'image'
+                      ? m && m.width > 0
+                        ? `${m.width}×${m.height}`
+                        : entry.file.fileExtension.toUpperCase()
+                      : m && m.duration > 0
+                        ? `${clock(m.duration)}${m.width > 0 ? ` · ${m.width}×${m.height}` : ''}`
+                        : entry.file.fileExtension.toUpperCase()}
                 </div>
               </div>
               <div style={{ padding: '5px 8px', borderRadius: 6, background: 'var(--card)', border: '1px solid var(--border)' }}>
@@ -765,6 +1468,57 @@ export const MediaLibraryView: React.FC = () => {
                 <div style={{ marginTop: 1 }}>{formatShortDate(entry.file.modifiedAt)}</div>
               </div>
             </div>
+
+            {/* Extra Font Info & Usage Card */}
+            {isFont && fontMeta && (
+              <div
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                  paddingTop: 8,
+                  borderTop: '1px solid var(--border)'
+                }}
+              >
+                <div
+                  style={{
+                    padding: '6px 8px',
+                    borderRadius: 6,
+                    background: 'var(--card)',
+                    border: '1px solid var(--border)',
+                    fontSize: 11,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 3
+                  }}
+                >
+                  <div style={{ fontSize: 10, color: 'var(--text-tertiary)' }}>内嵌识别名称</div>
+                  <div style={{ wordBreak: 'break-word' }}>{fontMeta.detectedName}</div>
+                </div>
+
+                {usedByLabels.length > 0 && (
+                  <div
+                    style={{
+                      padding: '6px 8px',
+                      borderRadius: 6,
+                      background: 'color-mix(in srgb, var(--accent) 12%, var(--card))',
+                      border: '1px solid color-mix(in srgb, var(--accent) 35%, transparent)',
+                      fontSize: 11,
+                      color: 'var(--text-primary)'
+                    }}
+                  >
+                    <span style={{ color: 'var(--accent)', fontWeight: 600 }}>
+                      当前项目使用中（{usedByLabels.length} 处）：
+                    </span>
+                    {usedByLabels.join('、')}
+                  </div>
+                )}
+
+                <div style={{ fontSize: 10.5, color: 'var(--text-tertiary)', lineHeight: 1.45 }}>
+                  此字体已自动同步至特效台文字与字幕字体选择器，换机或共享素材库时随「字体」目录便携迁移。
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Inline Tag Editor (Effects Section Only) */}
@@ -943,6 +1697,15 @@ export const MediaLibraryView: React.FC = () => {
               <Wand2 size={13} />
               加入特效台
             </button>
+          ) : section === 'fonts' ? (
+            <button
+              className="dc-btn dc-btn-primary"
+              style={{ flex: 1 }}
+              onClick={() => void handleApplyFontToEffects(entry.fontMeta, entry.file)}
+            >
+              <Type size={13} />
+              用此字体加文字
+            </button>
           ) : (
             <button
               className="dc-btn dc-btn-primary"
@@ -1061,54 +1824,42 @@ export const MediaLibraryView: React.FC = () => {
             </button>
           </div>
 
-          {/* Section Switch */}
-          <div style={{ display: 'flex', gap: 4 }}>
-            <button
-              className={`dc-btn dc-btn-xs ${section === 'effects' ? 'dc-btn-primary' : ''}`}
-              style={{ flex: 1 }}
-              onClick={() => {
-                setSection('effects');
-                setSelectedFolder('');
-                setSelectedPaths({});
-                setSelectedTags([]);
-                setKindFilter('all');
-                setDrawerOpen(false);
-                setInspectFilePath(null);
-              }}
-            >
-              特效素材 ({ml.effects.files.length})
-            </button>
-            <button
-              className={`dc-btn dc-btn-xs ${section === 'drama' ? 'dc-btn-primary' : ''}`}
-              style={{ flex: 1 }}
-              onClick={() => {
-                setSection('drama');
-                setSelectedFolder('');
-                setSelectedPaths({});
-                setSelectedTags([]);
-                setKindFilter('all');
-                setDrawerOpen(false);
-                setInspectFilePath(null);
-              }}
-            >
-              剧情素材 ({ml.drama.files.length})
-            </button>
-          </div>
-
-          {/* Import Operation Switch */}
-          <div style={{ display: 'flex', gap: 4 }}>
-            {(['复制（保留原件）', '移动（省空间）'] as const).map((op) => (
-              <button
-                key={op}
-                className={`dc-btn dc-btn-xs ${snapshot.mediaImportOperation === op ? 'dc-btn-primary' : ''}`}
-                style={{ flex: 1, fontSize: 10.5 }}
-                onClick={() =>
-                  void runStudioAction(() => window.dramacut.setMediaImportOperation(op))
-                }
-              >
-                {op === '复制（保留原件）' ? '导入: 复制' : '导入: 移动'}
-              </button>
-            ))}
+          {/* Section Switch (Effects / Drama / Fonts) */}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 4 }}>
+            {(
+              [
+                { id: 'effects', label: '特效素材', count: ml.effects.files.length },
+                { id: 'drama', label: '剧情素材', count: ml.drama.files.length },
+                { id: 'fonts', label: '字体素材', count: fontsSnap.files.length }
+              ] as const
+            ).map((tab) => {
+              const active = section === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  className={`dc-btn dc-btn-xs ${active ? 'dc-btn-primary' : ''}`}
+                  style={{
+                    flexDirection: 'column',
+                    gap: 1,
+                    padding: '5px 3px',
+                    height: 'auto',
+                    lineHeight: 1.2
+                  }}
+                  onClick={() => switchSection(tab.id)}
+                >
+                  <span style={{ fontSize: 11, fontWeight: active ? 600 : 500 }}>{tab.label}</span>
+                  <span
+                    className="mono"
+                    style={{
+                      fontSize: 10,
+                      opacity: active ? 0.9 : 0.6
+                    }}
+                  >
+                    {tab.count}
+                  </span>
+                </button>
+              );
+            })}
           </div>
 
           {/* New Category Input */}
@@ -1187,8 +1938,8 @@ export const MediaLibraryView: React.FC = () => {
             }}
           >
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-              <FolderOpen size={13} />
-              全部{section === 'effects' ? '特效' : '剧情'}
+              {section === 'fonts' ? <Type size={13} /> : <FolderOpen size={13} />}
+              全部{sectionShortTitle(section)}
             </span>
             <span style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
               {activeSnap.files.length}
@@ -1216,12 +1967,7 @@ export const MediaLibraryView: React.FC = () => {
                       .filter(Boolean);
                     if (paths.length > 0) {
                       try {
-                        const res = await window.dramacut.ingestPathsToMediaLibrary(
-                          paths,
-                          section,
-                          folder.relativePath
-                        );
-                        useStudioStore.getState().setSnapshot(res.snapshot);
+                        await ingestPathsForActiveSection(paths, folder.relativePath);
                       } catch (err) {
                         await reportDirectError(err);
                       }
@@ -1304,12 +2050,28 @@ export const MediaLibraryView: React.FC = () => {
                     </button>
                     <button
                       title="移到废纸篓"
-                      onClick={(e) => {
+                      onClick={async (e) => {
                         e.stopPropagation();
-                        void runStudioAction(() =>
+                        if (section === 'fonts' && !hasMainFontsSection) {
+                          void reportDirectError('主进程尚未更新，请重启应用以启用字体子分类目录管理。');
+                          return;
+                        }
+                        const countHint = folder.count > 0 ? `（含 ${folder.count} 个素材）` : '';
+                        const ok = await requestConfirm({
+                          title: '移入系统废纸篓',
+                          message: `确定将分类目录「${folder.title}」${countHint}移入系统废纸篓吗？`,
+                          confirmLabel: '移入废纸篓',
+                          danger: true
+                        });
+                        if (!ok) {
+                          return;
+                        }
+                        const snap = await runStudioAction(() =>
                           window.dramacut.trashMediaCategory(section, folder.relativePath)
                         );
-                        if (selectedFolder === folder.relativePath) setSelectedFolder('');
+                        if (snap && !snap.issue && selectedFolder === folder.relativePath) {
+                          setSelectedFolder('');
+                        }
                       }}
                       style={{ color: 'var(--text-tertiary)' }}
                     >
@@ -1415,7 +2177,9 @@ export const MediaLibraryView: React.FC = () => {
                   placeholder={
                     section === 'effects'
                       ? '搜索文件名、标签、拼音(如 jby)、#标签、空格多词…'
-                      : '搜索剧集名、目录、拼音首字母、空格多词…'
+                      : section === 'fonts'
+                        ? '搜索字体名、文件名、格式(ttf/otf)、目录、拼音…'
+                        : '搜索剧集名、目录、拼音首字母、空格多词…'
                   }
                   value={search}
                   onFocus={() => setSearchFocused(true)}
@@ -1664,6 +2428,47 @@ export const MediaLibraryView: React.FC = () => {
                 </div>
               )}
 
+              {/* Font Format Filter (Fonts Only) */}
+              {section === 'fonts' && (
+                <div
+                  style={{
+                    display: 'inline-flex',
+                    padding: 2,
+                    borderRadius: 7,
+                    background: 'var(--card)',
+                    border: '1px solid var(--border)',
+                    gap: 2
+                  }}
+                >
+                  {(
+                    [
+                      ['all', '全部'],
+                      ['ttf', 'TTF'],
+                      ['otf', 'OTF'],
+                      ['woff', 'WOFF']
+                    ] as const
+                  ).map(([val, lbl]) => (
+                    <button
+                      key={val}
+                      onClick={() => setFontFormatFilter(val)}
+                      style={{
+                        padding: '3px 8px',
+                        borderRadius: 5,
+                        fontSize: 11,
+                        fontWeight: fontFormatFilter === val ? 600 : 400,
+                        background:
+                          fontFormatFilter === val
+                            ? 'color-mix(in srgb, var(--accent) 18%, transparent)'
+                            : 'transparent',
+                        color: fontFormatFilter === val ? 'var(--accent)' : 'var(--text-secondary)'
+                      }}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+              )}
+
               {/* Sort Control */}
               <div style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
                 <select
@@ -1675,7 +2480,7 @@ export const MediaLibraryView: React.FC = () => {
                   <option value="modifiedAt">按修改时间</option>
                   <option value="name">按名称</option>
                   <option value="size">按文件大小</option>
-                  <option value="duration">按时长</option>
+                  {section !== 'fonts' && <option value="duration">按时长</option>}
                 </select>
                 <button
                   className="dc-btn dc-btn-xs"
@@ -1704,13 +2509,34 @@ export const MediaLibraryView: React.FC = () => {
               >
                 全选 / 反选
               </button>
-              <button
-                className="dc-btn dc-btn-primary dc-btn-xs"
-                onClick={() => void handleImportExternal()}
-              >
-                <FolderPlus size={12} />
-                导入素材
-              </button>
+              {section === 'fonts' ? (
+                <>
+                  <button
+                    className="dc-btn dc-btn-xs"
+                    title="选择包含字体的文件夹递归导入（保留原件）"
+                    onClick={() => void handleImportExternal({ pickFilesOnly: false })}
+                  >
+                    <FolderPlus size={12} />
+                    导入文件夹
+                  </button>
+                  <button
+                    className="dc-btn dc-btn-primary dc-btn-xs"
+                    title="选择 .ttf / .otf / .woff / .woff2 字体文件导入（保留原件）"
+                    onClick={() => void handleImportExternal({ pickFilesOnly: true })}
+                  >
+                    <Plus size={12} />
+                    导入字体
+                  </button>
+                </>
+              ) : (
+                <button
+                  className="dc-btn dc-btn-primary dc-btn-xs"
+                  onClick={() => void handleImportExternal()}
+                >
+                  <FolderPlus size={12} />
+                  导入素材
+                </button>
+              )}
             </div>
           </div>
 
@@ -1800,6 +2626,100 @@ export const MediaLibraryView: React.FC = () => {
             </div>
           )}
 
+          {/* Row 2 (Fonts): Live Font Specimen Preview Bar */}
+          {section === 'fonts' && (
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+                flexWrap: 'wrap'
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: 1, minWidth: 260 }}>
+                <span
+                  style={{
+                    fontSize: 11,
+                    color: 'var(--text-secondary)',
+                    fontWeight: 500,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    flexShrink: 0
+                  }}
+                >
+                  <Type size={12} color="var(--accent)" />
+                  样字预览
+                </span>
+                <div style={{ position: 'relative', flex: 1, maxWidth: 320 }}>
+                  <input
+                    className="dc-input"
+                    value={fontPreviewText}
+                    onChange={(e) => setFontPreviewText(e.target.value)}
+                    placeholder="留空按字体名预览，输入文字可横向对比…"
+                    style={{
+                      width: '100%',
+                      padding: fontPreviewText ? '3px 24px 3px 8px' : '3px 8px',
+                      fontSize: 11.5
+                    }}
+                  />
+                  {fontPreviewText && (
+                    <button
+                      type="button"
+                      title="清空样字（恢复按字体名预览）"
+                      onClick={() => setFontPreviewText('')}
+                      style={{
+                        position: 'absolute',
+                        right: 5,
+                        top: '50%',
+                        transform: 'translateY(-50%)',
+                        width: 16,
+                        height: 16,
+                        borderRadius: '50%',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        color: 'var(--text-tertiary)'
+                      }}
+                    >
+                      <X size={11} />
+                    </button>
+                  )}
+                </div>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
+                  {FONT_PREVIEW_SAMPLES.map((s) => (
+                    <button
+                      key={s.label}
+                      type="button"
+                      className={`dc-btn dc-btn-xs ${fontPreviewText === s.text ? 'dc-btn-primary' : ''}`}
+                      style={{ borderRadius: 999, padding: '1px 8px', fontSize: 10.5 }}
+                      onClick={() => setFontPreviewText((cur) => (cur === s.text ? '' : s.text))}
+                    >
+                      {s.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                <span style={{ fontSize: 10.5, color: 'var(--text-tertiary)' }}>字号</span>
+                <input
+                  type="range"
+                  min={16}
+                  max={34}
+                  step={2}
+                  value={fontPreviewSize}
+                  onChange={(e) => setFontPreviewSize(Number(e.target.value))}
+                  style={{ width: 82, accentColor: 'var(--accent)', cursor: 'pointer' }}
+                />
+                <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-secondary)', minWidth: 30 }}>
+                  {fontPreviewSize}px
+                </span>
+              </div>
+            </div>
+          )}
+
           {/* Compact Results Summary Line */}
           <div
             style={{
@@ -1812,11 +2732,12 @@ export const MediaLibraryView: React.FC = () => {
           >
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <span>
-                共 <strong style={{ color: 'var(--text-primary)' }}>{filteredEntries.length}</strong> 项
+                共 <strong style={{ color: 'var(--text-primary)' }}>{filteredEntries.length}</strong>{' '}
+                {section === 'fonts' ? '款' : '项'}
                 {selectedFolder && (!search.trim() || searchScope === 'folder')
                   ? ` · 目录「${selectedFolder}」`
                   : search.trim() && selectedFolder && searchScope === 'section'
-                    ? ` · 已自动搜遍全部${section === 'effects' ? '特效素材' : '剧情素材'}`
+                    ? ` · 已自动搜遍全部${sectionDisplayTitle(section)}`
                     : ''}
               </span>
               {selectedTags.length > 0 && (
@@ -1831,6 +2752,7 @@ export const MediaLibraryView: React.FC = () => {
                     setSearch('');
                     setSelectedTags([]);
                     setKindFilter('all');
+                    setFontFormatFilter('all');
                     setSelectedFolder('');
                   }}
                 >
@@ -1838,12 +2760,28 @@ export const MediaLibraryView: React.FC = () => {
                 </button>
               )}
             </div>
-            <span>单击预览打标 · 双击或按 Space 大屏看 · 右键更多操作</span>
+            <span>
+              {section === 'fonts'
+                ? '单击看详情改名 · 双击或按 Space 大屏试字 · 拖入 .ttf/.otf/.woff/.woff2 自动复制入库'
+                : '单击预览打标 · 双击或按 Space 大屏看 · 右键更多操作'}
+            </span>
           </div>
         </div>
 
+        {/* GALLERY + DRAWER REGION (Positioned strictly below top toolbar - BUG-077) */}
+        <div
+          style={{
+            flex: 1,
+            minHeight: 0,
+            position: 'relative',
+            display: 'flex',
+            flexDirection: 'column',
+            overflow: 'hidden'
+          }}
+        >
         {/* IMMERSIVE COVER GALLERY */}
         <div
+          ref={galleryVirtual.containerRef}
           onDragOver={(e) => {
             if (e.dataTransfer.types.includes('Files')) {
               e.preventDefault();
@@ -1866,12 +2804,7 @@ export const MediaLibraryView: React.FC = () => {
               .filter(Boolean);
             if (paths.length > 0) {
               try {
-                const res = await window.dramacut.ingestPathsToMediaLibrary(
-                  paths,
-                  section,
-                  selectedFolder
-                );
-                useStudioStore.getState().setSnapshot(res.snapshot);
+                await ingestPathsForActiveSection(paths, selectedFolder);
               } catch (err) {
                 await reportDirectError(err);
               }
@@ -1901,8 +2834,10 @@ export const MediaLibraryView: React.FC = () => {
             >
               <div style={{ fontSize: 13, color: 'var(--text-secondary)', fontWeight: 500 }}>
                 {hasAnyFilter
-                  ? '没有找到匹配的素材'
-                  : '当前分类下暂无素材，可拖拽文件进来或点击右上角「导入素材」'}
+                  ? `没有找到匹配的${section === 'fonts' ? '字体' : '素材'}`
+                  : section === 'fonts'
+                    ? '当前目录下暂无字体，可拖入 .ttf / .otf / .woff / .woff2 文件或文件夹，或点击右上角「导入字体」'
+                    : '当前分类下暂无素材，可拖拽文件进来或点击右上角「导入素材」'}
               </div>
               {hasAnyFilter && (
                 <div style={{ display: 'flex', gap: 8 }}>
@@ -1911,7 +2846,7 @@ export const MediaLibraryView: React.FC = () => {
                       className="dc-btn dc-btn-primary dc-btn-xs"
                       onClick={() => setSearchScope('section')}
                     >
-                      扩大到全部{section === 'effects' ? '特效' : '剧情'}搜索
+                      扩大到全部{sectionShortTitle(section)}搜索
                     </button>
                   )}
                   <button
@@ -1920,6 +2855,7 @@ export const MediaLibraryView: React.FC = () => {
                       setSearch('');
                       setSelectedTags([]);
                       setKindFilter('all');
+                      setFontFormatFilter('all');
                       setSelectedFolder('');
                     }}
                   >
@@ -1928,6 +2864,7 @@ export const MediaLibraryView: React.FC = () => {
                 </div>
               )}
               {!hasAnyFilter &&
+                section !== 'fonts' &&
                 ml.allVideosForStitch.files.length >
                   ml.effects.files.length + ml.drama.files.length && (
                   <div
@@ -1960,19 +2897,31 @@ export const MediaLibraryView: React.FC = () => {
                 )}
             </div>
           ) : (
+            <>
+            {galleryVirtual.topSpacerPx > 0 && (
+              <div style={{ height: galleryVirtual.topSpacerPx }} />
+            )}
             <div
               style={{
                 display: 'grid',
                 gridTemplateColumns:
-                  section === 'effects'
-                    ? 'repeat(auto-fill, minmax(198px, 1fr))'
-                    : 'repeat(auto-fill, minmax(168px, 1fr))',
+                  section === 'fonts'
+                    ? 'repeat(auto-fill, minmax(236px, 1fr))'
+                    : section === 'effects'
+                      ? 'repeat(auto-fill, minmax(198px, 1fr))'
+                      : 'repeat(auto-fill, minmax(168px, 1fr))',
                 gap: 12
               }}
             >
-              {filteredEntries.map((entry, idx) => {
+              {filteredEntries
+                .slice(galleryVirtual.startIndex, galleryVirtual.endIndex)
+                .map((entry, localIdx) => {
+                const idx = galleryVirtual.startIndex + localIdx;
                 const isChecked = Boolean(selectedPaths[entry.file.path]);
                 const isInspecting = inspectFilePath === entry.file.path && drawerOpen;
+                const isFont = section === 'fonts' || entry.file.kind === 'font';
+                const fontMeta = entry.fontMeta;
+                const fontUsedBy = fontMeta ? usedFontMap.get(fontMeta.id) ?? [] : [];
                 const isBank =
                   section === 'effects' &&
                   entry.tags.some((t) => t.includes('到账') || t.includes('银行'));
@@ -2008,103 +2957,167 @@ export const MediaLibraryView: React.FC = () => {
                       flexDirection: 'column'
                     }}
                   >
-                    {/* Adaptive Cover (Effects 4:3 contain + checkerboard / Drama 3:4 cover) */}
-                    <MediaCover
-                      file={entry.file}
-                      aspectRatio={section === 'effects' ? '4 / 3' : '3 / 4'}
-                      fit={section === 'effects' ? 'contain' : 'cover'}
-                      enableHoverPlay
-                      statusBadge={
-                        section === 'effects'
-                          ? entry.verified
-                            ? { label: '已核验', tone: 'success' }
-                            : isBank
-                              ? { label: '待核验', tone: 'warning' }
-                              : null
-                          : null
-                      }
-                      topLeftSlot={
-                        <input
-                          type="checkbox"
-                          checked={isChecked}
-                          onClick={(e) => e.stopPropagation()}
-                          onChange={(e) =>
-                            setSelectedPaths((prev) => ({
-                              ...prev,
-                              [entry.file.path]: e.target.checked
-                            }))
-                          }
-                          style={{ width: 15, height: 15, accentColor: 'var(--accent)', cursor: 'pointer' }}
-                        />
-                      }
-                      topRightSlot={
-                        <button
-                          type="button"
-                          title="大屏预览 (Space)"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setInspectFilePath(entry.file.path);
-                            setLightboxPath(entry.file.path);
-                          }}
-                          style={{
-                            width: 24,
-                            height: 24,
-                            borderRadius: 6,
-                            background: 'rgba(6, 8, 12, 0.72)',
-                            color: '#FFFFFF',
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            justifyContent: 'center'
-                          }}
-                        >
-                          <Maximize2 size={12} />
-                        </button>
-                      }
-                      bottomActionSlot={
-                        section === 'effects' ? (
+                    {/* Adaptive Cover: Font Specimen Stage vs MediaCover */}
+                    {isFont ? (
+                      <FontSpecimenCover
+                        file={entry.file}
+                        font={fontMeta}
+                        previewText={fontPreviewText}
+                        previewSize={fontPreviewSize}
+                        usedByLabels={fontUsedBy}
+                        topLeftSlot={
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={(e) =>
+                              setSelectedPaths((prev) => ({
+                                ...prev,
+                                [entry.file.path]: e.target.checked
+                              }))
+                            }
+                            style={{ width: 15, height: 15, accentColor: 'var(--accent)', cursor: 'pointer' }}
+                          />
+                        }
+                        topRightSlot={
+                          <button
+                            type="button"
+                            title="大屏试字 (Space)"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setInspectFilePath(entry.file.path);
+                              setLightboxPath(entry.file.path);
+                            }}
+                            style={{
+                              width: 24,
+                              height: 24,
+                              borderRadius: 6,
+                              background: 'rgba(6, 8, 12, 0.72)',
+                              color: '#FFFFFF',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              justifyContent: 'center'
+                            }}
+                          >
+                            <Maximize2 size={12} />
+                          </button>
+                        }
+                        bottomActionSlot={
                           <button
                             type="button"
                             className="dc-btn dc-btn-primary dc-btn-xs"
                             style={{ width: '100%' }}
-                            onClick={async (e) => {
+                            onClick={(e) => {
                               e.stopPropagation();
-                              const snap = await runStudioAction(() =>
-                                window.dramacut.addEffectsLayerFromMediaFile(entry.file, 0)
-                              );
-                              if (snap) setActiveModule('effects');
+                              void handleApplyFontToEffects(fontMeta, entry.file);
                             }}
                           >
-                            <Wand2 size={11} />
-                            加入特效台
+                            <Type size={11} />
+                            用此字体加文字
                           </button>
-                        ) : (
+                        }
+                      />
+                    ) : (
+                      <MediaCover
+                        file={entry.file}
+                        aspectRatio={section === 'effects' ? '4 / 3' : '3 / 4'}
+                        fit={section === 'effects' ? 'contain' : 'cover'}
+                        enableHoverPlay
+                        statusBadge={
+                          section === 'effects'
+                            ? entry.verified
+                              ? { label: '已核验', tone: 'success' }
+                              : isBank
+                                ? { label: '待核验', tone: 'warning' }
+                                : null
+                            : null
+                        }
+                        topLeftSlot={
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={(e) =>
+                              setSelectedPaths((prev) => ({
+                                ...prev,
+                                [entry.file.path]: e.target.checked
+                              }))
+                            }
+                            style={{ width: 15, height: 15, accentColor: 'var(--accent)', cursor: 'pointer' }}
+                          />
+                        }
+                        topRightSlot={
                           <button
                             type="button"
-                            className="dc-btn dc-btn-primary dc-btn-xs"
-                            style={{ width: '100%' }}
-                            onClick={async (e) => {
+                            title="大屏预览 (Space)"
+                            onClick={(e) => {
                               e.stopPropagation();
-                              const snap = await runStudioAction(() =>
-                                window.dramacut.addSources([entry.file.path])
-                              );
-                              if (snap) setActiveModule('montage');
+                              setInspectFilePath(entry.file.path);
+                              setLightboxPath(entry.file.path);
+                            }}
+                            style={{
+                              width: 24,
+                              height: 24,
+                              borderRadius: 6,
+                              background: 'rgba(6, 8, 12, 0.72)',
+                              color: '#FFFFFF',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              justifyContent: 'center'
                             }}
                           >
-                            <Sparkles size={11} />
-                            导入混剪
+                            <Maximize2 size={12} />
                           </button>
-                        )
-                      }
-                    />
+                        }
+                        bottomActionSlot={
+                          section === 'effects' ? (
+                            <button
+                              type="button"
+                              className="dc-btn dc-btn-primary dc-btn-xs"
+                              style={{ width: '100%' }}
+                              onClick={async (e) => {
+                                e.stopPropagation();
+                                const snap = await runStudioAction(() =>
+                                  window.dramacut.addEffectsLayerFromMediaFile(entry.file, 0)
+                                );
+                                if (snap) setActiveModule('effects');
+                              }}
+                            >
+                              <Wand2 size={11} />
+                              加入特效台
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="dc-btn dc-btn-primary dc-btn-xs"
+                              style={{ width: '100%' }}
+                              onClick={async (e) => {
+                                e.stopPropagation();
+                                const snap = await runStudioAction(() =>
+                                  window.dramacut.addSources([entry.file.path])
+                                );
+                                if (snap) setActiveModule('montage');
+                              }}
+                            >
+                              <Sparkles size={11} />
+                              导入混剪
+                            </button>
+                          )
+                        }
+                      />
+                    )}
 
                     {/* Card Info Footer */}
                     <div style={{ padding: '8px 9px', display: 'flex', flexDirection: 'column', gap: 5, flex: 1 }}>
                       <div
                         className="truncate"
-                        title={entry.file.fileName}
+                        title={isFont && fontMeta ? `${fontMeta.displayName} (${entry.file.fileName})` : entry.file.fileName}
                         style={{ fontSize: 12, fontWeight: 600 }}
                       >
-                        <HighlightedText text={entry.file.fileName} query={search} />
+                        <HighlightedText
+                          text={isFont && fontMeta ? fontMeta.displayName : entry.file.fileName}
+                          query={search}
+                        />
                       </div>
 
                       <div
@@ -2118,7 +3131,14 @@ export const MediaLibraryView: React.FC = () => {
                         }}
                       >
                         <span className="truncate">
-                          <HighlightedText text={entry.file.folderLabel} query={search} />
+                          <HighlightedText
+                            text={
+                              isFont && entry.file.folderRelativePath === ''
+                                ? entry.file.fileName
+                                : entry.file.folderLabel
+                            }
+                            query={search}
+                          />
                         </span>
                         <span className="mono" style={{ flexShrink: 0 }}>
                           {entry.thumbMeta && entry.thumbMeta.width > 0
@@ -2195,6 +3215,10 @@ export const MediaLibraryView: React.FC = () => {
                 );
               })}
             </div>
+            {galleryVirtual.bottomSpacerPx > 0 && (
+              <div style={{ height: galleryVirtual.bottomSpacerPx }} />
+            )}
+            </>
           )}
         </div>
 
@@ -2236,6 +3260,35 @@ export const MediaLibraryView: React.FC = () => {
 
             {section === 'drama' && pickedEntries.some((e) => e.file.kind === 'video') && (
               <>
+                <button
+                  className="dc-btn dc-btn-primary dc-btn-xs"
+                  style={{ borderRadius: 999 }}
+                  title={
+                    currentProject
+                      ? `将选中的视频批量导入当前项目「${currentProject.name}」并进入混剪台`
+                      : '将选中的视频批量导入当前项目并进入混剪台'
+                  }
+                  onClick={async () => {
+                    const videoPaths = pickedEntries
+                      .filter((e) => e.file.kind === 'video')
+                      .map((e) => e.file.path);
+                    if (videoPaths.length === 0) return;
+                    const snap = await runStudioAction(() =>
+                      window.dramacut.addSources(videoPaths)
+                    );
+                    if (snap) {
+                      setSelectedPaths({});
+                      setActiveModule('montage');
+                    }
+                  }}
+                >
+                  <Sparkles size={11} />
+                  导入混剪
+                </button>
+                <span
+                  aria-hidden="true"
+                  style={{ width: 1, height: 14, background: 'var(--border)' }}
+                />
                 <input
                   className="dc-input"
                   style={{ width: 170, padding: '3px 8px', borderRadius: 999 }}
@@ -2244,8 +3297,9 @@ export const MediaLibraryView: React.FC = () => {
                   onChange={(e) => setNewProjectFromLibName(e.target.value)}
                 />
                 <button
-                  className="dc-btn dc-btn-primary dc-btn-xs"
+                  className="dc-btn dc-btn-xs"
                   style={{ borderRadius: 999 }}
+                  title="以选中的视频新建项目并进入混剪台"
                   onClick={async () => {
                     const videoPaths = pickedEntries
                       .filter((e) => e.file.kind === 'video')
@@ -2263,6 +3317,7 @@ export const MediaLibraryView: React.FC = () => {
                     }
                   }}
                 >
+                  <Plus size={11} />
                   新建项目去剪辑
                 </button>
               </>
@@ -2299,6 +3354,10 @@ export const MediaLibraryView: React.FC = () => {
               className="dc-btn dc-btn-xs"
               style={{ borderRadius: 999 }}
               onClick={async () => {
+                if (section === 'fonts' && !hasMainFontsSection) {
+                  await reportDirectError('主进程尚未更新，请重启应用以启用字体跨目录移动。');
+                  return;
+                }
                 const snap = await runStudioAction(() =>
                   window.dramacut.moveMediaLibraryFiles(
                     pickedEntries.map((e) => e.file.path),
@@ -2344,7 +3403,7 @@ export const MediaLibraryView: React.FC = () => {
               top: 0,
               right: 0,
               bottom: 0,
-              width: Math.min(350, Math.max(290, Math.round(totalBodyW * 0.29))),
+              width: Math.min(350, Math.max(260, Math.round(totalBodyW * 0.29))),
               zIndex: 25,
               background: 'var(--panel)',
               borderLeft: '1px solid var(--border)',
@@ -2357,15 +3416,18 @@ export const MediaLibraryView: React.FC = () => {
             {renderInspectorPanel(inspectEntry, false)}
           </aside>
         )}
+        </div>
       </div>
 
       {/* CARD CONTEXT MENU */}
       {contextMenu && (
         <div
+          ref={clampedContextMenu.ref}
           className="dc-context-menu"
           style={{
-            left: Math.min(contextMenu.x, winSize.w - 196),
-            top: Math.min(contextMenu.y, winSize.h - 240)
+            left: clampedContextMenu.left,
+            top: clampedContextMenu.top,
+            maxHeight: clampedContextMenu.maxHeight
           }}
           onMouseDown={(e) => e.stopPropagation()}
         >
@@ -2398,6 +3460,41 @@ export const MediaLibraryView: React.FC = () => {
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                   <Tag size={13} />
                   编辑标签…
+                </span>
+              </button>
+            </>
+          ) : section === 'fonts' ? (
+            <>
+              <button
+                className="dc-context-item"
+                onClick={async () => {
+                  const target = contextMenu.file;
+                  const fontMeta = effectsFontByPath.get(target.path) ?? null;
+                  setContextMenu(null);
+                  await handleApplyFontToEffects(fontMeta, target);
+                }}
+              >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <Type size={13} color="var(--accent)" />
+                  用此字体加文字
+                </span>
+              </button>
+              <button
+                className="dc-context-item"
+                onClick={() => {
+                  const target = contextMenu.file;
+                  const fontMeta = effectsFontByPath.get(target.path) ?? null;
+                  setContextMenu(null);
+                  setInspectFilePath(target.path);
+                  setDrawerOpen(true);
+                  if (fontMeta) {
+                    setEditingFontAlias({ fontId: fontMeta.id, draft: fontMeta.displayName });
+                  }
+                }}
+              >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <Edit3 size={13} />
+                  修改展示名称…
                 </span>
               </button>
             </>
@@ -2456,7 +3553,7 @@ export const MediaLibraryView: React.FC = () => {
           >
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
               <Maximize2 size={13} />
-              大屏预览 (Space)
+              {section === 'fonts' ? '大屏试字 (Space)' : '大屏预览 (Space)'}
             </span>
           </button>
 
@@ -2609,7 +3706,17 @@ export const MediaLibraryView: React.FC = () => {
               }}
             >
               <div style={{ flex: 1, minHeight: 0, display: 'flex' }}>
-                <InspectorMediaPlayer file={lightboxEntry.file} maxHeight="100%" />
+                {lightboxEntry.file.kind === 'font' ? (
+                  <FontInspectorStage
+                    file={lightboxEntry.file}
+                    font={lightboxEntry.fontMeta}
+                    previewText={fontPreviewText}
+                    onChangePreviewText={setFontPreviewText}
+                    isLightbox
+                  />
+                ) : (
+                  <InspectorMediaPlayer file={lightboxEntry.file} maxHeight="100%" />
+                )}
               </div>
 
               {filteredEntries.length > 1 && lightboxIndex >= 0 && (
@@ -2655,8 +3762,47 @@ export const MediaLibraryView: React.FC = () => {
       )}
 
       {/* RENAME FILE MODAL */}
-      {renameFileTarget && (
-        <div className="dc-modal-backdrop" onClick={() => setRenameFileTarget(null)}>
+      {renameFileTarget && (() => {
+        const submitFileRename = async () => {
+          if (renamingFileSubmitting || !renameFileTarget.text.trim()) return;
+          setRenamingFileSubmitting(true);
+          const oldPath = renameFileTarget.file.path;
+          try {
+            const res = await window.dramacut.renameMediaLibraryFile(
+              oldPath,
+              renameFileTarget.text.trim()
+            );
+            useStudioStore.getState().setSnapshot(res.snapshot);
+            if (inspectFilePath === oldPath) {
+              setInspectFilePath(res.newPath);
+            }
+            if (lightboxPath === oldPath) {
+              setLightboxPath(res.newPath);
+            }
+            setSelectedPaths((prev) => {
+              if (!prev[oldPath]) return prev;
+              const next = { ...prev };
+              delete next[oldPath];
+              next[res.newPath] = true;
+              return next;
+            });
+            setRenameFileTarget(null);
+          } catch (err) {
+            setRenameFileTarget((prev) =>
+              prev ? { ...prev, error: formatIPCError(err) || '重命名失败' } : prev
+            );
+          } finally {
+            setRenamingFileSubmitting(false);
+          }
+        };
+
+        return (
+        <div
+          className="dc-modal-backdrop"
+          onClick={() => {
+            if (!renamingFileSubmitting) setRenameFileTarget(null);
+          }}
+        >
           <div
             className="dc-modal"
             onClick={(e) => e.stopPropagation()}
@@ -2664,41 +3810,31 @@ export const MediaLibraryView: React.FC = () => {
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <strong style={{ fontSize: 14 }}>重命名素材文件</strong>
-              <button onClick={() => setRenameFileTarget(null)}>
+              <button
+                disabled={renamingFileSubmitting}
+                onClick={() => setRenameFileTarget(null)}
+              >
                 <X size={16} />
               </button>
             </div>
             <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
-              原文件名：{renameFileTarget.file.fileName}（自动保留扩展名 .{renameFileTarget.file.fileExtension}，并同步更新项目引用与标签）
+              原文件名：{renameFileTarget.file.fileName}（自动保留扩展名 .{renameFileTarget.file.fileExtension}，并同步更新项目引用与
+              {renameFileTarget.file.kind === 'font' ? '字体别名' : '标签'}）
             </div>
             <input
               className="dc-input"
               autoFocus
+              maxLength={100}
+              disabled={renamingFileSubmitting}
               value={renameFileTarget.text}
               onChange={(e) =>
                 setRenameFileTarget({ ...renameFileTarget, text: e.target.value, error: '' })
               }
-              onKeyDown={async (e) => {
-                if (e.key === 'Enter' && !e.nativeEvent.isComposing && renameFileTarget.text.trim()) {
-                  try {
-                    const res = await window.dramacut.renameMediaLibraryFile(
-                      renameFileTarget.file.path,
-                      renameFileTarget.text.trim()
-                    );
-                    useStudioStore.getState().setSnapshot(res.snapshot);
-                    if (inspectFilePath === renameFileTarget.file.path) {
-                      setInspectFilePath(res.newPath);
-                    }
-                    if (lightboxPath === renameFileTarget.file.path) {
-                      setLightboxPath(res.newPath);
-                    }
-                    setRenameFileTarget(null);
-                  } catch (err) {
-                    setRenameFileTarget({
-                      ...renameFileTarget,
-                      error: err instanceof Error ? err.message : '重命名失败'
-                    });
-                  }
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                  void submitFileRename();
+                } else if (e.key === 'Escape' && !renamingFileSubmitting) {
+                  setRenameFileTarget(null);
                 }
               }}
             />
@@ -2706,40 +3842,25 @@ export const MediaLibraryView: React.FC = () => {
               <div style={{ fontSize: 11.5, color: 'var(--danger)' }}>{renameFileTarget.error}</div>
             )}
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-              <button className="dc-btn" onClick={() => setRenameFileTarget(null)}>
+              <button
+                className="dc-btn"
+                disabled={renamingFileSubmitting}
+                onClick={() => setRenameFileTarget(null)}
+              >
                 取消
               </button>
               <button
                 className="dc-btn dc-btn-primary"
-                disabled={!renameFileTarget.text.trim()}
-                onClick={async () => {
-                  try {
-                    const res = await window.dramacut.renameMediaLibraryFile(
-                      renameFileTarget.file.path,
-                      renameFileTarget.text.trim()
-                    );
-                    useStudioStore.getState().setSnapshot(res.snapshot);
-                    if (inspectFilePath === renameFileTarget.file.path) {
-                      setInspectFilePath(res.newPath);
-                    }
-                    if (lightboxPath === renameFileTarget.file.path) {
-                      setLightboxPath(res.newPath);
-                    }
-                    setRenameFileTarget(null);
-                  } catch (err) {
-                    setRenameFileTarget({
-                      ...renameFileTarget,
-                      error: err instanceof Error ? err.message : '重命名失败'
-                    });
-                  }
-                }}
+                disabled={renamingFileSubmitting || !renameFileTarget.text.trim()}
+                onClick={() => void submitFileRename()}
               >
-                确认重命名
+                {renamingFileSubmitting ? '重命名中…' : '确认重命名'}
               </button>
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* TAG CATALOG MANAGER MODAL */}
       {showTagManager && (

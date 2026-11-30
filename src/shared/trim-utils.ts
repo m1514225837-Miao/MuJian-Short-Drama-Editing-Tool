@@ -6,13 +6,19 @@ export const TRIM_FRAME_STEP = 0.04; // 25fps equivalent frame step
 export const TRIM_BREATH_PAD = 0.15;
 
 export function clampTrimTime(value: number, min: number, max: number): number {
-  if (!Number.isFinite(value)) return min;
-  if (max < min) return min;
-  return Math.max(min, Math.min(max, value));
+  const safeMin = Number.isFinite(min) ? min : 0;
+  const safeMax = Number.isFinite(max) ? max : safeMin;
+  if (safeMax < safeMin) return safeMin;
+  if (value === Number.POSITIVE_INFINITY) return safeMax;
+  if (value === Number.NEGATIVE_INFINITY || Number.isNaN(value)) return safeMin;
+  return Math.max(safeMin, Math.min(safeMax, value));
 }
 
 export function roundTrimTime(value: number): number {
-  return Math.round(value * 100) / 100;
+  if (!Number.isFinite(value)) return value;
+  const scaled = value * 100;
+  if (!Number.isFinite(scaled)) return Math.sign(value) > 0 ? Number.POSITIVE_INFINITY : Number.NEGATIVE_INFINITY;
+  return Math.round(scaled) / 100;
 }
 
 /**
@@ -68,20 +74,21 @@ export function resolveSmartStart(
   duration: number,
   minDur = TRIM_MIN_CLIP_DURATION
 ): { start: number; end: number; shiftedOut: boolean } {
-  const safeDur = Math.max(minDur, duration);
-  const maxStart = Math.max(0, safeDur - minDur);
+  const safeDur = Math.max(0.05, Number.isFinite(duration) ? duration : 0);
+  const effMin = Math.min(minDur, safeDur);
+  const maxStart = Math.max(0, safeDur - effMin);
   const start = roundTrimTime(clampTrimTime(nextStart, 0, maxStart));
-  const prevDur = Math.max(minDur, currentEnd - currentStart);
+  const prevDur = Math.max(effMin, currentEnd - currentStart);
 
-  if (start > currentEnd - minDur) {
+  if (start > currentEnd - effMin) {
     const desiredEnd = start + Math.max(4, prevDur);
-    const end = roundTrimTime(clampTrimTime(desiredEnd, start + minDur, safeDur));
+    const end = roundTrimTime(clampTrimTime(desiredEnd, start + effMin, safeDur));
     return { start, end, shiftedOut: true };
   }
 
   return {
     start,
-    end: roundTrimTime(clampTrimTime(currentEnd, start + minDur, safeDur)),
+    end: roundTrimTime(clampTrimTime(currentEnd, start + effMin, safeDur)),
     shiftedOut: false
   };
 }
@@ -97,18 +104,19 @@ export function resolveSmartEnd(
   duration: number,
   minDur = TRIM_MIN_CLIP_DURATION
 ): { start: number; end: number; shiftedIn: boolean } {
-  const safeDur = Math.max(minDur, duration);
-  const end = roundTrimTime(clampTrimTime(nextEnd, minDur, safeDur));
-  const prevDur = Math.max(minDur, currentEnd - currentStart);
+  const safeDur = Math.max(0.05, Number.isFinite(duration) ? duration : 0);
+  const effMin = Math.min(minDur, safeDur);
+  const end = roundTrimTime(clampTrimTime(nextEnd, effMin, safeDur));
+  const prevDur = Math.max(effMin, currentEnd - currentStart);
 
-  if (end < currentStart + minDur) {
+  if (end < currentStart + effMin) {
     const desiredStart = end - Math.max(4, prevDur);
-    const start = roundTrimTime(clampTrimTime(desiredStart, 0, end - minDur));
+    const start = roundTrimTime(clampTrimTime(desiredStart, 0, end - effMin));
     return { start, end, shiftedIn: true };
   }
 
   return {
-    start: roundTrimTime(clampTrimTime(currentStart, 0, end - minDur)),
+    start: roundTrimTime(clampTrimTime(currentStart, 0, end - effMin)),
     end,
     shiftedIn: false
   };
@@ -280,10 +288,12 @@ export function computeDialogueRangeSelection(
   const hiIdx = Math.max(0, Math.min(dialogues.length - 1, Math.max(idxA, idxB)));
   const pad = breathPad ? TRIM_BREATH_PAD : 0;
 
+  const safeDur = Number.isFinite(duration) && duration > 0 ? duration : 0;
+  const effMin = Math.min(TRIM_MIN_CLIP_DURATION, safeDur);
   const rawStart = dialogues[loIdx].start - pad;
   const rawEnd = dialogues[hiIdx].end + pad;
-  const start = roundTrimTime(clampTrimTime(rawStart, 0, Math.max(0, duration - TRIM_MIN_CLIP_DURATION)));
-  const end = roundTrimTime(clampTrimTime(rawEnd, start + TRIM_MIN_CLIP_DURATION, duration));
+  const start = roundTrimTime(clampTrimTime(rawStart, 0, Math.max(0, safeDur - effMin)));
+  const end = roundTrimTime(clampTrimTime(rawEnd, start + effMin, safeDur));
   return { start, end };
 }
 

@@ -13,13 +13,10 @@ import {
   FolderOpen,
   FolderPlus,
   Gauge,
-  Grid2x2,
   GripVertical,
   Layers,
   Music,
   Package,
-  Pause,
-  Play,
   Plus,
   RotateCcw,
   Save,
@@ -72,6 +69,12 @@ import {
 } from '@shared/types';
 import { clock, modShortcutLabel, resolveIsDark, toMediaURL } from '@shared/theme';
 import {
+  isComposingEvent,
+  isEditableKeyboardTarget,
+  isPrimaryMod,
+  matchPhysicalKey
+} from '@shared/shortcuts';
+import {
   buildEffectsBatchFolderName,
   buildEffectsExportStem,
   getModuleExportDirPreview,
@@ -99,8 +102,10 @@ import {
   getEffectiveLayerForVideo,
   getEffectiveVideoDuration,
   getEffectiveVideoSegments,
+  getLayerAnchorPositionPatch,
   hasCustomVideoCuts,
   isLayerVisibleOnVideo,
+  measureTextLayerLayout,
   normalizeEffectsPoolMeta,
   normalizeEffectsSubtitleConfig,
   normalizePlaybackRate,
@@ -109,11 +114,11 @@ import {
   resolveLayerTimeRange,
   resolvePresetForTags,
   sortLayerKeyframes,
-  timelineToSourceTime,
   upsertLayerKeyframe
 } from '@shared/effects-v2';
 import { matchesMediaSearch } from '@shared/media-search';
 import { formatIPCError, getCurrentProject, runStudioAction, useStudioStore } from '../store/useStudioStore';
+import { useVirtualGrid } from '../hooks/useVirtualWindow';
 import {
   HorizontalSplitHandle,
   VerticalSplitHandle,
@@ -148,15 +153,15 @@ import { ImeInput } from './ImeFields';
 type LeftTab = 'pool' | 'videos' | 'subtitles' | 'templates';
 
 const NINE_GRID_ANCHORS: Array<{ id: Exclude<EffectsAnchorPreset, 'custom'>; label: string }> = [
-  { id: 'tl', label: '左上' },
-  { id: 'tc', label: '顶中' },
-  { id: 'tr', label: '右上' },
-  { id: 'ml', label: '左中' },
-  { id: 'mc', label: '正中' },
-  { id: 'mr', label: '右中' },
-  { id: 'bl', label: '左下' },
-  { id: 'bc', label: '底中' },
-  { id: 'br', label: '右下' }
+  { id: 'tl', label: '左上（贴顶靠左）' },
+  { id: 'tc', label: '顶中（贴顶居中）' },
+  { id: 'tr', label: '右上（贴顶靠右）' },
+  { id: 'ml', label: '左中（靠左居中）' },
+  { id: 'mc', label: '正中（画面居中）' },
+  { id: 'mr', label: '右中（靠右居中）' },
+  { id: 'bl', label: '左下（贴底靠左）' },
+  { id: 'bc', label: '底中（贴底居中）' },
+  { id: 'br', label: '右下（贴底靠右）' }
 ];
 
 const EFFECTS_LEFT_SPLIT_KEY = 'effectsV2LeftWidthV2';
@@ -164,6 +169,169 @@ const EFFECTS_RIGHT_SPLIT_KEY = 'effectsV2RightWidthV2';
 const EFFECTS_MIN_LEFT_W = 300;
 const EFFECTS_MIN_RIGHT_W = 320;
 const EFFECTS_MIN_CENTER_W = 296;
+
+let sharedTextMeasureCtx: CanvasRenderingContext2D | null = null;
+function getSharedTextMeasureCtx(): CanvasRenderingContext2D | null {
+  if (sharedTextMeasureCtx) return sharedTextMeasureCtx;
+  if (typeof document === 'undefined') return null;
+  const c = document.createElement('canvas');
+  c.width = 540;
+  c.height = 960;
+  sharedTextMeasureCtx = c.getContext('2d');
+  return sharedTextMeasureCtx;
+}
+
+interface ScrubNumberPillProps {
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  step?: number;
+  inputStep?: number;
+  precision?: number;
+  trimTrailingZero?: boolean;
+  unit?: string;
+  title?: string;
+  onChange: (next: number) => void;
+}
+
+const ScrubNumberPill: React.FC<ScrubNumberPillProps> = ({
+  label,
+  value,
+  min,
+  max,
+  step = 1,
+  inputStep,
+  precision = 0,
+  trimTrailingZero = false,
+  unit = '',
+  title,
+  onChange
+}) => {
+  const formatVal = useCallback(
+    (v: number) => {
+      if (precision <= 0) return String(Math.round(v));
+      const fixed = Number(v.toFixed(precision));
+      return trimTrailingZero ? String(fixed) : fixed.toFixed(precision);
+    },
+    [precision, trimTrailingZero]
+  );
+
+  const [focused, setFocused] = useState(false);
+  const [draft, setDraft] = useState(() => formatVal(value));
+  const dragRef = useRef<{ startX: number; startVal: number } | null>(null);
+  const skipBlurCommitRef = useRef(false);
+
+  useEffect(() => {
+    if (!focused) {
+      setDraft(formatVal(value));
+    }
+  }, [value, focused, formatVal]);
+
+  const clampAndRound = useCallback(
+    (raw: number) => {
+      const clamped = Math.max(min, Math.min(max, raw));
+      return precision > 0 ? Number(clamped.toFixed(precision)) : Math.round(clamped);
+    },
+    [min, max, precision]
+  );
+
+  const commitDraft = useCallback(() => {
+    const trimmed = draft.trim();
+    if (trimmed === '' || trimmed === formatVal(value)) {
+      setDraft(formatVal(value));
+      return;
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed)) {
+      setDraft(formatVal(value));
+      return;
+    }
+    const next = clampAndRound(parsed);
+    setDraft(formatVal(next));
+    if (Math.abs(next - value) > 1e-6) {
+      onChange(next);
+    }
+  }, [draft, formatVal, value, clampAndRound, onChange]);
+
+  return (
+    <label className="dc-fx-num-pill" title={title ?? `${label}（可左右拖动标签微调，或直接输入数值）`}>
+      <span
+        className="dc-fx-num-lbl"
+        onPointerDown={(e) => {
+          e.preventDefault();
+          e.currentTarget.setPointerCapture(e.pointerId);
+          dragRef.current = { startX: e.clientX, startVal: value };
+        }}
+        onPointerMove={(e) => {
+          if (!dragRef.current) return;
+          const dx = e.clientX - dragRef.current.startX;
+          const steps = Math.round(dx / 3);
+          const next = clampAndRound(dragRef.current.startVal + steps * step);
+          if (Math.abs(next - value) > 1e-6) {
+            onChange(next);
+          }
+        }}
+        onPointerUp={(e) => {
+          if (dragRef.current) {
+            e.currentTarget.releasePointerCapture(e.pointerId);
+            dragRef.current = null;
+          }
+        }}
+        onPointerCancel={() => {
+          dragRef.current = null;
+        }}
+      >
+        {label}
+      </span>
+      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 2, minWidth: 0 }}>
+        <input
+          type="number"
+          className="dc-fx-num-input mono"
+          step={inputStep ?? step}
+          min={min}
+          max={max}
+          value={draft}
+          onFocus={(e) => {
+            setFocused(true);
+            e.currentTarget.select();
+          }}
+          onChange={(e) => {
+            const rawStr = e.target.value;
+            setDraft(rawStr);
+            if (rawStr.trim() === '' || rawStr === '-' || rawStr.endsWith('.')) return;
+            const parsed = Number(rawStr);
+            if (Number.isFinite(parsed)) {
+              const next = clampAndRound(parsed);
+              if (Math.abs(next - value) > 1e-6) {
+                onChange(next);
+              }
+            }
+          }}
+          onBlur={() => {
+            setFocused(false);
+            if (skipBlurCommitRef.current) {
+              skipBlurCommitRef.current = false;
+              return;
+            }
+            commitDraft();
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+              // Let blur perform the single commit (prevents duplicate Enter+blur onChange - BUG-028)
+              e.currentTarget.blur();
+            } else if (e.key === 'Escape') {
+              skipBlurCommitRef.current = true;
+              setDraft(formatVal(value));
+              e.currentTarget.blur();
+            }
+          }}
+        />
+        {unit && <span className="dc-fx-num-unit mono">{unit}</span>}
+      </span>
+    </label>
+  );
+};
 
 export const EffectsWorkbench: React.FC = () => {
   const snapshot = useStudioStore((s) => s.snapshot);
@@ -206,13 +374,11 @@ export const EffectsWorkbench: React.FC = () => {
   const [poolSearch, setPoolSearch] = useState('');
   const [editScopeMode, setEditScopeMode] = useState<'template' | 'videoOnly'>('template');
   const [showSafeZone, setShowSafeZone] = useState(true);
-  const [drawMaskMode, setDrawMaskMode] = useState(false);
   const [selectedSegmentIdx, setSelectedSegmentIdx] = useState(0);
   const [rippleSync, setRippleSync] = useState(false);
   const [shuttleSpeed, setShuttleSpeed] = useState<number>(0);
   const [showTemplateBundleModal, setShowTemplateBundleModal] = useState(false);
   const [seekSignal, setSeekSignal] = useState(0);
-  const [showNineGrid, setShowNineGrid] = useState(false);
   const [draggingEffect, setDraggingEffect] = useState<EffectsDragPayload | null>(null);
   const [poolExternalHover, setPoolExternalHover] = useState(false);
   const [tagEditorTarget, setTagEditorTarget] = useState<{
@@ -222,6 +388,7 @@ export const EffectsWorkbench: React.FC = () => {
   } | null>(null);
   const [showPoolTagManager, setShowPoolTagManager] = useState(false);
   const [poolThumbRevision, setPoolThumbRevision] = useState(0);
+  const [exportBusy, setExportBusy] = useState(false);
   const [missingFontConfirm, setMissingFontConfirm] = useState<{
     missingFonts: MissingFontReference[];
     actionLabel: string;
@@ -251,7 +418,6 @@ export const EffectsWorkbench: React.FC = () => {
   useEffect(() => {
     setSelectedSubtitleCueID(null);
     setInspectSubtitleMode(false);
-    setDrawMaskMode(false);
     setSelectedSegmentIdx(0);
     setTagEditorTarget(null);
     setShowPoolTagManager(false);
@@ -270,29 +436,38 @@ export const EffectsWorkbench: React.FC = () => {
 
   const totalBodyW = Math.max(840, bodySize.width > 0 ? bodySize.width : winSize.w - 68);
   const totalBodyH = Math.max(460, bodySize.height > 0 ? bodySize.height : winSize.h - 84);
-  const clampedTimelineH = Math.max(150, Math.min(Math.round(totalBodyH * 0.48), timelineH));
-  const upperAvailH = Math.max(240, totalBodyH - clampedTimelineH - 8);
+  // Unified timeline height cap shared by layout render & split drag (eliminates 82px deadzone - BUG-077)
+  const maxTimelineH = Math.max(150, Math.min(totalBodyH - 228, Math.round(totalBodyH * 0.48)));
+  const clampedTimelineH = Math.max(150, Math.min(maxTimelineH, timelineH));
+  const upperAvailH = Math.max(220, totalBodyH - clampedTimelineH - 8);
+
+  // Relax pane minimums slightly on compact 1366x768@150% (~910px logical width) to prevent right-panel clip (BUG-077)
+  const effMinLeftW = totalBodyW < 940 ? Math.max(240, Math.floor(totalBodyW * 0.29)) : EFFECTS_MIN_LEFT_W;
+  const effMinRightW = totalBodyW < 940 ? Math.max(270, Math.floor(totalBodyW * 0.32)) : EFFECTS_MIN_RIGHT_W;
+  const effMinCenterW = totalBodyW < 940 ? Math.max(240, totalBodyW - effMinLeftW - effMinRightW - 16) : EFFECTS_MIN_CENTER_W;
 
   const minCenterW = LayoutMetrics.effectsMinimumCenterWidth({
     totalWidth: totalBodyW,
-    minLeft: EFFECTS_MIN_LEFT_W,
-    minRight: EFFECTS_MIN_RIGHT_W,
-    minCenter: EFFECTS_MIN_CENTER_W
+    minLeft: effMinLeftW,
+    minRight: effMinRightW,
+    minCenter: effMinCenterW
   });
   const defaultSides = LayoutMetrics.effectsDefaultSideWidths({
     totalWidth: totalBodyW,
-    minLeft: EFFECTS_MIN_LEFT_W,
-    minRight: EFFECTS_MIN_RIGHT_W,
+    minLeft: effMinLeftW,
+    minRight: effMinRightW,
     minCenterWidth: minCenterW
   });
   const sideWidths = LayoutMetrics.resolveSideWidths({
     storedLeft: leftW ?? defaultSides.left,
     storedRight: rightW ?? defaultSides.right,
-    minLeft: EFFECTS_MIN_LEFT_W,
-    minRight: EFFECTS_MIN_RIGHT_W,
-    maxBudget: Math.max(EFFECTS_MIN_LEFT_W + EFFECTS_MIN_RIGHT_W, totalBodyW - minCenterW - 16)
+    minLeft: effMinLeftW,
+    minRight: effMinRightW,
+    maxBudget: Math.max(effMinLeftW + effMinRightW, totalBodyW - minCenterW - 16)
   });
   const currentCenterW = Math.max(minCenterW, totalBodyW - sideWidths.left - sideWidths.right - 16);
+  const isWideInspector = sideWidths.right >= 540;
+  const isWideInspectorFooter = sideWidths.right >= 520;
   const fittedStageBox = useMemo(() => {
     if (stageSize.width <= 0 || stageSize.height <= 0) return null;
     return LayoutMetrics.fittedVideoBox(stageSize.width, stageSize.height, 9 / 16);
@@ -547,33 +722,17 @@ export const EffectsWorkbench: React.FC = () => {
 
   // Keyboard & clipboard shortcuts: Escape, Space, B (split main), S (split layer), Cmd/Ctrl+C/V/D
   useEffect(() => {
-    const nonTextInputTypes = new Set([
-      'range',
-      'checkbox',
-      'radio',
-      'color',
-      'button',
-      'submit',
-      'reset'
-    ]);
-    const isEditableTarget = (target: EventTarget | null): boolean => {
-      const el = target as HTMLElement | null;
-      if (!el) return false;
-      if (el.isContentEditable || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') {
-        return true;
-      }
-      if (el.tagName === 'INPUT') {
-        const type = ((el as HTMLInputElement).type || 'text').toLowerCase();
-        return !nonTextInputTypes.has(type);
-      }
-      return false;
-    };
+    const isEditableTarget = (target: EventTarget | null): boolean =>
+      isEditableKeyboardTarget(target, { includeFormControls: false });
 
     const isAnyModalOpen = (): boolean => {
       if (hasAnyLocalModal) return true;
       const s = useStudioStore.getState();
+      const issueVisible =
+        Boolean(s.snapshot?.issue) && !(s.snapshot?.locked && s.lockedModalDismissed);
       return Boolean(
-        s.showSettingsModal ||
+        s.confirmDialog ||
+          s.showSettingsModal ||
           s.showNewProjectModal ||
           s.renameProjectTarget ||
           s.showAnalysisModal ||
@@ -581,65 +740,64 @@ export const EffectsWorkbench: React.FC = () => {
           s.trimTarget ||
           s.exportPlayerRecord ||
           s.snapshot?.pendingImportConflict ||
-          s.snapshot?.issue
+          issueVisible
       );
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isComposingEvent(e)) return;
       if (isAnyModalOpen()) return;
-      if (e.key === 'Escape' && drawMaskMode) {
-        setDrawMaskMode(false);
-        return;
-      }
       if (isEditableTarget(e.target)) return;
 
-      const mod = e.metaKey || e.ctrlKey;
-      const lower = e.key.toLowerCase();
-      if (mod && !e.altKey && !e.shiftKey && lower === 'c' && selectedLayerRaw) {
+      const platform = useStudioStore.getState().snapshot?.platform ?? 'darwin';
+      const primaryMod = isPrimaryMod(e, platform);
+      const anyMod = e.metaKey || e.ctrlKey;
+      if (primaryMod && !e.altKey && !e.shiftKey && matchPhysicalKey(e, 'KeyC') && selectedLayerRaw) {
         if (window.getSelection()?.toString()) return;
         e.preventDefault();
         handleCopyLayer(selectedLayerRaw.id);
         return;
       }
-      if (mod && !e.altKey && !e.shiftKey && lower === 'v' && effectsLayerClipboard) {
+      if (primaryMod && !e.altKey && !e.shiftKey && matchPhysicalKey(e, 'KeyV') && effectsLayerClipboard) {
         e.preventDefault();
         handlePasteLayer();
         return;
       }
-      if (mod && !e.altKey && !e.shiftKey && lower === 'd' && selectedLayerRaw) {
+      if (primaryMod && !e.altKey && !e.shiftKey && matchPhysicalKey(e, 'KeyD') && selectedLayerRaw) {
         e.preventDefault();
         handleDuplicateLayer(selectedLayerRaw.id);
         return;
       }
-      if (e.code === 'Space' && !mod && !e.altKey && baseItem) {
+      if (e.code === 'Space' && !anyMod && !e.altKey && baseItem) {
         if (e.repeat) return;
         e.preventDefault();
         togglePlayback();
       } else if (
-        (e.key === 'ArrowLeft' || e.key === 'ArrowRight') &&
-        !mod &&
+        (e.code === 'ArrowLeft' || e.code === 'ArrowRight' || e.key === 'ArrowLeft' || e.key === 'ArrowRight') &&
+        !anyMod &&
         !e.altKey &&
         baseItem &&
-        (e.target as HTMLElement | null)?.tagName !== 'INPUT'
+        !isEditableKeyboardTarget(e.target)
       ) {
         e.preventDefault();
         pauseIfPlaying();
         const curPlayhead = useStudioStore.getState().effectsRuntime.playhead;
         const step = e.shiftKey ? 1.0 : 0.04;
-        const delta = e.key === 'ArrowRight' ? step : -step;
+        const isRight = e.code === 'ArrowRight' || e.key === 'ArrowRight';
+        const delta = isRight ? step : -step;
         seekTo(curPlayhead + delta);
       } else if (
-        (e.key === 'Home' || e.key === 'End') &&
-        !mod &&
+        (e.code === 'Home' || e.code === 'End' || e.key === 'Home' || e.key === 'End') &&
+        !anyMod &&
         !e.altKey &&
         !e.shiftKey &&
         baseItem &&
-        (e.target as HTMLElement | null)?.tagName !== 'INPUT'
+        !isEditableKeyboardTarget(e.target)
       ) {
         e.preventDefault();
         pauseIfPlaying();
-        seekTo(e.key === 'Home' ? 0 : baseDuration);
-      } else if ((e.key === 'b' || e.key === 'B') && !mod && !e.altKey && baseItem) {
+        seekTo(e.code === 'Home' || e.key === 'Home' ? 0 : baseDuration);
+      } else if (matchPhysicalKey(e, 'KeyB') && !anyMod && !e.altKey && baseItem) {
         if (e.repeat) return;
         e.preventDefault();
         const curPlayhead = useStudioStore.getState().effectsRuntime.playhead;
@@ -647,8 +805,8 @@ export const EffectsWorkbench: React.FC = () => {
           window.dramacut.splitEffectsVideoAt(baseItem.id, curPlayhead)
         );
       } else if (
-        (e.key === 's' || e.key === 'S') &&
-        !mod &&
+        matchPhysicalKey(e, 'KeyS') &&
+        !anyMod &&
         !e.altKey &&
         baseItem &&
         selectedLayerRaw &&
@@ -657,18 +815,18 @@ export const EffectsWorkbench: React.FC = () => {
         if (e.repeat) return;
         e.preventDefault();
         handleSplitLayer(selectedLayerRaw.id);
-      } else if (lower === 'm' && !mod && !e.altKey && baseItem) {
+      } else if (matchPhysicalKey(e, 'KeyM') && !anyMod && !e.altKey && baseItem) {
         if (e.repeat) return;
         e.preventDefault();
         const curPlayhead = useStudioStore.getState().effectsRuntime.playhead;
         void runStudioAction(() =>
           window.dramacut.addEffectsMarker(baseItem.id, { time: curPlayhead })
         );
-      } else if (lower === 'k' && !mod && !e.altKey && baseItem) {
+      } else if (matchPhysicalKey(e, 'KeyK') && !anyMod && !e.altKey && baseItem) {
         if (e.repeat) return;
         e.preventDefault();
         pauseIfPlaying();
-      } else if (lower === 'l' && !mod && !e.altKey && baseItem) {
+      } else if (matchPhysicalKey(e, 'KeyL') && !anyMod && !e.altKey && baseItem) {
         if (e.repeat) return;
         e.preventDefault();
         const rt = useStudioStore.getState().effectsRuntime;
@@ -684,7 +842,7 @@ export const EffectsWorkbench: React.FC = () => {
             setEffectsRuntime({ isPlaying: true });
           }
         }
-      } else if (lower === 'j' && !mod && !e.altKey && baseItem) {
+      } else if (matchPhysicalKey(e, 'KeyJ') && !anyMod && !e.altKey && baseItem) {
         if (e.repeat) return;
         e.preventDefault();
         setEffectsRuntime({ isPlaying: false });
@@ -723,7 +881,6 @@ export const EffectsWorkbench: React.FC = () => {
   }, [
     baseItem,
     baseDuration,
-    drawMaskMode,
     hasAnyLocalModal,
     togglePlayback,
     pauseIfPlaying,
@@ -785,6 +942,15 @@ export const EffectsWorkbench: React.FC = () => {
     });
   }, [enrichedLibraryAssets, selectedTag, poolSearch]);
 
+  const poolVirtual = useVirtualGrid({
+    itemCount: filteredPoolAssets.length,
+    minCardWidth: 132,
+    gap: 6,
+    estimateRowHeight: 172,
+    overscanRows: 3,
+    horizontalPadding: 14
+  });
+
   // Slot choices combining Stitch Workbench slots + current video's slotSpans
   const availableSlotNames = useMemo(() => {
     const set = new Set<string>(['整条视频']);
@@ -801,6 +967,40 @@ export const EffectsWorkbench: React.FC = () => {
     return Array.from(set);
   }, [project?.stitch.slots, baseItem]);
 
+  // Leading + trailing coalesced IPC dispatch for continuous slider drags (prevents 60-120 Hz IPC flood - BUG-045)
+  const pendingLayerPatchRef = useRef<{
+    videoId: string | null;
+    layerID: string;
+    patch: EffectsLayerOverride;
+  } | null>(null);
+  const layerPatchTimerRef = useRef<number | null>(null);
+  const lastLayerPatchSentAtRef = useRef<number>(0);
+
+  const flushPendingLayerPatch = useCallback(() => {
+    if (layerPatchTimerRef.current !== null) {
+      window.clearTimeout(layerPatchTimerRef.current);
+      layerPatchTimerRef.current = null;
+    }
+    const pending = pendingLayerPatchRef.current;
+    if (!pending) return;
+    pendingLayerPatchRef.current = null;
+    lastLayerPatchSentAtRef.current = performance.now();
+    const { videoId, layerID, patch } = pending;
+    if (videoId) {
+      void runStudioAction(() =>
+        window.dramacut.updateEffectsLayerForVideo(videoId, layerID, patch)
+      );
+    } else {
+      void runStudioAction(() => window.dramacut.updateEffectsLayer(layerID, patch));
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      flushPendingLayerPatch();
+    };
+  }, [flushPendingLayerPatch]);
+
   if (!project || !snapshot || !fx) return null;
 
   const checkedItems = fx.items.filter((i) => i.selectedForBatch);
@@ -811,12 +1011,28 @@ export const EffectsWorkbench: React.FC = () => {
 
   const commitLayerPatch = (layerID: string, patch: EffectsLayerOverride) => {
     const raw = layers.find((l) => l.id === layerID);
-    if (editScopeMode === 'videoOnly' && baseItem && raw?.scope !== 'videoOnly') {
-      void runStudioAction(() =>
-        window.dramacut.updateEffectsLayerForVideo(baseItem.id, layerID, patch)
+    const videoId =
+      editScopeMode === 'videoOnly' && baseItem && raw?.scope !== 'videoOnly'
+        ? baseItem.id
+        : null;
+    const existing = pendingLayerPatchRef.current;
+    if (existing && (existing.layerID !== layerID || existing.videoId !== videoId)) {
+      flushPendingLayerPatch();
+    }
+    const merged: EffectsLayerOverride = pendingLayerPatchRef.current
+      ? { ...pendingLayerPatchRef.current.patch, ...patch }
+      : { ...patch };
+    pendingLayerPatchRef.current = { videoId, layerID, patch: merged };
+
+    const elapsed = performance.now() - lastLayerPatchSentAtRef.current;
+    const THROTTLE_MS = 48;
+    if (elapsed >= THROTTLE_MS && layerPatchTimerRef.current === null) {
+      flushPendingLayerPatch();
+    } else if (layerPatchTimerRef.current === null) {
+      layerPatchTimerRef.current = window.setTimeout(
+        flushPendingLayerPatch,
+        Math.max(12, THROTTLE_MS - elapsed)
       );
-    } else {
-      void runStudioAction(() => window.dramacut.updateEffectsLayer(layerID, patch));
     }
   };
 
@@ -1441,6 +1657,7 @@ export const EffectsWorkbench: React.FC = () => {
 
               {/* Direct Media Library Effects Grid (支持拖拽卡片到画布/时间轴，也支持外部拖入本地特效文件) */}
               <div
+                ref={poolVirtual.containerRef}
                 onDragOver={(e) => {
                   if (e.dataTransfer.types.includes('Files')) {
                     e.preventDefault();
@@ -1491,6 +1708,10 @@ export const EffectsWorkbench: React.FC = () => {
                     </button>
                   </div>
                 ) : (
+                  <>
+                  {poolVirtual.topSpacerPx > 0 && (
+                    <div style={{ height: poolVirtual.topSpacerPx }} />
+                  )}
                   <div
                     style={{
                       display: 'grid',
@@ -1498,7 +1719,9 @@ export const EffectsWorkbench: React.FC = () => {
                       gap: 6
                     }}
                   >
-                    {filteredPoolAssets.map((entry) => {
+                    {filteredPoolAssets
+                      .slice(poolVirtual.startIndex, poolVirtual.endIndex)
+                      .map((entry) => {
                       const anchorShort =
                         entry.file.kind === 'audio'
                           ? '音效轨'
@@ -1644,6 +1867,10 @@ export const EffectsWorkbench: React.FC = () => {
                       );
                     })}
                   </div>
+                  {poolVirtual.bottomSpacerPx > 0 && (
+                    <div style={{ height: poolVirtual.bottomSpacerPx }} />
+                  )}
+                  </>
                 )}
               </div>
 
@@ -1809,9 +2036,9 @@ export const EffectsWorkbench: React.FC = () => {
                             {hasOv && <span style={{ color: 'var(--warning)' }}>· 已微调</span>}
                             {hasCuts && <span style={{ color: 'var(--processing)' }}>· 已剪辑</span>}
                             {patchCount > 0 ? (
-                              <span style={{ color: '#C084FC' }}>· 改字({patchCount})</span>
+                              <span style={{ color: 'var(--fx-purple-accent)' }}>· 改字({patchCount})</span>
                             ) : subCount > 0 ? (
-                              <span style={{ color: '#22D3EE' }}>· 字幕({subCount})</span>
+                              <span style={{ color: 'var(--fx-cyan)' }}>· 字幕({subCount})</span>
                             ) : null}
                           </div>
                         </div>
@@ -1848,7 +2075,16 @@ export const EffectsWorkbench: React.FC = () => {
                   </button>
                   <button
                     className="dc-btn dc-btn-primary dc-btn-xs"
-                    disabled={layers.length === 0}
+                    disabled={
+                      !layers.some((l) => (l.scope ?? 'template') !== 'videoOnly') &&
+                      !subtitleConfig?.enabled
+                    }
+                    title={
+                      layers.some((l) => (l.scope ?? 'template') !== 'videoOnly') ||
+                      subtitleConfig?.enabled
+                        ? '将当前模板级图层与字幕样式保存为跨项目模板'
+                        : '当前没有可存入模板的图层（仅「跨视频模板层」支持存入模板）'
+                    }
                     onClick={() => setEffectsModal('saveTemplateV2')}
                   >
                     <Save size={11} />
@@ -2004,7 +2240,7 @@ export const EffectsWorkbench: React.FC = () => {
           }}
         />
 
-        {/* CENTER PANE: Stage Top Controls + 9:16 Interactive Canvas + Transport */}
+        {/* CENTER PANE: Stage Top Controls + 9:16 Interactive Canvas */}
         <div
           style={{
             flex: 1,
@@ -2019,7 +2255,7 @@ export const EffectsWorkbench: React.FC = () => {
         >
           {/* Stage Top Bar (Adaptive 1-row when wide, crisp non-overlapping 2-row when compact) */}
           {(() => {
-            const isWideStageHeader = currentCenterW >= (baseHasOverride && baseItem ? 660 : 600);
+            const isWideStageHeader = currentCenterW >= (baseHasOverride && baseItem ? 580 : 520);
             const toolBtnStyle: React.CSSProperties = {
               padding: '3px 6px',
               flex: isWideStageHeader ? '0 0 auto' : '1 0 auto'
@@ -2138,21 +2374,6 @@ export const EffectsWorkbench: React.FC = () => {
                   }}
                 >
                   <button
-                    className="dc-btn dc-btn-xs"
-                    disabled={!baseItem}
-                    style={
-                      drawMaskMode
-                        ? { ...toolBtnStyle, background: '#9333EA', borderColor: '#A855F7', color: '#fff', fontWeight: 600 }
-                        : toolBtnStyle
-                    }
-                    onClick={() => setDrawMaskMode((v) => !v)}
-                    title="开启后在画布上直接拖拽矩形添加马赛克/模糊打码"
-                  >
-                    <ShieldAlert size={11} />
-                    {drawMaskMode ? '退出框选' : '框选打码'}
-                  </button>
-
-                  <button
                     className={`dc-btn dc-btn-xs ${showSafeZone ? 'dc-btn-primary' : ''}`}
                     style={toolBtnStyle}
                     onClick={() => setShowSafeZone((v) => !v)}
@@ -2169,17 +2390,6 @@ export const EffectsWorkbench: React.FC = () => {
                     }
                   >
                     原片对比
-                  </button>
-
-                  <button
-                    className="dc-btn dc-btn-xs"
-                    style={toolBtnStyle}
-                    disabled={fx.items.length === 0}
-                    onClick={() => setEffectsModal('quadCheck')}
-                    title="四联画布同时预览多条视频的特效位置防遮挡"
-                  >
-                    <Grid2x2 size={11} />
-                    四联快检
                   </button>
                 </div>
               </div>
@@ -2237,7 +2447,6 @@ export const EffectsWorkbench: React.FC = () => {
                 playbackSpeed={shuttleSpeed > 0 ? shuttleSpeed : 1}
                 compareOriginal={effectsRuntime.compareOriginal}
                 showSafeZone={showSafeZone}
-                drawMaskMode={drawMaskMode}
                 draggingEffect={draggingEffect}
                 seekSignal={seekSignal}
                 onPlayheadUpdate={(t) => setEffectsRuntime({ playhead: t })}
@@ -2266,93 +2475,9 @@ export const EffectsWorkbench: React.FC = () => {
                     window.dramacut.updateEffectsSubtitleCue(baseItem.id, cueID, patch)
                   );
                 }}
-                onCreateMaskBox={(box) => {
-                  setDrawMaskMode(false);
-                  void runStudioAction(() =>
-                    window.dramacut.addEffectsBuiltinLayer('mosaicMask', {
-                      x: box.x,
-                      y: box.y,
-                      width: box.width,
-                      height: box.height,
-                      startTime: Math.max(0, Number((effectsRuntime.playhead - 0.3).toFixed(2))),
-                      duration: Math.min(5.0, Math.max(1.5, baseDuration)),
-                      scope: editScopeMode,
-                      name: '手动框选打码'
-                    })
-                  );
-                }}
                 onDropEffectOnStage={handleDropEffectOnStage}
               />
             </div>
-          </div>
-
-          {/* Compact Playhead Bar */}
-          <div
-            style={{
-              padding: '5px 8px',
-              borderRadius: 7,
-              background: 'var(--surface)',
-              border: '1px solid var(--border)',
-              display: 'flex',
-              alignItems: 'center',
-              gap: 8,
-              flexShrink: 0
-            }}
-          >
-            <button
-              className="dc-btn dc-btn-primary dc-btn-xs"
-              disabled={!baseItem}
-              title="播放/暂停 (Space) · 穿梭倍速预览 (J 倒放 / K 暂停 / L 1x→2x→3x 快放)"
-              onClick={togglePlayback}
-            >
-              {effectsRuntime.isPlaying || shuttleSpeed < 0 ? (
-                <Pause size={12} />
-              ) : (
-                <Play size={12} fill="currentColor" />
-              )}
-            </button>
-            {shuttleSpeed !== 0 && shuttleSpeed !== 1 && (
-              <button
-                className="dc-btn dc-btn-xs mono"
-                title="点击复位 1x 速度并暂停（快捷键 K）"
-                onClick={pauseIfPlaying}
-                style={{
-                  fontSize: 10,
-                  fontWeight: 700,
-                  padding: '1px 6px',
-                  borderColor: 'var(--accent)',
-                  color: 'var(--accent)',
-                  background: 'color-mix(in srgb, var(--accent) 16%, transparent)',
-                  flexShrink: 0
-                }}
-              >
-                {shuttleSpeed < 0 ? `◀ ${Math.abs(shuttleSpeed)}x` : `${shuttleSpeed}x ▶`}
-              </button>
-            )}
-            <span
-              className="mono"
-              style={{
-                fontSize: 11,
-                color: 'var(--text-secondary)',
-                minWidth: 84,
-                whiteSpace: 'nowrap',
-                flexShrink: 0
-              }}
-            >
-              {clock(effectsRuntime.playhead)} / {clock(baseDuration)}
-            </span>
-            <input
-              type="range"
-              className="dc-slider"
-              style={{ flex: 1, minWidth: 0 }}
-              min={0}
-              max={baseDuration}
-              step={0.04}
-              value={Math.min(baseDuration, effectsRuntime.playhead)}
-              onPointerDown={pauseIfPlaying}
-              onMouseDown={pauseIfPlaying}
-              onChange={(e) => seekTo(Number(e.target.value))}
-            />
           </div>
         </div>
 
@@ -2387,7 +2512,7 @@ export const EffectsWorkbench: React.FC = () => {
           }}
         />
 
-        {/* RIGHT PANE: Property Inspector + Global Audio/Export + Action Footer */}
+        {/* RIGHT PANE: Responsive Property Inspector (方案1 响应式双栏仪表盘) + Global Settings + Action Footer */}
         <div
           style={{
             width: sideWidths.right,
@@ -2406,16 +2531,19 @@ export const EffectsWorkbench: React.FC = () => {
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',
-              gap: 6
+              gap: 8
             }}
           >
-            <strong className="truncate" style={{ fontSize: 12, minWidth: 0 }}>
-              {selectedLayer
-                ? `属性 · ${selectedLayer.name}`
-                : inspectSubtitleMode
-                  ? '字幕样式与原字幕遮盖'
-                  : '全局音频与输出参数'}
-            </strong>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+              <span className="dc-fx-header-dot" />
+              <strong className="truncate" style={{ fontSize: 12, minWidth: 0 }}>
+                {selectedLayer
+                  ? `属性 · ${selectedLayer.name}`
+                  : inspectSubtitleMode
+                    ? '字幕样式与原字幕遮盖'
+                    : '全局音频与输出参数'}
+              </strong>
+            </div>
             <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
               {selectedLayer ? (
                 <button
@@ -2446,7 +2574,16 @@ export const EffectsWorkbench: React.FC = () => {
               )}
               <button
                 className="dc-btn dc-btn-xs"
-                disabled={layers.length === 0}
+                disabled={
+                  !layers.some((l) => (l.scope ?? 'template') !== 'videoOnly') &&
+                  !subtitleConfig?.enabled
+                }
+                title={
+                  layers.some((l) => (l.scope ?? 'template') !== 'videoOnly') ||
+                  subtitleConfig?.enabled
+                    ? '将当前模板级图层与字幕样式保存为跨项目模板'
+                    : '当前没有可存入模板的图层（仅「跨视频模板层」支持存入模板）'
+                }
                 onClick={() => setEffectsModal('saveTemplateV2')}
               >
                 <Save size={11} />
@@ -2466,554 +2603,615 @@ export const EffectsWorkbench: React.FC = () => {
               gap: 9
             }}
           >
-            {selectedLayer ? (
-              <>
-                {/* Layer Scope & Override Info */}
-                <div
-                  style={{
-                    padding: 8,
-                    borderRadius: 7,
-                    background: 'var(--card)',
-                    border: '1px solid var(--border)',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 6
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 5 }}>
-                    <ImeInput
-                      className="dc-input"
-                      resetKey={selectedLayer.id}
-                      style={{ flex: 1, padding: '3px 7px', fontWeight: 600 }}
-                      value={selectedLayer.name}
-                      onCommit={(nextVal) =>
-                        void runStudioAction(() =>
-                          window.dramacut.updateEffectsLayer(selectedLayer.id, { name: nextVal })
-                        )
-                      }
-                    />
-                    <button
-                      className="dc-btn dc-btn-xs"
-                      title={`复制此特效（${shortcutPrefix}C）`}
-                      onClick={() => handleCopyLayer(selectedLayer.id)}
+            {selectedLayer ? (() => {
+              const identityCard = (
+                <div className="dc-fx-card" style={{ padding: isWideInspector ? '7px 10px' : '9px 10px' }}>
+                  {isWideInspector ? (
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        flexWrap: 'wrap',
+                        gap: 8
+                      }}
                     >
-                      <Copy size={11} />
-                    </button>
-                    <button
-                      className="dc-btn dc-btn-xs"
-                      title={`在同轨道紧接创建副本（${shortcutPrefix}D）`}
-                      onClick={() => handleDuplicateLayer(selectedLayer.id)}
-                    >
-                      <CopyPlus size={11} />
-                    </button>
-                    <button
-                      className="dc-btn dc-btn-xs dc-btn-danger"
-                      title="删除此特效片段"
-                      onClick={() =>
-                        void runStudioAction(() => window.dramacut.deleteEffectsLayer(selectedLayer.id))
-                      }
-                    >
-                      <Trash2 size={11} />
-                    </button>
-                  </div>
-
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 11 }}>
-                    <span style={{ color: 'var(--text-secondary)' }}>
-                      图层生效范围
-                      {selectedLayer.hasOverride && (
-                        <span style={{ color: 'var(--warning)', marginLeft: 6 }}>· 本条已微调</span>
-                      )}
-                    </span>
-                    <div style={{ display: 'flex', gap: 4 }}>
-                      <button
-                        className={`dc-btn dc-btn-xs ${selectedLayer.scope === 'template' ? 'dc-btn-primary' : ''}`}
-                        onClick={() =>
-                          void runStudioAction(() =>
-                            window.dramacut.updateEffectsLayer(selectedLayer.id, { scope: 'template' })
-                          )
-                        }
-                      >
-                        全局模板
-                      </button>
-                      <button
-                        className={`dc-btn dc-btn-xs ${selectedLayer.scope === 'videoOnly' ? 'dc-btn-primary' : ''}`}
-                        onClick={() =>
-                          void runStudioAction(() =>
-                            window.dramacut.updateEffectsLayer(selectedLayer.id, { scope: 'videoOnly' })
-                          )
-                        }
-                      >
-                        仅当前视频
-                      </button>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Spatial Placement (for all visual layers) */}
-                {selectedLayer.kind !== 'audio' &&
-                  (() => {
-                    const spatialRng = baseItem
-                      ? resolveLayerTimeRange(selectedLayer, baseItem)
-                      : {
-                          start: selectedLayer.startOffset,
-                          end: selectedLayer.startOffset + selectedLayer.duration,
-                          duration: selectedLayer.duration,
-                          clipped: false,
-                          outOfBounds: false,
-                          boundSlotName: null
-                        };
-                    const hasKfs = Boolean(selectedLayer.keyframes && selectedLayer.keyframes.length > 0);
-                    const spatialLocalT = Math.max(
-                      0,
-                      Math.min(
-                        spatialRng.duration,
-                        Number((effectsRuntime.playhead - spatialRng.start).toFixed(2))
-                      )
-                    );
-                    const evaluatedTransform = hasKfs
-                      ? evaluateLayerTransformAtTime(
-                          { ...selectedLayer, enterAnim: 'none', exitAnim: 'none' },
-                          spatialRng,
-                          spatialRng.start + spatialLocalT
-                        )
-                      : {
-                          x: selectedLayer.x,
-                          y: selectedLayer.y,
-                          width: selectedLayer.width,
-                          height: selectedLayer.height,
-                          scale: selectedLayer.scale,
-                          opacity: selectedLayer.opacity
-                        };
-
-                    const commitTransformPatch = (patch: EffectsLayerOverride) => {
-                      if (!hasKfs) {
-                        commitLayerPatch(selectedLayer.id, patch);
-                        return;
-                      }
-                      const nextKfs = upsertLayerKeyframe(selectedLayer.keyframes, {
-                        time: spatialLocalT,
-                        x: patch.x ?? evaluatedTransform.x,
-                        y: patch.y ?? evaluatedTransform.y,
-                        width: patch.width ?? evaluatedTransform.width,
-                        height: patch.height ?? evaluatedTransform.height,
-                        scale: patch.scale ?? evaluatedTransform.scale,
-                        opacity: patch.opacity ?? evaluatedTransform.opacity
-                      });
-                      commitLayerPatch(selectedLayer.id, { ...patch, keyframes: nextKfs });
-                    };
-
-                    return (
-                  <div
-                    style={{
-                      padding: 8,
-                      borderRadius: 7,
-                      background: 'var(--card)',
-                      border: '1px solid var(--border)',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 7
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                      <span style={{ fontSize: 11.5, fontWeight: 600 }}>
-                        位置定位（固定预设 / 自定义）
-                        {hasKfs && (
-                          <span style={{ color: '#FBBF24', fontSize: 10, marginLeft: 4 }}>
-                            · 关键帧联动
-                          </span>
-                        )}
-                      </span>
-                      <span style={{ fontSize: 10.5, color: 'var(--accent)' }}>
-                        {anchorDisplayLabel(selectedLayer.anchor)}
-                      </span>
-                    </div>
-
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr auto', gap: 4 }}>
-                      {(
-                        [
-                          ['top', '画面顶部'],
-                          ['center', '画面居中'],
-                          ['bottom', '画面底部']
-                        ] as const
-                      ).map(([anc, lbl]) => (
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 5, flex: '1 1 210px', minWidth: 0 }}>
+                        <ImeInput
+                          className="dc-input"
+                          resetKey={selectedLayer.id}
+                          style={{ flex: 1, maxWidth: 250, minWidth: 110, padding: '3px 8px', fontWeight: 600 }}
+                          value={selectedLayer.name}
+                          onCommit={(nextVal) =>
+                            void runStudioAction(() =>
+                              window.dramacut.updateEffectsLayer(selectedLayer.id, { name: nextVal })
+                            )
+                          }
+                        />
                         <button
-                          key={anc}
-                          className={`dc-btn dc-btn-xs ${selectedLayer.anchor === anc ? 'dc-btn-primary' : ''}`}
-                          onClick={() => commitTransformPatch(getAnchorPositionPatch(anc))}
+                          className="dc-btn dc-btn-xs"
+                          title={`复制此特效（${shortcutPrefix}C）`}
+                          onClick={() => handleCopyLayer(selectedLayer.id)}
                         >
-                          {lbl}
+                          <Copy size={11} />
                         </button>
-                      ))}
-                      <button
-                        className="dc-btn dc-btn-xs"
-                        onClick={() => setShowNineGrid((v) => !v)}
-                      >
-                        九宫格
-                      </button>
-                    </div>
-
-                    {showNineGrid && (
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 3 }}>
-                        {NINE_GRID_ANCHORS.map((g) => (
+                        <button
+                          className="dc-btn dc-btn-xs"
+                          title={`在同轨道紧接创建副本（${shortcutPrefix}D）`}
+                          onClick={() => handleDuplicateLayer(selectedLayer.id)}
+                        >
+                          <CopyPlus size={11} />
+                        </button>
+                        <button
+                          className="dc-btn dc-btn-xs dc-btn-danger"
+                          title="删除此特效片段"
+                          onClick={() =>
+                            void runStudioAction(() => window.dramacut.deleteEffectsLayer(selectedLayer.id))
+                          }
+                        >
+                          <Trash2 size={11} />
+                        </button>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexShrink: 0 }}>
+                        <span style={{ fontSize: 11, color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
+                          生效范围
+                          {selectedLayer.hasOverride && (
+                            <span style={{ color: 'var(--warning)', marginLeft: 5 }}>· 本条已微调</span>
+                          )}
+                        </span>
+                        <div className="dc-fx-seg">
                           <button
-                            key={g.id}
-                            className={`dc-btn dc-btn-xs ${selectedLayer.anchor === g.id ? 'dc-btn-primary' : ''}`}
+                            className={`dc-fx-seg-btn ${selectedLayer.scope === 'template' ? 'active' : ''}`}
                             onClick={() =>
-                              commitTransformPatch(getAnchorPositionPatch(g.id))
+                              void runStudioAction(() =>
+                                window.dramacut.updateEffectsLayer(selectedLayer.id, { scope: 'template' })
+                              )
                             }
                           >
-                            {g.label}
+                            全局模板
                           </button>
-                        ))}
+                          <button
+                            className={`dc-fx-seg-btn ${selectedLayer.scope === 'videoOnly' ? 'active' : ''}`}
+                            onClick={() =>
+                              void runStudioAction(() =>
+                                window.dramacut.updateEffectsLayer(selectedLayer.id, { scope: 'videoOnly' })
+                              )
+                            }
+                          >
+                            仅当前视频
+                          </button>
+                        </div>
                       </div>
-                    )}
-
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
-                      <label style={{ fontSize: 10.5 }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                          <span>水平 X</span>
-                          <span className="mono">{Math.round(evaluatedTransform.x)}%</span>
-                        </div>
-                        <input
-                          type="range"
-                          className="dc-slider"
-                          style={{ width: '100%' }}
-                          min={0}
-                          max={100}
-                          step={0.5}
-                          value={evaluatedTransform.x}
-                          onChange={(e) =>
-                            commitTransformPatch({
-                              anchor: 'custom',
-                              x: Number(e.target.value)
-                            })
-                          }
-                        />
-                      </label>
-                      <label style={{ fontSize: 10.5 }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                          <span>垂直 Y</span>
-                          <span className="mono">{Math.round(evaluatedTransform.y)}%</span>
-                        </div>
-                        <input
-                          type="range"
-                          className="dc-slider"
-                          style={{ width: '100%' }}
-                          min={0}
-                          max={100}
-                          step={0.5}
-                          value={evaluatedTransform.y}
-                          onChange={(e) =>
-                            commitTransformPatch({
-                              anchor: 'custom',
-                              y: Number(e.target.value)
-                            })
-                          }
-                        />
-                      </label>
-                      <label style={{ fontSize: 10.5 }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                          <span>框宽 W</span>
-                          <span className="mono">{Math.round(evaluatedTransform.width)}%</span>
-                        </div>
-                        <input
-                          type="range"
-                          className="dc-slider"
-                          style={{ width: '100%' }}
-                          min={8}
-                          max={100}
-                          step={1}
-                          value={evaluatedTransform.width}
-                          onChange={(e) =>
-                            commitTransformPatch({ width: Number(e.target.value) })
-                          }
-                        />
-                      </label>
-                      <label style={{ fontSize: 10.5 }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                          <span>框高 H</span>
-                          <span className="mono">{Math.round(evaluatedTransform.height)}%</span>
-                        </div>
-                        <input
-                          type="range"
-                          className="dc-slider"
-                          style={{ width: '100%' }}
-                          min={4}
-                          max={100}
-                          step={1}
-                          value={evaluatedTransform.height}
-                          onChange={(e) =>
-                            commitTransformPatch({ height: Number(e.target.value) })
-                          }
-                        />
-                      </label>
-                      <label style={{ fontSize: 10.5 }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                          <span>整体缩放</span>
-                          <span className="mono">{Math.round(evaluatedTransform.scale * 100)}%</span>
-                        </div>
-                        <input
-                          type="range"
-                          className="dc-slider"
-                          style={{ width: '100%' }}
-                          min={0.3}
-                          max={2.0}
-                          step={0.05}
-                          value={evaluatedTransform.scale}
-                          onChange={(e) =>
-                            commitTransformPatch({ scale: Number(e.target.value) })
-                          }
-                        />
-                      </label>
-                      <label style={{ fontSize: 10.5 }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                          <span>不透明度</span>
-                          <span className="mono">{Math.round(evaluatedTransform.opacity * 100)}%</span>
-                        </div>
-                        <input
-                          type="range"
-                          className="dc-slider"
-                          style={{ width: '100%' }}
-                          min={0.1}
-                          max={1.0}
-                          step={0.05}
-                          value={evaluatedTransform.opacity}
-                          onChange={(e) =>
-                            commitTransformPatch({ opacity: Number(e.target.value) })
-                          }
-                        />
-                      </label>
                     </div>
-                  </div>
-                    );
-                  })()}
+                  ) : (
+                    <>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 5 }}>
+                        <ImeInput
+                          className="dc-input"
+                          resetKey={selectedLayer.id}
+                          style={{ flex: 1, padding: '3px 7px', fontWeight: 600 }}
+                          value={selectedLayer.name}
+                          onCommit={(nextVal) =>
+                            void runStudioAction(() =>
+                              window.dramacut.updateEffectsLayer(selectedLayer.id, { name: nextVal })
+                            )
+                          }
+                        />
+                        <button
+                          className="dc-btn dc-btn-xs"
+                          title={`复制此特效（${shortcutPrefix}C）`}
+                          onClick={() => handleCopyLayer(selectedLayer.id)}
+                        >
+                          <Copy size={11} />
+                        </button>
+                        <button
+                          className="dc-btn dc-btn-xs"
+                          title={`在同轨道紧接创建副本（${shortcutPrefix}D）`}
+                          onClick={() => handleDuplicateLayer(selectedLayer.id)}
+                        >
+                          <CopyPlus size={11} />
+                        </button>
+                        <button
+                          className="dc-btn dc-btn-xs dc-btn-danger"
+                          title="删除此特效片段"
+                          onClick={() =>
+                            void runStudioAction(() => window.dramacut.deleteEffectsLayer(selectedLayer.id))
+                          }
+                        >
+                          <Trash2 size={11} />
+                        </button>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 11, gap: 6 }}>
+                        <span style={{ color: 'var(--text-secondary)' }}>
+                          图层生效范围
+                          {selectedLayer.hasOverride && (
+                            <span style={{ color: 'var(--warning)', marginLeft: 5 }}>· 本条已微调</span>
+                          )}
+                        </span>
+                        <div className="dc-fx-seg">
+                          <button
+                            className={`dc-fx-seg-btn ${selectedLayer.scope === 'template' ? 'active' : ''}`}
+                            onClick={() =>
+                              void runStudioAction(() =>
+                                window.dramacut.updateEffectsLayer(selectedLayer.id, { scope: 'template' })
+                              )
+                            }
+                          >
+                            全局模板
+                          </button>
+                          <button
+                            className={`dc-fx-seg-btn ${selectedLayer.scope === 'videoOnly' ? 'active' : ''}`}
+                            onClick={() =>
+                              void runStudioAction(() =>
+                                window.dramacut.updateEffectsLayer(selectedLayer.id, { scope: 'videoOnly' })
+                              )
+                            }
+                          >
+                            仅当前视频
+                          </button>
+                        </div>
+                      </div>
+                    </>
+                  )}
+                </div>
+              );
 
-                {/* Entry/Exit Motion & Transform Keyframes (for all visual layers) */}
-                {selectedLayer.kind !== 'audio' &&
-                  (() => {
-                    const rng = baseItem
-                      ? resolveLayerTimeRange(selectedLayer, baseItem)
-                      : {
-                          start: selectedLayer.startOffset,
-                          end: selectedLayer.startOffset + selectedLayer.duration,
-                          duration: selectedLayer.duration,
-                          clipped: false,
-                          outOfBounds: false,
-                          boundSlotName: null
-                        };
-                    const localT = Math.max(
-                      0,
-                      Math.min(rng.duration, Number((effectsRuntime.playhead - rng.start).toFixed(2)))
-                    );
-                    const sortedKfs = sortLayerKeyframes(selectedLayer.keyframes);
-                    const activeKf = findLayerKeyframeNear(sortedKfs, localT, 0.12);
-                    const prevKf = [...sortedKfs].reverse().find((k) => k.time < localT - 0.12);
-                    const nextKf = sortedKfs.find((k) => k.time > localT + 0.12);
-                    const hasAnim =
-                      (selectedLayer.enterAnim && selectedLayer.enterAnim !== 'none') ||
-                      (selectedLayer.exitAnim && selectedLayer.exitAnim !== 'none');
-
-                    const handleRecordKeyframe = () => {
-                      const evaluated = evaluateLayerTransformAtTime(
-                        { ...selectedLayer, enterAnim: 'none', exitAnim: 'none' },
-                        rng,
-                        rng.start + localT
+              const spatialCard =
+                selectedLayer.kind !== 'audio'
+                  ? (() => {
+                      const spatialRng = baseItem
+                        ? resolveLayerTimeRange(selectedLayer, baseItem)
+                        : {
+                            start: selectedLayer.startOffset,
+                            end: selectedLayer.startOffset + selectedLayer.duration,
+                            duration: selectedLayer.duration,
+                            clipped: false,
+                            outOfBounds: false,
+                            boundSlotName: null
+                          };
+                      const hasKfs = Boolean(selectedLayer.keyframes && selectedLayer.keyframes.length > 0);
+                      const spatialLocalT = Math.max(
+                        0,
+                        Math.min(
+                          spatialRng.duration,
+                          Number((effectsRuntime.playhead - spatialRng.start).toFixed(2))
+                        )
                       );
-                      const nextList = upsertLayerKeyframe(sortedKfs, {
-                        time: localT,
-                        x: evaluated.x,
-                        y: evaluated.y,
-                        width: evaluated.width,
-                        height: evaluated.height,
-                        scale: evaluated.scale,
-                        opacity: evaluated.opacity
-                      });
-                      commitLayerPatch(selectedLayer.id, { keyframes: nextList });
-                    };
+                      const evaluatedTransform = hasKfs
+                        ? evaluateLayerTransformAtTime(
+                            { ...selectedLayer, enterAnim: 'none', exitAnim: 'none' },
+                            spatialRng,
+                            spatialRng.start + spatialLocalT
+                          )
+                        : {
+                            x: selectedLayer.x,
+                            y: selectedLayer.y,
+                            width: selectedLayer.width,
+                            height: selectedLayer.height,
+                            scale: selectedLayer.scale,
+                            opacity: selectedLayer.opacity
+                          };
 
-                    return (
-                      <div
-                        style={{
-                          padding: 8,
-                          borderRadius: 7,
-                          background: 'var(--card)',
-                          border: '1px solid var(--border)',
-                          display: 'flex',
-                          flexDirection: 'column',
-                          gap: 6
-                        }}
-                      >
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11.5, fontWeight: 600 }}>
-                            <Diamond size={11} color="#FBBF24" />
-                            出入场动效与关键帧
-                          </span>
-                          {sortedKfs.length > 0 && (
-                            <span className="mono" style={{ fontSize: 10, color: '#FBBF24' }}>
+                      const commitTransformPatch = (patch: EffectsLayerOverride) => {
+                        if (!hasKfs) {
+                          commitLayerPatch(selectedLayer.id, patch);
+                          return;
+                        }
+                        const nextKfs = upsertLayerKeyframe(selectedLayer.keyframes, {
+                          time: spatialLocalT,
+                          x: patch.x ?? evaluatedTransform.x,
+                          y: patch.y ?? evaluatedTransform.y,
+                          width: patch.width ?? evaluatedTransform.width,
+                          height: patch.height ?? evaluatedTransform.height,
+                          scale: patch.scale ?? evaluatedTransform.scale,
+                          opacity: patch.opacity ?? evaluatedTransform.opacity
+                        });
+                        commitLayerPatch(selectedLayer.id, { ...patch, keyframes: nextKfs });
+                      };
+
+                      const isAnchorCellActive = (id: Exclude<EffectsAnchorPreset, 'custom'>) =>
+                        selectedLayer.anchor === id ||
+                        (id === 'tc' && selectedLayer.anchor === 'top') ||
+                        (id === 'mc' && selectedLayer.anchor === 'center') ||
+                        (id === 'bc' && selectedLayer.anchor === 'bottom');
+
+                      const applyNineGridAnchor = (id: Exclude<EffectsAnchorPreset, 'custom'>) => {
+                        const layerForAnchor: EffectsLayer = {
+                          ...selectedLayer,
+                          x: evaluatedTransform.x,
+                          y: evaluatedTransform.y,
+                          width: evaluatedTransform.width,
+                          height: evaluatedTransform.height,
+                          scale: evaluatedTransform.scale,
+                          opacity: evaluatedTransform.opacity
+                        };
+                        let overrideVisualSize: { width: number; height: number } | null = null;
+                        if (layerForAnchor.kind === 'text') {
+                          const ctx = getSharedTextMeasureCtx();
+                          if (ctx) {
+                            const layout = measureTextLayerLayout(ctx, 540, 960, layerForAnchor, {
+                              availableFonts: effectsFonts
+                            });
+                            overrideVisualSize = {
+                              width:
+                                (layerForAnchor.textAlign ?? 'center') === 'center'
+                                  ? layout.bgRect.width
+                                  : layout.rect.width,
+                              height: layout.bgRect.height
+                            };
+                          }
+                        }
+                        commitTransformPatch(
+                          getLayerAnchorPositionPatch(id, layerForAnchor, {
+                            canvasW: 540,
+                            canvasH: 960,
+                            overrideVisualSize
+                          })
+                        );
+                      };
+
+                      return (
+                        <div className="dc-fx-card">
+                          <div className="dc-fx-sec-head">
+                            <span className="dc-fx-sec-title">
+                              位置定位与几何变换
+                              {hasKfs && (
+                                <span style={{ color: 'var(--fx-amber)', fontSize: 10, fontWeight: 500 }}>
+                                  · 关键帧联动
+                                </span>
+                              )}
+                            </span>
+                            <span style={{ fontSize: 10.5, fontWeight: 600, color: 'var(--accent)', flexShrink: 0 }}>
+                              {anchorDisplayLabel(selectedLayer.anchor)}
+                            </span>
+                          </div>
+
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                            <div className="dc-fx-nine-grid" title="点击九宫格一键贴边或居中对齐">
+                              {NINE_GRID_ANCHORS.map((g) => (
+                                <button
+                                  key={g.id}
+                                  type="button"
+                                  title={g.label}
+                                  aria-label={g.label}
+                                  className={`dc-fx-nine-cell ${isAnchorCellActive(g.id) ? 'active' : ''}`}
+                                  onClick={() => applyNineGridAnchor(g.id)}
+                                >
+                                  <span />
+                                </button>
+                              ))}
+                            </div>
+
+                            <div style={{ flex: 1, minWidth: 0, display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                              <ScrubNumberPill
+                                label="X"
+                                value={evaluatedTransform.x}
+                                min={-50}
+                                max={150}
+                                step={0.5}
+                                inputStep={0.1}
+                                precision={2}
+                                trimTrailingZero
+                                unit="%"
+                                title="水平位置 X（左右拖动标签微调或直接输入，支持小数与贴边外推）"
+                                onChange={(val) => commitTransformPatch({ anchor: 'custom', x: val })}
+                              />
+                              <ScrubNumberPill
+                                label="Y"
+                                value={evaluatedTransform.y}
+                                min={-50}
+                                max={150}
+                                step={0.5}
+                                inputStep={0.1}
+                                precision={2}
+                                trimTrailingZero
+                                unit="%"
+                                title="垂直位置 Y（左右拖动标签微调或直接输入，支持小数与贴边外推）"
+                                onChange={(val) => commitTransformPatch({ anchor: 'custom', y: val })}
+                              />
+                              <ScrubNumberPill
+                                label="W"
+                                value={evaluatedTransform.width}
+                                min={8}
+                                max={100}
+                                step={1}
+                                precision={0}
+                                unit="%"
+                                title="框宽 W（左右拖动标签微调或直接输入）"
+                                onChange={(val) => commitTransformPatch({ width: val })}
+                              />
+                              <ScrubNumberPill
+                                label="H"
+                                value={evaluatedTransform.height}
+                                min={2}
+                                max={100}
+                                step={1}
+                                precision={0}
+                                unit="%"
+                                title="框高 H（左右拖动标签微调或直接输入）"
+                                onChange={(val) => commitTransformPatch({ height: val })}
+                              />
+                            </div>
+                          </div>
+
+                          <div
+                            style={{
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: 6,
+                              paddingTop: 6,
+                              borderTop: '1px solid var(--border)'
+                            }}
+                          >
+                            <label className="dc-fx-inline-slider">
+                              <span className="dc-fx-slider-lbl">整体缩放</span>
+                              <input
+                                type="range"
+                                className="dc-slider"
+                                style={{ width: '100%' }}
+                                min={0.3}
+                                max={2.0}
+                                step={0.05}
+                                value={evaluatedTransform.scale}
+                                onChange={(e) =>
+                                  commitTransformPatch({ scale: Number(e.target.value) })
+                                }
+                              />
+                              <span className="dc-fx-slider-val mono">
+                                {Math.round(evaluatedTransform.scale * 100)}%
+                              </span>
+                            </label>
+                            <label className="dc-fx-inline-slider">
+                              <span className="dc-fx-slider-lbl">不透明度</span>
+                              <input
+                                type="range"
+                                className="dc-slider"
+                                style={{ width: '100%' }}
+                                min={0.1}
+                                max={1.0}
+                                step={0.05}
+                                value={evaluatedTransform.opacity}
+                                onChange={(e) =>
+                                  commitTransformPatch({ opacity: Number(e.target.value) })
+                                }
+                              />
+                              <span className="dc-fx-slider-val mono">
+                                {Math.round(evaluatedTransform.opacity * 100)}%
+                              </span>
+                            </label>
+                          </div>
+                        </div>
+                      );
+                    })()
+                  : null;
+
+              const motionCard =
+                selectedLayer.kind !== 'audio'
+                  ? (() => {
+                      const rng = baseItem
+                        ? resolveLayerTimeRange(selectedLayer, baseItem)
+                        : {
+                            start: selectedLayer.startOffset,
+                            end: selectedLayer.startOffset + selectedLayer.duration,
+                            duration: selectedLayer.duration,
+                            clipped: false,
+                            outOfBounds: false,
+                            boundSlotName: null
+                          };
+                      const localT = Math.max(
+                        0,
+                        Math.min(rng.duration, Number((effectsRuntime.playhead - rng.start).toFixed(2)))
+                      );
+                      const sortedKfs = sortLayerKeyframes(selectedLayer.keyframes);
+                      const activeKf = findLayerKeyframeNear(sortedKfs, localT, 0.12);
+                      const prevKf = [...sortedKfs].reverse().find((k) => k.time < localT - 0.12);
+                      const nextKf = sortedKfs.find((k) => k.time > localT + 0.12);
+                      const hasAnim =
+                        (selectedLayer.enterAnim && selectedLayer.enterAnim !== 'none') ||
+                        (selectedLayer.exitAnim && selectedLayer.exitAnim !== 'none');
+
+                      const handleRecordKeyframe = () => {
+                        const evaluated = evaluateLayerTransformAtTime(
+                          { ...selectedLayer, enterAnim: 'none', exitAnim: 'none' },
+                          rng,
+                          rng.start + localT
+                        );
+                        const nextList = upsertLayerKeyframe(sortedKfs, {
+                          time: localT,
+                          x: evaluated.x,
+                          y: evaluated.y,
+                          width: evaluated.width,
+                          height: evaluated.height,
+                          scale: evaluated.scale,
+                          opacity: evaluated.opacity
+                        });
+                        commitLayerPatch(selectedLayer.id, { keyframes: nextList });
+                      };
+
+                      return (
+                        <div className="dc-fx-card">
+                          <div className="dc-fx-sec-head">
+                            <span className="dc-fx-sec-title">
+                              <Diamond size={11} color="var(--fx-amber)" />
+                              出入场动效与关键帧
+                            </span>
+                            <span
+                              className="mono"
+                              style={{
+                                fontSize: 10,
+                                color: sortedKfs.length > 0 ? 'var(--fx-amber)' : 'var(--text-tertiary)',
+                                flexShrink: 0
+                              }}
+                            >
                               {sortedKfs.length} 个关键帧
                             </span>
-                          )}
-                        </div>
-
-                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
-                          <label style={{ fontSize: 10.5 }}>
-                            <span>入场动效</span>
-                            <select
-                              className="dc-select"
-                              style={{ width: '100%', marginTop: 2 }}
-                              value={selectedLayer.enterAnim ?? 'none'}
-                              onChange={(e) =>
-                                commitLayerPatch(selectedLayer.id, {
-                                  enterAnim: e.target.value as EffectsMotionPreset
-                                })
-                              }
-                            >
-                              {EFFECTS_MOTION_PRESETS.map((m) => (
-                                <option key={m.id} value={m.id}>
-                                  {m.label}
-                                </option>
-                              ))}
-                            </select>
-                          </label>
-                          <label style={{ fontSize: 10.5 }}>
-                            <span>出场动效</span>
-                            <select
-                              className="dc-select"
-                              style={{ width: '100%', marginTop: 2 }}
-                              value={selectedLayer.exitAnim ?? 'none'}
-                              onChange={(e) =>
-                                commitLayerPatch(selectedLayer.id, {
-                                  exitAnim: e.target.value as EffectsMotionPreset
-                                })
-                              }
-                            >
-                              {EFFECTS_MOTION_PRESETS.map((m) => (
-                                <option key={m.id} value={m.id}>
-                                  {m.label}
-                                </option>
-                              ))}
-                            </select>
-                          </label>
-                        </div>
-
-                        {hasAnim && (
-                          <label style={{ fontSize: 10.5 }}>
-                            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                              <span>出入场时长</span>
-                              <span className="mono">{(selectedLayer.animDuration ?? 0.35).toFixed(2)}s</span>
-                            </div>
-                            <input
-                              type="range"
-                              className="dc-slider"
-                              style={{ width: '100%' }}
-                              min={0.15}
-                              max={1.2}
-                              step={0.05}
-                              value={selectedLayer.animDuration ?? 0.35}
-                              onChange={(e) =>
-                                commitLayerPatch(selectedLayer.id, {
-                                  animDuration: Number(e.target.value)
-                                })
-                              }
-                            />
-                          </label>
-                        )}
-
-                        <div
-                          style={{
-                            paddingTop: 5,
-                            borderTop: '1px solid var(--border)',
-                            display: 'flex',
-                            flexDirection: 'column',
-                            gap: 5
-                          }}
-                        >
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                            <button
-                              className="dc-btn dc-btn-xs"
-                              disabled={!prevKf}
-                              title="跳到上一个关键帧"
-                              onClick={() => {
-                                if (prevKf) seekTo(Number((rng.start + prevKf.time).toFixed(2)));
-                              }}
-                            >
-                              <ChevronLeft size={11} />
-                            </button>
-                            <button
-                              className={`dc-btn dc-btn-xs ${activeKf ? 'dc-btn-primary' : ''}`}
-                              style={{ flex: 1 }}
-                              disabled={rng.outOfBounds}
-                              onClick={handleRecordKeyframe}
-                              title="在当前播放头记录位置/缩放/透明度关键帧"
-                            >
-                              <Diamond size={10} />
-                              {activeKf ? `更新当前帧 (${localT.toFixed(1)}s)` : `+ 当前帧打关键帧 (${localT.toFixed(1)}s)`}
-                            </button>
-                            <button
-                              className="dc-btn dc-btn-xs"
-                              disabled={!nextKf}
-                              title="跳到下一个关键帧"
-                              onClick={() => {
-                                if (nextKf) seekTo(Number((rng.start + nextKf.time).toFixed(2)));
-                              }}
-                            >
-                              <ChevronRight size={11} />
-                            </button>
                           </div>
 
-                          {sortedKfs.length > 0 && (
-                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 4 }}>
-                              <button
-                                className="dc-btn dc-btn-xs"
-                                disabled={!activeKf}
-                                onClick={() => {
-                                  const nextList = removeLayerKeyframeNear(sortedKfs, localT, 0.12);
-                                  commitLayerPatch(selectedLayer.id, { keyframes: nextList });
-                                }}
-                              >
-                                删除当前关键帧
-                              </button>
-                              <button
-                                className="dc-btn dc-btn-xs dc-btn-danger"
-                                onClick={() =>
-                                  commitLayerPatch(selectedLayer.id, { keyframes: [] })
+                          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                            <label style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
+                              <span>入场动效</span>
+                              <select
+                                className="dc-select"
+                                style={{ width: '100%', marginTop: 3 }}
+                                value={selectedLayer.enterAnim ?? 'none'}
+                                onChange={(e) =>
+                                  commitLayerPatch(selectedLayer.id, {
+                                    enterAnim: e.target.value as EffectsMotionPreset
+                                  })
                                 }
                               >
-                                清空全部关键帧
-                              </button>
-                            </div>
+                                {EFFECTS_MOTION_PRESETS.map((m) => (
+                                  <option key={m.id} value={m.id}>
+                                    {m.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                            <label style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
+                              <span>出场动效</span>
+                              <select
+                                className="dc-select"
+                                style={{ width: '100%', marginTop: 3 }}
+                                value={selectedLayer.exitAnim ?? 'none'}
+                                onChange={(e) =>
+                                  commitLayerPatch(selectedLayer.id, {
+                                    exitAnim: e.target.value as EffectsMotionPreset
+                                  })
+                                }
+                              >
+                                {EFFECTS_MOTION_PRESETS.map((m) => (
+                                  <option key={m.id} value={m.id}>
+                                    {m.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                          </div>
+
+                          {hasAnim && (
+                            <label className="dc-fx-inline-slider">
+                              <span className="dc-fx-slider-lbl">动效时长</span>
+                              <input
+                                type="range"
+                                className="dc-slider"
+                                style={{ width: '100%' }}
+                                min={0.15}
+                                max={1.2}
+                                step={0.05}
+                                value={selectedLayer.animDuration ?? 0.35}
+                                onChange={(e) =>
+                                  commitLayerPatch(selectedLayer.id, {
+                                    animDuration: Number(e.target.value)
+                                  })
+                                }
+                              />
+                              <span className="dc-fx-slider-val mono">
+                                {(selectedLayer.animDuration ?? 0.35).toFixed(2)}s
+                              </span>
+                            </label>
                           )}
 
-                          <div style={{ fontSize: 10, color: 'var(--text-tertiary)', lineHeight: 1.4 }}>
-                            提示：打下第 1 个关键帧后，移动播放头再拖拽画布位置或隐私打码框，将自动生成跟随轨迹关键帧。
+                          <div
+                            style={{
+                              paddingTop: 6,
+                              borderTop: '1px solid var(--border)',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: 5
+                            }}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                              <button
+                                className="dc-btn dc-btn-xs"
+                                disabled={!prevKf}
+                                title="跳到上一个关键帧"
+                                onClick={() => {
+                                  if (prevKf) seekTo(Number((rng.start + prevKf.time).toFixed(2)));
+                                }}
+                              >
+                                <ChevronLeft size={11} />
+                              </button>
+                              <button
+                                className={`dc-btn dc-btn-xs ${activeKf ? 'dc-btn-primary' : ''}`}
+                                style={{ flex: 1, maxWidth: 280 }}
+                                disabled={rng.outOfBounds}
+                                onClick={handleRecordKeyframe}
+                                title="在当前播放头记录位置/缩放/透明度关键帧"
+                              >
+                                <Diamond size={10} />
+                                {activeKf
+                                  ? `更新当前帧 (${localT.toFixed(1)}s)`
+                                  : `+ 当前帧打关键帧 (${localT.toFixed(1)}s)`}
+                              </button>
+                              <button
+                                className="dc-btn dc-btn-xs"
+                                disabled={!nextKf}
+                                title="跳到下一个关键帧"
+                                onClick={() => {
+                                  if (nextKf) seekTo(Number((rng.start + nextKf.time).toFixed(2)));
+                                }}
+                              >
+                                <ChevronRight size={11} />
+                              </button>
+                            </div>
+
+                            {sortedKfs.length > 0 && (
+                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 4 }}>
+                                <button
+                                  className="dc-btn dc-btn-xs"
+                                  disabled={!activeKf}
+                                  onClick={() => {
+                                    const nextList = removeLayerKeyframeNear(sortedKfs, localT, 0.12);
+                                    commitLayerPatch(selectedLayer.id, { keyframes: nextList });
+                                  }}
+                                >
+                                  删除当前关键帧
+                                </button>
+                                <button
+                                  className="dc-btn dc-btn-xs dc-btn-danger"
+                                  onClick={() =>
+                                    commitLayerPatch(selectedLayer.id, { keyframes: [] })
+                                  }
+                                >
+                                  清空全部关键帧
+                                </button>
+                              </div>
+                            )}
+
+                            <div style={{ fontSize: 10, color: 'var(--text-tertiary)', lineHeight: 1.4 }}>
+                              提示：打下第 1 个关键帧后，移动播放头再拖拽画布位置或隐私打码框，将自动生成跟随轨迹关键帧。
+                            </div>
                           </div>
                         </div>
-                      </div>
-                    );
-                  })()}
+                      );
+                    })()
+                  : null;
 
-                {/* Timing Strategy & Slot Binding */}
-                <div
-                  style={{
-                    padding: 8,
-                    borderRadius: 7,
-                    background: 'var(--card)',
-                    border: '1px solid var(--border)',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 6
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                    <span style={{ fontSize: 11.5, fontWeight: 600 }}>时间策略与槽位绑定</span>
+              const timingCard = (
+                <div className="dc-fx-card">
+                  <div className="dc-fx-sec-head">
+                    <span className="dc-fx-sec-title">时间策略与槽位绑定</span>
                     {selectedLayer.timingMode === 'fromStart' && (
                       <button
                         className="dc-btn dc-btn-xs"
-                        onClick={() =>
+                        onClick={() => {
+                          const binding = (selectedLayer.slotBinding || '').trim();
+                          const boundSlot =
+                            binding && binding !== '整条视频' && baseItem?.slotSpans?.length
+                              ? baseItem.slotSpans.find(
+                                  (s) =>
+                                    s.name === binding ||
+                                    s.name.includes(binding) ||
+                                    binding.includes(s.name)
+                                )
+                              : null;
+                          const relOffset = boundSlot
+                            ? Math.max(0, effectsRuntime.playhead - boundSlot.start)
+                            : Math.max(0, effectsRuntime.playhead);
                           commitLayerPatch(selectedLayer.id, {
-                            startOffset: Number(effectsRuntime.playhead.toFixed(2))
-                          })
-                        }
+                            startOffset: Number(relOffset.toFixed(2))
+                          });
+                        }}
                       >
                         设为当前帧
                       </button>
@@ -3021,11 +3219,11 @@ export const EffectsWorkbench: React.FC = () => {
                   </div>
 
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
-                    <label style={{ fontSize: 10.5 }}>
+                    <label style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
                       <span>计时方式</span>
                       <select
                         className="dc-select"
-                        style={{ width: '100%', marginTop: 2 }}
+                        style={{ width: '100%', marginTop: 3 }}
                         value={selectedLayer.timingMode}
                         onChange={(e) =>
                           commitLayerPatch(selectedLayer.id, {
@@ -3041,11 +3239,11 @@ export const EffectsWorkbench: React.FC = () => {
                       </select>
                     </label>
 
-                    <label style={{ fontSize: 10.5 }}>
+                    <label style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
                       <span>绑定槽位</span>
                       <select
                         className="dc-select"
-                        style={{ width: '100%', marginTop: 2 }}
+                        style={{ width: '100%', marginTop: 3 }}
                         value={selectedLayer.slotBinding || '整条视频'}
                         onChange={(e) =>
                           commitLayerPatch(selectedLayer.id, { slotBinding: e.target.value })
@@ -3062,67 +3260,56 @@ export const EffectsWorkbench: React.FC = () => {
 
                   {selectedLayer.timingMode !== 'fullDuration' && (
                     <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
-                      <label style={{ fontSize: 10.5 }}>
-                        <span>
-                          {selectedLayer.timingMode === 'percent'
+                      <ScrubNumberPill
+                        label={
+                          selectedLayer.timingMode === 'percent'
+                            ? '进度'
+                            : selectedLayer.timingMode === 'fromEnd'
+                              ? '提前'
+                              : '开始'
+                        }
+                        value={selectedLayer.startOffset}
+                        min={0}
+                        max={selectedLayer.timingMode === 'percent' ? 99 : 600}
+                        step={selectedLayer.timingMode === 'percent' ? 5 : 0.2}
+                        precision={selectedLayer.timingMode === 'percent' ? 0 : 1}
+                        unit={selectedLayer.timingMode === 'percent' ? '%' : 's'}
+                        title={
+                          selectedLayer.timingMode === 'percent'
                             ? '触发进度 (%)'
                             : selectedLayer.timingMode === 'fromEnd'
                               ? '距结尾提前 (s)'
-                              : '开始时间 (s)'}
-                        </span>
-                        <input
-                          type="number"
-                          className="dc-input mono"
-                          step={selectedLayer.timingMode === 'percent' ? 5 : 0.2}
-                          min={0}
-                          max={selectedLayer.timingMode === 'percent' ? 99 : 600}
-                          value={selectedLayer.startOffset}
-                          onChange={(e) => {
-                            const rawNum = Number(e.target.value);
-                            if (!Number.isFinite(rawNum)) return;
-                            const maxVal = selectedLayer.timingMode === 'percent' ? 99 : 600;
-                            commitLayerPatch(selectedLayer.id, {
-                              startOffset: Math.max(0, Math.min(maxVal, rawNum))
-                            });
-                          }}
-                        />
-                      </label>
-                      <label style={{ fontSize: 10.5 }}>
-                        <span>持续时长 (s)</span>
-                        <input
-                          type="number"
-                          className="dc-input mono"
-                          step={0.2}
-                          min={0.2}
-                          max={600}
-                          value={selectedLayer.duration}
-                          onChange={(e) => {
-                            const rawNum = Number(e.target.value);
-                            if (!Number.isFinite(rawNum)) return;
-                            commitLayerPatch(selectedLayer.id, {
-                              duration: Math.max(0.2, Math.min(600, rawNum))
-                            });
-                          }}
-                        />
-                      </label>
+                              : '开始时间 (s)'
+                        }
+                        onChange={(val) =>
+                          commitLayerPatch(selectedLayer.id, { startOffset: val })
+                        }
+                      />
+                      <ScrubNumberPill
+                        label="时长"
+                        value={selectedLayer.duration}
+                        min={0.2}
+                        max={600}
+                        step={0.2}
+                        precision={1}
+                        unit="s"
+                        title="持续时长 (s)"
+                        onChange={(val) =>
+                          commitLayerPatch(selectedLayer.id, { duration: val })
+                        }
+                      />
                     </div>
                   )}
                 </div>
+              );
 
-                {/* LAYER-KIND SPECIFIC CONTROLS */}
-                {selectedLayer.kind === 'mosaicMask' && (
+              const nonTextSpecificCard =
+                selectedLayer.kind === 'mosaicMask' ? (
                   <div
-                    style={{
-                      padding: 8,
-                      borderRadius: 7,
-                      background: 'var(--card)',
-                      border: '1px solid rgba(168, 85, 247, 0.4)',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 7
-                    }}
+                    className="dc-fx-card"
+                    style={{ borderColor: 'rgba(168, 85, 247, 0.45)' }}
                   >
-                    <div style={{ fontSize: 11.5, fontWeight: 600, color: '#C084FC' }}>
+                    <div className="dc-fx-sec-title" style={{ color: 'var(--fx-purple-accent)' }}>
                       隐私打码 / 遮罩样式
                     </div>
                     <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 4 }}>
@@ -3141,11 +3328,10 @@ export const EffectsWorkbench: React.FC = () => {
                       ))}
                     </div>
                     {selectedLayer.maskStyle !== 'solid' ? (
-                      <label style={{ fontSize: 10.5 }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                          <span>{selectedLayer.maskStyle === 'blur' ? '模糊强度' : '马赛克颗粒度'}</span>
-                          <span className="mono">{selectedLayer.maskIntensity ?? 14}</span>
-                        </div>
+                      <label className="dc-fx-inline-slider" style={{ gridTemplateColumns: '68px 1fr 34px' }}>
+                        <span className="dc-fx-slider-lbl">
+                          {selectedLayer.maskStyle === 'blur' ? '模糊强度' : '马赛克颗粒'}
+                        </span>
                         <input
                           type="range"
                           className="dc-slider"
@@ -3160,6 +3346,7 @@ export const EffectsWorkbench: React.FC = () => {
                             })
                           }
                         />
+                        <span className="dc-fx-slider-val mono">{selectedLayer.maskIntensity ?? 14}</span>
                       </label>
                     ) : (
                       <label style={{ fontSize: 10.5, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
@@ -3174,36 +3361,15 @@ export const EffectsWorkbench: React.FC = () => {
                       </label>
                     )}
                   </div>
-                )}
-
-                {selectedLayer.kind === 'text' && (
-                  <EffectsTextInspectorPanel
-                    layer={selectedLayer}
-                    fonts={effectsFonts}
-                    customStylePresets={sharedTextStylePresets}
-                    onPatch={(patch) => commitLayerPatch(selectedLayer.id, patch)}
-                    onOpenFontManager={() => setEffectsModal('fontManager')}
-                  />
-                )}
-
-                {selectedLayer.kind === 'dynamicBanner' && (
-                  <div
-                    style={{
-                      padding: 8,
-                      borderRadius: 7,
-                      background: 'var(--card)',
-                      border: '1px solid var(--border)',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 6
-                    }}
-                  >
-                    <div style={{ fontSize: 11.5, fontWeight: 600 }}>动态银行/钱包到账通知</div>
+                ) : selectedLayer.kind === 'dynamicBanner' ? (
+                  <div className="dc-fx-card">
+                    <div className="dc-fx-sec-title">动态银行/钱包到账通知</div>
                     <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
-                      <label style={{ fontSize: 10.5 }}>
+                      <label style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
                         <span>应用 / 银行名</span>
                         <ImeInput
                           className="dc-input"
+                          style={{ marginTop: 2 }}
                           resetKey={selectedLayer.id}
                           value={selectedLayer.bannerAppName ?? ''}
                           onCommit={(nextVal) =>
@@ -3211,10 +3377,11 @@ export const EffectsWorkbench: React.FC = () => {
                           }
                         />
                       </label>
-                      <label style={{ fontSize: 10.5 }}>
+                      <label style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
                         <span>到账金额</span>
                         <ImeInput
                           className="dc-input mono"
+                          style={{ marginTop: 2 }}
                           resetKey={selectedLayer.id}
                           value={selectedLayer.bannerAmountText ?? ''}
                           onCommit={(nextVal) =>
@@ -3223,10 +3390,11 @@ export const EffectsWorkbench: React.FC = () => {
                         />
                       </label>
                     </div>
-                    <label style={{ fontSize: 10.5 }}>
+                    <label style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
                       <span>副标题文案</span>
                       <ImeInput
                         className="dc-input"
+                        style={{ marginTop: 2 }}
                         resetKey={selectedLayer.id}
                         value={selectedLayer.bannerSubText ?? ''}
                         onCommit={(nextVal) =>
@@ -3235,11 +3403,11 @@ export const EffectsWorkbench: React.FC = () => {
                       />
                     </label>
                     <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
-                      <label style={{ fontSize: 10.5 }}>
+                      <label style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
                         <span>图标样式</span>
                         <select
                           className="dc-select"
-                          style={{ width: '100%' }}
+                          style={{ width: '100%', marginTop: 2 }}
                           value={selectedLayer.bannerWalletStyle ?? 'PayPal'}
                           onChange={(e) =>
                             commitLayerPatch(selectedLayer.id, {
@@ -3254,10 +3422,11 @@ export const EffectsWorkbench: React.FC = () => {
                           ))}
                         </select>
                       </label>
-                      <label style={{ fontSize: 10.5 }}>
+                      <label style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
                         <span>时间角标</span>
                         <ImeInput
                           className="dc-input"
+                          style={{ marginTop: 2 }}
                           resetKey={selectedLayer.id}
                           value={selectedLayer.bannerTimeLabel ?? '刚刚'}
                           onCommit={(nextVal) =>
@@ -3315,21 +3484,9 @@ export const EffectsWorkbench: React.FC = () => {
                       </div>
                     </div>
                   </div>
-                )}
-
-                {selectedLayer.kind === 'media' && selectedLayer.mediaKind === 'video' && (
-                  <div
-                    style={{
-                      padding: 8,
-                      borderRadius: 7,
-                      background: 'var(--card)',
-                      border: '1px solid var(--border)',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 6
-                    }}
-                  >
-                    <div style={{ fontSize: 11.5, fontWeight: 600 }}>视频抠像、倍速、循环与声音</div>
+                ) : selectedLayer.kind === 'media' && selectedLayer.mediaKind === 'video' ? (
+                  <div className="dc-fx-card">
+                    <div className="dc-fx-sec-title">视频抠像、倍速、循环与声音</div>
                     <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 5 }}>
                       <select
                         className="dc-select"
@@ -3451,9 +3608,9 @@ export const EffectsWorkbench: React.FC = () => {
                     })()}
 
                     {selectedLayer.blendMode === '绿幕抠像' && (
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
-                        <label style={{ fontSize: 10.5 }}>
-                          <span>色度容差 ({(selectedLayer.chromaSimilarity ?? 0.3).toFixed(2)})</span>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                        <label className="dc-fx-inline-slider">
+                          <span className="dc-fx-slider-lbl">色度容差</span>
                           <input
                             type="range"
                             className="dc-slider"
@@ -3468,9 +3625,12 @@ export const EffectsWorkbench: React.FC = () => {
                               })
                             }
                           />
+                          <span className="dc-fx-slider-val mono">
+                            {(selectedLayer.chromaSimilarity ?? 0.3).toFixed(2)}
+                          </span>
                         </label>
-                        <label style={{ fontSize: 10.5 }}>
-                          <span>边缘柔化 ({(selectedLayer.chromaBlend ?? 0.1).toFixed(2)})</span>
+                        <label className="dc-fx-inline-slider">
+                          <span className="dc-fx-slider-lbl">边缘柔化</span>
                           <input
                             type="range"
                             className="dc-slider"
@@ -3485,18 +3645,16 @@ export const EffectsWorkbench: React.FC = () => {
                               })
                             }
                           />
+                          <span className="dc-fx-slider-val mono">
+                            {(selectedLayer.chromaBlend ?? 0.1).toFixed(2)}
+                          </span>
                         </label>
                       </div>
                     )}
 
                     {selectedLayer.blendMode === '黑底去黑（滤色）' && (
-                      <label style={{ fontSize: 10.5 }}>
-                        <span>
-                          黑底亮度阈值 ({(selectedLayer.lumaThreshold ?? 0.06).toFixed(2)})
-                          <span style={{ color: 'var(--text-tertiary)', marginLeft: 4 }}>
-                            越高去黑越彻底
-                          </span>
-                        </span>
+                      <label className="dc-fx-inline-slider" style={{ gridTemplateColumns: '76px 1fr 38px' }}>
+                        <span className="dc-fx-slider-lbl" title="越高去黑越彻底">去黑阈值</span>
                         <input
                           type="range"
                           className="dc-slider"
@@ -3511,54 +3669,40 @@ export const EffectsWorkbench: React.FC = () => {
                             })
                           }
                         />
+                        <span className="dc-fx-slider-val mono">
+                          {(selectedLayer.lumaThreshold ?? 0.06).toFixed(2)}
+                        </span>
                       </label>
                     )}
 
                     {selectedLayer.mediaDuration != null && selectedLayer.mediaDuration > 0.2 && (
                       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
-                        <label style={{ fontSize: 10.5 }}>
-                          <span>素材入点 (s)</span>
-                          <input
-                            type="number"
-                            className="dc-input mono"
-                            step={0.1}
-                            min={0}
-                            max={Math.max(0, (selectedLayer.mediaTrimEnd ?? selectedLayer.mediaDuration) - 0.1)}
-                            value={selectedLayer.mediaTrimStart ?? 0}
-                            onChange={(e) => {
-                              const rawNum = Number(e.target.value);
-                              if (!Number.isFinite(rawNum)) return;
-                              const maxStart = Math.max(
-                                0,
-                                (selectedLayer.mediaTrimEnd ?? selectedLayer.mediaDuration!) - 0.1
-                              );
-                              commitLayerPatch(selectedLayer.id, {
-                                mediaTrimStart: Math.max(0, Math.min(maxStart, rawNum))
-                              });
-                            }}
-                          />
-                        </label>
-                        <label style={{ fontSize: 10.5 }}>
-                          <span>素材出点 (s)</span>
-                          <input
-                            type="number"
-                            className="dc-input mono"
-                            step={0.1}
-                            min={(selectedLayer.mediaTrimStart ?? 0) + 0.1}
-                            max={selectedLayer.mediaDuration}
-                            value={selectedLayer.mediaTrimEnd ?? Number(selectedLayer.mediaDuration.toFixed(2))}
-                            onChange={(e) => {
-                              const rawNum = Number(e.target.value);
-                              if (!Number.isFinite(rawNum)) return;
-                              commitLayerPatch(selectedLayer.id, {
-                                mediaTrimEnd: Math.min(
-                                  selectedLayer.mediaDuration!,
-                                  Math.max((selectedLayer.mediaTrimStart ?? 0) + 0.1, rawNum)
-                                )
-                              });
-                            }}
-                          />
-                        </label>
+                        <ScrubNumberPill
+                          label="入点"
+                          value={selectedLayer.mediaTrimStart ?? 0}
+                          min={0}
+                          max={Math.max(0, (selectedLayer.mediaTrimEnd ?? selectedLayer.mediaDuration) - 0.1)}
+                          step={0.1}
+                          precision={1}
+                          unit="s"
+                          title="素材入点 (s)"
+                          onChange={(val) =>
+                            commitLayerPatch(selectedLayer.id, { mediaTrimStart: val })
+                          }
+                        />
+                        <ScrubNumberPill
+                          label="出点"
+                          value={selectedLayer.mediaTrimEnd ?? Number(selectedLayer.mediaDuration.toFixed(2))}
+                          min={Math.min(selectedLayer.mediaDuration, (selectedLayer.mediaTrimStart ?? 0) + 0.1)}
+                          max={selectedLayer.mediaDuration}
+                          step={0.1}
+                          precision={1}
+                          unit="s"
+                          title="素材出点 (s)"
+                          onChange={(val) =>
+                            commitLayerPatch(selectedLayer.id, { mediaTrimEnd: val })
+                          }
+                        />
                       </div>
                     )}
 
@@ -3573,11 +3717,8 @@ export const EffectsWorkbench: React.FC = () => {
                       静音该特效自带音轨
                     </label>
                     {!selectedLayer.muteMediaAudio && (
-                      <label style={{ fontSize: 10.5 }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                          <span>特效音量</span>
-                          <span className="mono">{Math.round((selectedLayer.mediaVolume ?? 1) * 100)}%</span>
-                        </div>
+                      <label className="dc-fx-inline-slider">
+                        <span className="dc-fx-slider-lbl">特效音量</span>
                         <input
                           type="range"
                           className="dc-slider"
@@ -3592,25 +3733,19 @@ export const EffectsWorkbench: React.FC = () => {
                             })
                           }
                         />
+                        <span className="dc-fx-slider-val mono">
+                          {Math.round((selectedLayer.mediaVolume ?? 1) * 100)}%
+                        </span>
                       </label>
                     )}
                   </div>
-                )}
+                ) : null;
 
-                {selectedLayer.kind === 'audio' && (
-                  <div
-                    style={{
-                      padding: 8,
-                      borderRadius: 7,
-                      background: 'var(--card)',
-                      border: '1px solid var(--border)',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 7
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                      <span style={{ fontSize: 11.5, fontWeight: 600 }}>独立音效轨设置</span>
+              const audioCard =
+                selectedLayer.kind === 'audio' ? (
+                  <div className="dc-fx-card">
+                    <div className="dc-fx-sec-head">
+                      <span className="dc-fx-sec-title">独立音效轨设置</span>
                       {!selectedLayer.audioPath && (
                         <button
                           className="dc-btn dc-btn-xs"
@@ -3731,11 +3866,9 @@ export const EffectsWorkbench: React.FC = () => {
                         </div>
                       );
                     })()}
-                    <label style={{ fontSize: 10.5 }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                        <span>音效音量</span>
-                        <span className="mono">{Math.round((selectedLayer.audioVolume ?? 0.9) * 100)}%</span>
-                      </div>
+
+                    <label className="dc-fx-inline-slider">
+                      <span className="dc-fx-slider-lbl">音效音量</span>
                       <input
                         type="range"
                         className="dc-slider"
@@ -3748,16 +3881,86 @@ export const EffectsWorkbench: React.FC = () => {
                           commitLayerPatch(selectedLayer.id, { audioVolume: Number(e.target.value) })
                         }
                       />
+                      <span className="dc-fx-slider-val mono">
+                        {Math.round((selectedLayer.audioVolume ?? 0.9) * 100)}%
+                      </span>
                     </label>
                   </div>
-                )}
-              </>
-            ) : inspectSubtitleMode ? (
+                ) : null;
+
+              return (
+                <>
+                  {identityCard}
+                  {selectedLayer.kind === 'audio' ? (
+                    <div
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: isWideInspector ? '1fr 1fr' : '1fr',
+                        gap: 9,
+                        alignItems: 'start',
+                        minWidth: 0
+                      }}
+                    >
+                      {audioCard}
+                      {timingCard}
+                    </div>
+                  ) : selectedLayer.kind === 'text' ? (
+                    <>
+                      <div
+                        style={{
+                          display: 'grid',
+                          gridTemplateColumns: isWideInspector ? '1fr 1fr' : '1fr',
+                          gap: 9,
+                          alignItems: 'start',
+                          minWidth: 0
+                        }}
+                      >
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 9, minWidth: 0 }}>
+                          {spatialCard}
+                        </div>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 9, minWidth: 0 }}>
+                          {motionCard}
+                          {timingCard}
+                        </div>
+                      </div>
+                      <EffectsTextInspectorPanel
+                        layer={selectedLayer}
+                        fonts={effectsFonts}
+                        customStylePresets={sharedTextStylePresets}
+                        onPatch={(patch) => commitLayerPatch(selectedLayer.id, patch)}
+                        onOpenFontManager={() => setEffectsModal('fontManager')}
+                        isWide={isWideInspector}
+                      />
+                    </>
+                  ) : (
+                    <div
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: isWideInspector ? '1fr 1fr' : '1fr',
+                        gap: 9,
+                        alignItems: 'start',
+                        minWidth: 0
+                      }}
+                    >
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 9, minWidth: 0 }}>
+                        {spatialCard}
+                        {nonTextSpecificCard}
+                      </div>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 9, minWidth: 0 }}>
+                        {motionCard}
+                        {timingCard}
+                      </div>
+                    </div>
+                  )}
+                </>
+              );
+            })() : inspectSubtitleMode ? (
               <EffectsSubtitleInspectorPanel
                 baseItem={baseItem}
                 subtitleConfig={subtitleConfig}
                 selectedCue={selectedSubtitleCue}
                 fonts={effectsFonts}
+                isWide={isWideInspector}
                 onUpdateConfig={(patch: Partial<EffectsSubtitleConfig>) =>
                   void runStudioAction(() => window.dramacut.updateEffectsSubtitleConfig(patch))
                 }
@@ -3778,133 +3981,122 @@ export const EffectsWorkbench: React.FC = () => {
               />
             ) : (
               /* Global Audio & Export Settings */
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 9 }}>
                 <div
                   style={{
-                    padding: 9,
-                    borderRadius: 7,
-                    background: 'var(--card)',
-                    border: '1px solid var(--border)',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 7
+                    display: 'grid',
+                    gridTemplateColumns: isWideInspector ? '1fr 1fr' : '1fr',
+                    gap: 9,
+                    alignItems: 'start'
                   }}
                 >
-                  <div style={{ fontSize: 11.5, fontWeight: 600 }}>全局音频与人声闪避</div>
-                  <label style={{ fontSize: 11 }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                      <span>底片原声音量</span>
-                      <span className="mono">{Math.round(fx.originalVolume * 100)}%</span>
-                    </div>
-                    <input
-                      type="range"
-                      className="dc-slider"
-                      style={{ width: '100%' }}
-                      min={0}
-                      max={1.2}
-                      step={0.05}
-                      value={fx.originalVolume}
-                      onChange={(e) =>
-                        void runStudioAction(() =>
-                          window.dramacut.updateEffectsV2Settings({
-                            originalVolume: Number(e.target.value)
-                          })
-                        )
-                      }
-                    />
-                  </label>
-                  <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11 }}>
-                    <input
-                      type="checkbox"
-                      checked={fx.smartDucking}
-                      onChange={(e) =>
-                        void runStudioAction(() =>
-                          window.dramacut.updateEffectsV2Settings({ smartDucking: e.target.checked })
-                        )
-                      }
-                    />
-                    特效/音效响起时自动压低底片人声
-                  </label>
-                  {fx.smartDucking && (
-                    <label style={{ fontSize: 10.5 }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                        <span>压低保留比例</span>
-                        <span className="mono">{Math.round(fx.duckingFloorRatio * 100)}%</span>
-                      </div>
+                  <div className="dc-fx-card">
+                    <div className="dc-fx-sec-title">全局音频与人声闪避</div>
+                    <label className="dc-fx-inline-slider" style={{ gridTemplateColumns: '76px 1fr 40px' }}>
+                      <span className="dc-fx-slider-lbl">底片原声音量</span>
                       <input
                         type="range"
                         className="dc-slider"
                         style={{ width: '100%' }}
-                        min={0.2}
-                        max={0.95}
+                        min={0}
+                        max={1.2}
                         step={0.05}
-                        value={fx.duckingFloorRatio}
+                        value={fx.originalVolume}
                         onChange={(e) =>
                           void runStudioAction(() =>
                             window.dramacut.updateEffectsV2Settings({
-                              duckingFloorRatio: Number(e.target.value)
+                              originalVolume: Number(e.target.value)
                             })
                           )
                         }
                       />
+                      <span className="dc-fx-slider-val mono">
+                        {Math.round(fx.originalVolume * 100)}%
+                      </span>
                     </label>
-                  )}
-                </div>
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11 }}>
+                      <input
+                        type="checkbox"
+                        checked={fx.smartDucking}
+                        onChange={(e) =>
+                          void runStudioAction(() =>
+                            window.dramacut.updateEffectsV2Settings({ smartDucking: e.target.checked })
+                          )
+                        }
+                      />
+                      特效/音效响起时自动压低底片人声
+                    </label>
+                    {fx.smartDucking && (
+                      <label className="dc-fx-inline-slider" style={{ gridTemplateColumns: '76px 1fr 40px' }}>
+                        <span className="dc-fx-slider-lbl">压低保留比例</span>
+                        <input
+                          type="range"
+                          className="dc-slider"
+                          style={{ width: '100%' }}
+                          min={0.2}
+                          max={0.95}
+                          step={0.05}
+                          value={fx.duckingFloorRatio}
+                          onChange={(e) =>
+                            void runStudioAction(() =>
+                              window.dramacut.updateEffectsV2Settings({
+                                duckingFloorRatio: Number(e.target.value)
+                              })
+                            )
+                          }
+                        />
+                        <span className="dc-fx-slider-val mono">
+                          {Math.round(fx.duckingFloorRatio * 100)}%
+                        </span>
+                      </label>
+                    )}
+                  </div>
 
-                <div
-                  style={{
-                    padding: 9,
-                    borderRadius: 7,
-                    background: 'var(--card)',
-                    border: '1px solid var(--border)',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 7
-                  }}
-                >
-                  <div style={{ fontSize: 11.5, fontWeight: 600 }}>输出画幅与分辨率</div>
-                  <label style={{ fontSize: 11 }}>
-                    <span>画幅填充</span>
-                    <select
-                      className="dc-select"
-                      style={{ width: '100%', marginTop: 3 }}
-                      value={fx.aspectFit}
-                      onChange={(e) =>
-                        void runStudioAction(() =>
-                          window.dramacut.updateEffectsV2Settings({
-                            aspectFit: e.target.value as StitchAspectFitMode
-                          })
-                        )
-                      }
-                    >
-                      {STITCH_ASPECT_FIT_MODES.map((m) => (
-                        <option key={m} value={m}>
-                          {m}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label style={{ fontSize: 11 }}>
-                    <span>输出分辨率</span>
-                    <select
-                      className="dc-select"
-                      style={{ width: '100%', marginTop: 3 }}
-                      value={fx.resolution}
-                      onChange={(e) =>
-                        void runStudioAction(() =>
-                          window.dramacut.updateEffectsV2Settings({
-                            resolution: e.target.value as ExportResolution
-                          })
-                        )
-                      }
-                    >
-                      {EXPORT_RESOLUTIONS.map((r) => (
-                        <option key={r} value={r}>
-                          {r}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+                  <div className="dc-fx-card">
+                    <div className="dc-fx-sec-title">输出画幅与分辨率</div>
+                    <label style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
+                      <span>画幅填充</span>
+                      <select
+                        className="dc-select"
+                        style={{ width: '100%', marginTop: 3 }}
+                        value={fx.aspectFit}
+                        onChange={(e) =>
+                          void runStudioAction(() =>
+                            window.dramacut.updateEffectsV2Settings({
+                              aspectFit: e.target.value as StitchAspectFitMode
+                            })
+                          )
+                        }
+                      >
+                        {STITCH_ASPECT_FIT_MODES.map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
+                      <span>输出分辨率</span>
+                      <select
+                        className="dc-select"
+                        style={{ width: '100%', marginTop: 3 }}
+                        value={fx.resolution}
+                        onChange={(e) =>
+                          void runStudioAction(() =>
+                            window.dramacut.updateEffectsV2Settings({
+                              resolution: e.target.value as ExportResolution
+                            })
+                          )
+                        }
+                      >
+                        {EXPORT_RESOLUTIONS.map((r) => (
+                          <option key={r} value={r}>
+                            {r}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
                 </div>
 
                 <div style={{ fontSize: 11, color: 'var(--text-tertiary)', padding: '2px 4px', lineHeight: 1.5 }}>
@@ -3914,115 +4106,181 @@ export const EffectsWorkbench: React.FC = () => {
             )}
           </div>
 
-          {/* Fixed Bottom Export & Stitch Handoff Footer */}
-          <div
-            style={{
-              padding: 9,
-              borderTop: '1px solid var(--border)',
-              background: 'var(--surface)',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 6
-            }}
-          >
-            <button
-              className="dc-btn dc-btn-primary"
-              disabled={fx.items.length === 0}
-              onClick={() => setEffectsModal('batchExportV2')}
-            >
-              <Layers size={13} />
-              批量套用导出（{batchTargetCount} 条视频）
-            </button>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr auto 1fr', gap: 5 }}>
-              <button
-                className="dc-btn dc-btn-xs"
-                disabled={!baseItem}
-                onClick={() => {
-                  if (!baseItem) return;
-                  const missing = findMissingFontsInLayers(
-                    layers,
-                    fx.items,
-                    effectsFonts,
-                    [baseItem.id],
-                    subtitleConfig
-                  );
-                  if (missing.length > 0) {
-                    setMissingFontConfirm({
-                      missingFonts: missing,
-                      actionLabel: '导出当前视频',
-                      onProceed: () =>
-                        void runStudioAction(() => window.dramacut.exportEffectsV2Single())
-                    });
-                    return;
+          {/* Fixed Bottom Export & Stitch Handoff Footer (Adaptive 1-row when wide, compact 2-row when narrow) */}
+          {(() => {
+            const runSingleExport = async () => {
+              if (exportBusy) return;
+              setExportBusy(true);
+              try {
+                await runStudioAction(() => window.dramacut.exportEffectsV2Single());
+              } finally {
+                setExportBusy(false);
+              }
+            };
+
+            const handleExportSingleClick = () => {
+              if (!baseItem || exportBusy) return;
+              const missing = findMissingFontsInLayers(
+                layers,
+                fx.items,
+                effectsFonts,
+                [baseItem.id],
+                subtitleConfig
+              );
+              if (missing.length > 0) {
+                setMissingFontConfirm({
+                  missingFonts: missing,
+                  actionLabel: '导出当前视频',
+                  onProceed: () => void runSingleExport()
+                });
+                return;
+              }
+              void runSingleExport();
+            };
+
+            const handleSaveAsClick = async () => {
+              if (!baseItem || exportBusy) return;
+              const runSaveAs = async () => {
+                if (exportBusy) return;
+                setExportBusy(true);
+                try {
+                  const exportRoot =
+                    snapshot.displaySettings.exportFolderPath || snapshot.defaultExportFolderPath;
+                  const defaultDir = getModuleExportDirPreview(exportRoot, project.name, 'effects');
+                  const stem = buildEffectsExportStem({
+                    projectName: project.name,
+                    baseVideoName: baseItem.name,
+                    templateName: fx.activeTemplateName,
+                    durationSeconds: getEffectiveVideoDuration(baseItem),
+                    includeProjectName: Boolean(snapshot.displaySettings.includeProjectNameInExport)
+                  });
+                  const dest = await window.dramacut.pickSavePath(`${stem}.mp4`, defaultDir);
+                  if (dest) {
+                    await runStudioAction(() =>
+                      window.dramacut.exportEffectsV2Single({ customDestination: dest })
+                    );
                   }
-                  void runStudioAction(() => window.dramacut.exportEffectsV2Single());
+                } catch (err) {
+                  const errSnap = await window.dramacut
+                    .setStatusMessage(formatIPCError(err))
+                    .catch(() => null);
+                  if (errSnap) useStudioStore.getState().setSnapshot(errSnap);
+                } finally {
+                  setExportBusy(false);
+                }
+              };
+              const missing = findMissingFontsInLayers(
+                layers,
+                fx.items,
+                effectsFonts,
+                [baseItem.id],
+                subtitleConfig
+              );
+              if (missing.length > 0) {
+                setMissingFontConfirm({
+                  missingFonts: missing,
+                  actionLabel: '另存当前视频',
+                  onProceed: () => void runSaveAs()
+                });
+                return;
+              }
+              await runSaveAs();
+            };
+
+            return (
+              <div
+                style={{
+                  padding: '8px 10px',
+                  borderTop: '1px solid var(--border)',
+                  background: 'var(--surface)',
+                  display: 'flex',
+                  flexDirection: isWideInspectorFooter ? 'row' : 'column',
+                  alignItems: isWideInspectorFooter ? 'center' : 'stretch',
+                  justifyContent: isWideInspectorFooter ? 'space-between' : 'flex-start',
+                  gap: isWideInspectorFooter ? 8 : 6
                 }}
               >
-                <Download size={11} />
-                导出当前条
-              </button>
-              <button
-                className="dc-btn dc-btn-xs"
-                disabled={!baseItem}
-                title="选择保存位置与文件名导出当前视频"
-                onClick={async () => {
-                  if (!baseItem) return;
-                  const runSaveAs = async () => {
-                    try {
-                      const exportRoot =
-                        snapshot.displaySettings.exportFolderPath || snapshot.defaultExportFolderPath;
-                      const defaultDir = getModuleExportDirPreview(exportRoot, project.name, 'effects');
-                      const stem = buildEffectsExportStem({
-                        projectName: project.name,
-                        baseVideoName: baseItem.name,
-                        templateName: fx.activeTemplateName,
-                        durationSeconds: getEffectiveVideoDuration(baseItem),
-                        includeProjectName: Boolean(snapshot.displaySettings.includeProjectNameInExport)
-                      });
-                      const dest = await window.dramacut.pickSavePath(`${stem}.mp4`, defaultDir);
-                      if (dest) {
-                        await runStudioAction(() =>
-                          window.dramacut.exportEffectsV2Single({ customDestination: dest })
-                        );
-                      }
-                    } catch (err) {
-                      const errSnap = await window.dramacut
-                        .setStatusMessage(formatIPCError(err))
-                        .catch(() => null);
-                      if (errSnap) useStudioStore.getState().setSnapshot(errSnap);
-                    }
-                  };
-                  const missing = findMissingFontsInLayers(
-                    layers,
-                    fx.items,
-                    effectsFonts,
-                    [baseItem.id],
-                    subtitleConfig
-                  );
-                  if (missing.length > 0) {
-                    setMissingFontConfirm({
-                      missingFonts: missing,
-                      actionLabel: '另存当前视频',
-                      onProceed: () => void runSaveAs()
-                    });
-                    return;
-                  }
-                  await runSaveAs();
-                }}
-              >
-                另存…
-              </button>
-              <button
-                className="dc-btn dc-btn-xs"
-                disabled={fx.items.length === 0 || project.stitch.slots.length === 0}
-                style={{ borderColor: 'var(--accent)', color: 'var(--accent)' }}
-                onClick={() => setEffectsModal('sendToStitch')}
-              >
-                <Send size={11} />
-                送入拼接台
-              </button>
-            </div>
-          </div>
+                {isWideInspectorFooter ? (
+                  <>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
+                      <button
+                        className="dc-btn dc-btn-xs"
+                        disabled={!baseItem || exportBusy}
+                        onClick={handleExportSingleClick}
+                      >
+                        <Download size={11} />
+                        导出当前条
+                      </button>
+                      <button
+                        className="dc-btn dc-btn-xs"
+                        disabled={!baseItem || exportBusy}
+                        title="选择保存位置与文件名导出当前视频"
+                        onClick={() => void handleSaveAsClick()}
+                      >
+                        另存…
+                      </button>
+                      <button
+                        className="dc-btn dc-btn-xs"
+                        disabled={fx.items.length === 0 || project.stitch.slots.length === 0}
+                        style={{ borderColor: 'var(--accent)', color: 'var(--accent)' }}
+                        onClick={() => setEffectsModal('sendToStitch')}
+                      >
+                        <Send size={11} />
+                        送入拼接台
+                      </button>
+                    </div>
+                    <button
+                      className="dc-btn dc-btn-primary"
+                      style={{ flexShrink: 0, padding: '5px 13px' }}
+                      disabled={fx.items.length === 0}
+                      onClick={() => setEffectsModal('batchExportV2')}
+                    >
+                      <Layers size={13} />
+                      批量套用导出（{batchTargetCount} 条视频）
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      className="dc-btn dc-btn-primary"
+                      disabled={fx.items.length === 0}
+                      onClick={() => setEffectsModal('batchExportV2')}
+                    >
+                      <Layers size={13} />
+                      批量套用导出（{batchTargetCount} 条视频）
+                    </button>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr auto 1fr', gap: 5 }}>
+                      <button
+                        className="dc-btn dc-btn-xs"
+                        disabled={!baseItem || exportBusy}
+                        onClick={handleExportSingleClick}
+                      >
+                        <Download size={11} />
+                        导出当前条
+                      </button>
+                      <button
+                        className="dc-btn dc-btn-xs"
+                        disabled={!baseItem || exportBusy}
+                        title="选择保存位置与文件名导出当前视频"
+                        onClick={() => void handleSaveAsClick()}
+                      >
+                        另存…
+                      </button>
+                      <button
+                        className="dc-btn dc-btn-xs"
+                        disabled={fx.items.length === 0 || project.stitch.slots.length === 0}
+                        style={{ borderColor: 'var(--accent)', color: 'var(--accent)' }}
+                        onClick={() => setEffectsModal('sendToStitch')}
+                      >
+                        <Send size={11} />
+                        送入拼接台
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            );
+          })()}
         </div>
       </div>
 
@@ -4036,11 +4294,11 @@ export const EffectsWorkbench: React.FC = () => {
           const nextUpper = LayoutMetrics.clampVerticalSplitHeight({
             startHeight: dragAnchorRef.current.upperH,
             deltaY: dy,
-            minUpper: 220,
+            minUpper: Math.max(220, totalBodyH - maxTimelineH - 8),
             minLower: 150,
             availableHeight: totalBodyH
           });
-          const nextTimelineH = Math.max(150, totalBodyH - nextUpper - 8);
+          const nextTimelineH = Math.max(150, Math.min(maxTimelineH, totalBodyH - nextUpper - 8));
           latestSplitRef.current.timelineH = nextTimelineH;
           setTimelineH(nextTimelineH);
         }}
@@ -4097,12 +4355,6 @@ export const EffectsWorkbench: React.FC = () => {
           onToggleSubtitleEnabled={(enabled) =>
             void runStudioAction(() => window.dramacut.updateEffectsSubtitleConfig({ enabled }))
           }
-          onQuickAddSubtitle={() =>
-            void handleAddSubtitleCue({ start: effectsRuntime.playhead, coverOriginal: false })
-          }
-          onQuickAddPatchSubtitle={() =>
-            void handleAddSubtitleCue({ start: effectsRuntime.playhead, coverOriginal: true })
-          }
           onCopyLayer={handleCopyLayer}
           onPasteLayer={handlePasteLayer}
           onDuplicateLayer={handleDuplicateLayer}
@@ -4129,9 +4381,15 @@ export const EffectsWorkbench: React.FC = () => {
           onDeleteTrack={(tid) =>
             void runStudioAction(() => window.dramacut.deleteEffectsTrack(tid))
           }
-          onReorderLayerZ={(lid, dir) =>
-            void runStudioAction(() => window.dramacut.reorderEffectsLayerZ(lid, dir))
-          }
+          onMoveLayersToTrackSlot={(layerIDs, insertIndex, timingUpdates) => {
+            const vid = editScopeMode === 'videoOnly' && baseItem ? baseItem.id : null;
+            void runStudioAction(() =>
+              window.dramacut.moveEffectsLayersToTrackSlot(layerIDs, insertIndex, {
+                timingUpdates,
+                videoItemID: vid
+              })
+            );
+          }}
           onDeleteLayer={(lid) =>
             void runStudioAction(() => window.dramacut.deleteEffectsLayer(lid))
           }
@@ -4194,32 +4452,6 @@ export const EffectsWorkbench: React.FC = () => {
             if (!baseItem) return;
             void runStudioAction(() => window.dramacut.deleteEffectsMarker(baseItem.id, markerID));
           }}
-          onQuickAddMask={() =>
-            void runStudioAction(() =>
-              window.dramacut.addEffectsBuiltinLayer('mosaicMask', {
-                startTime: effectsRuntime.playhead,
-                scope: editScopeMode
-              })
-            )
-          }
-          onQuickAddText={() =>
-            void runStudioAction(() => window.dramacut.addEffectsBuiltinLayer('text'))
-          }
-          onQuickAddBanner={() =>
-            void runStudioAction(() =>
-              window.dramacut.addEffectsBuiltinLayer('dynamicBanner', {
-                startTime: effectsRuntime.playhead
-              })
-            )
-          }
-          onQuickAddAudio={() =>
-            void runStudioAction(() =>
-              window.dramacut.addEffectsBuiltinLayer('audio', {
-                startTime: effectsRuntime.playhead,
-                sfxSlot: '到账提示音'
-              })
-            )
-          }
           onDropEffectOnTimeline={handleDropEffectOnTimeline}
         />
       </div>
@@ -4234,18 +4466,6 @@ export const EffectsWorkbench: React.FC = () => {
       {effectsModal === 'importStitchCombo' && (
         <ImportStitchComboModal
           combinations={project.stitch.combinations}
-          onClose={() => setEffectsModal(null)}
-        />
-      )}
-      {effectsModal === 'quadCheck' && (
-        <QuadCheckModal
-          items={fx.items}
-          layers={layers}
-          playhead={effectsRuntime.playhead}
-          onSelectVideo={(id) => {
-            void runStudioAction(() => window.dramacut.selectEffectsItem(id));
-            setEffectsModal(null);
-          }}
           onClose={() => setEffectsModal(null)}
         />
       )}
@@ -4484,179 +4704,6 @@ const ImportStitchComboModal: React.FC<{
               </button>
             </div>
           ))}
-        </div>
-      </div>
-    </div>
-  );
-};
-
-const QuadCheckModal: React.FC<{
-  items: EffectsVideoItem[];
-  layers: EffectsLayer[];
-  playhead: number;
-  onSelectVideo: (id: string) => void;
-  onClose: () => void;
-}> = ({ items, layers, playhead, onSelectVideo, onClose }) => {
-  const [page, setPage] = useState(0);
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
-
-  const pageCount = Math.max(1, Math.ceil(items.length / 4));
-  const safePage = Math.min(page, pageCount - 1);
-  const sample = items.slice(safePage * 4, safePage * 4 + 4);
-  return (
-    <div className="dc-modal-backdrop" onClick={onClose}>
-      <div className="dc-modal" onClick={(e) => e.stopPropagation()} style={{ width: 820, padding: 16, gap: 12 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <div>
-            <strong style={{ fontSize: 14 }}>套用前 · 四联画布快检（排查字幕/人物遮挡）</strong>
-            <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>
-              点击任意视频画面立即切换到该条进行单独微调或框选打码（共 {items.length} 条）
-            </div>
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            {pageCount > 1 && (
-              <>
-                <button
-                  className="dc-btn dc-btn-xs"
-                  disabled={safePage === 0}
-                  onClick={() => setPage((p) => Math.max(0, p - 1))}
-                >
-                  上一组
-                </button>
-                <span className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-                  {safePage + 1}/{pageCount}
-                </span>
-                <button
-                  className="dc-btn dc-btn-xs"
-                  disabled={safePage >= pageCount - 1}
-                  onClick={() => setPage((p) => Math.min(pageCount - 1, p + 1))}
-                >
-                  下一组
-                </button>
-              </>
-            )}
-            <button onClick={onClose}><X size={16} /></button>
-          </div>
-        </div>
-
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 10 }}>
-          {sample.map((item) => {
-            const effDur = getEffectiveVideoDuration(item);
-            const itemSegs = getEffectiveVideoSegments(item);
-            const hasOv = Boolean(item.layerOverrides && Object.keys(item.layerOverrides).length > 0);
-            const checkT = Math.min(effDur * 0.4, Math.max(0.5, playhead));
-            const mappedSourceT = timelineToSourceTime(itemSegs, checkT).sourceTime;
-            const activeVisuals = layers
-              .filter((l) => l.kind !== 'audio' && isLayerVisibleOnVideo(l, item))
-              .map((l) => getEffectiveLayerForVideo(l, item))
-              .sort((a, b) => a.zIndex - b.zIndex)
-              .flatMap((l) => {
-                if (!l.visible) return [];
-                const rng = resolveLayerTimeRange(l, item);
-                if (rng.outOfBounds || checkT < rng.start || checkT > rng.end) return [];
-                const anim = evaluateLayerTransformAtTime(l, rng, checkT);
-                return [{ ...l, ...anim }];
-              });
-
-            return (
-              <div
-                key={item.id}
-                onClick={() => onSelectVideo(item.id)}
-                style={{
-                  borderRadius: 8,
-                  background: 'var(--card)',
-                  border: '1px solid var(--border)',
-                  padding: 8,
-                  cursor: 'pointer',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 6
-                }}
-              >
-                <div
-                  style={{
-                    position: 'relative',
-                    aspectRatio: '9 / 16',
-                    borderRadius: 6,
-                    overflow: 'hidden',
-                    background: '#05070B',
-                    border: '1px solid var(--border)'
-                  }}
-                >
-                  <video
-                    src={toMediaURL(item.path)}
-                    muted
-                    preload="metadata"
-                    onLoadedMetadata={(e) => {
-                      try {
-                        e.currentTarget.currentTime = Math.max(
-                          0,
-                          Math.min(Math.max(0, item.duration - 0.05), mappedSourceT)
-                        );
-                      } catch {
-                        // ignore
-                      }
-                    }}
-                    style={{ width: '100%', height: '100%', objectFit: 'contain' }}
-                  />
-                  {activeVisuals.map((l) => (
-                    <div
-                      key={l.id}
-                      style={{
-                        position: 'absolute',
-                        left: `${l.x}%`,
-                        top: `${l.y}%`,
-                        width: `${Math.min(96, l.width * l.scale)}%`,
-                        height: `${Math.min(96, l.height * l.scale)}%`,
-                        transform: 'translate(-50%, -50%)',
-                        opacity: Math.max(0, Math.min(1, l.opacity ?? 1)),
-                        borderRadius: 4,
-                        border: '1px dashed var(--accent)',
-                        background:
-                          l.kind === 'mosaicMask'
-                            ? 'rgba(168, 85, 247, 0.55)'
-                            : l.kind === 'dynamicBanner'
-                              ? 'rgba(18, 24, 38, 0.88)'
-                              : l.kind === 'text'
-                                ? 'rgba(0, 0, 0, 0.62)'
-                                : 'rgba(245, 158, 11, 0.22)',
-                        color: '#fff',
-                        fontSize: 9,
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        textAlign: 'center',
-                        padding: 2,
-                        overflow: 'hidden'
-                      }}
-                    >
-                      {l.kind === 'dynamicBanner'
-                        ? `${l.bannerAppName} ${l.bannerAmountText}`
-                        : l.kind === 'text'
-                          ? (l.text ?? '免责声明').slice(0, 14)
-                          : l.name}
-                    </div>
-                  ))}
-                </div>
-                <div className="truncate" style={{ fontSize: 11.5, fontWeight: 500 }}>
-                  {item.name}
-                </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10.5, color: 'var(--text-tertiary)' }}>
-                  <span className="mono">{clock(effDur)}</span>
-                  <span style={{ color: hasOv ? 'var(--warning)' : 'var(--accent)' }}>
-                    {hasOv ? '已单独微调' : '模板同步'}
-                  </span>
-                </div>
-              </div>
-            );
-          })}
         </div>
       </div>
     </div>

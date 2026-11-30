@@ -47,6 +47,7 @@ const ROOT_BOUNDARY_FOLDERS = new Set([
   '视频',
   '剧情素材',
   '特效素材',
+  '字体',
   '幕剪素材库',
   '幕剪成品',
   '新建文件夹',
@@ -83,21 +84,117 @@ const GENERIC_FOLDER_NAMES = new Set([
 const VIDEO_EXT_RE = /\.(mp4|mov|m4v|webm|mkv|avi)$/i;
 const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 
-function truncateCodePoints(str: string, maxChars: number): string {
-  if (maxChars <= 0) return str;
-  const chars = Array.from(str);
-  if (chars.length <= maxChars) return str;
-  return chars.slice(0, maxChars).join('');
+const UTF8_ENCODER = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+const GRAPHEME_SEGMENTER =
+  typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
+    ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+    : null;
+
+function utf8ByteLength(str: string): number {
+  if (UTF8_ENCODER) return UTF8_ENCODER.encode(str).length;
+  let bytes = 0;
+  for (const ch of str) {
+    const cp = ch.codePointAt(0) ?? 0;
+    bytes += cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+  }
+  return bytes;
+}
+
+/**
+ * Truncates text safely along complete Unicode grapheme clusters (preserving Emoji ZWJ
+ * families & flag sequences without splitting surrogate pairs) while respecting both
+ * character/UTF-16 budget and UTF-8 byte ceiling (BUG-002, BUG-025, BUG-076).
+ */
+function truncateCodePoints(str: string, maxChars: number, maxUtf8Bytes = 220): string {
+  if (!str) return str;
+  const checkChars = maxChars > 0;
+  const checkBytes = maxUtf8Bytes > 0;
+  if (!checkChars && !checkBytes) return str;
+  const useUtf16Units = typeof process !== 'undefined' && process.platform === 'win32';
+  let out = '';
+  let charCount = 0;
+  let byteCount = 0;
+  const iter: Iterable<string> = GRAPHEME_SEGMENTER
+    ? (function* () {
+        for (const seg of GRAPHEME_SEGMENTER.segment(str)) {
+          yield seg.segment;
+        }
+      })()
+    : str;
+  for (const unit of iter) {
+    const unitChars = useUtf16Units ? unit.length : 1;
+    if (checkChars && charCount + unitChars > maxChars) break;
+    const unitBytes = utf8ByteLength(unit);
+    if (checkBytes && byteCount + unitBytes > maxUtf8Bytes) break;
+    out += unit;
+    charCount += unitChars;
+    byteCount += unitBytes;
+  }
+  return out;
+}
+
+/** O(N) edge character trimmer that avoids polynomial regex backtracking (BUG-002). */
+function trimEdgeChars(str: string, pred: (code: number) => boolean): string {
+  let start = 0;
+  let end = str.length;
+  while (start < end && pred(str.charCodeAt(start))) start += 1;
+  while (end > start && pred(str.charCodeAt(end - 1))) end -= 1;
+  return start === 0 && end === str.length ? str : str.slice(start, end);
+}
+
+function isSlashChar(code: number): boolean {
+  return code === 47 /* / */ || code === 92 /* \ */;
+}
+
+function isEpisodeSepChar(code: number): boolean {
+  return (
+    isTokenTrimChar(code) ||
+    code === 0x00b7 /* · */
+  );
+}
+
+function isPrefixTailTrimChar(code: number): boolean {
+  return isEpisodeSepChar(code) || (code >= 48 && code <= 57);
+}
+
+function isTokenTrimChar(code: number): boolean {
+  return (
+    code === 95 /* _ */ ||
+    code === 45 /* - */ ||
+    code === 46 /* . */ ||
+    code === 32 ||
+    code === 9 ||
+    code === 10 ||
+    code === 13 ||
+    code === 160 ||
+    code === 0x3000
+  );
+}
+
+function isDecorationTrimChar(code: number): boolean {
+  return (
+    code === 95 /* _ */ ||
+    code === 45 /* - */ ||
+    code === 32 ||
+    code === 9 ||
+    code === 10 ||
+    code === 13 ||
+    code === 160 ||
+    code === 0x3000
+  );
 }
 
 function cleanRawToken(raw: string): string {
-  let clean = (raw ?? '').trim().replace(VIDEO_EXT_RE, '');
+  // Trim edge separators linearly BEFORE capping length so long leading runs don't erase real text (BUG-002)
+  const edgeTrimmed = trimEdgeChars(raw ?? '', isTokenTrimChar);
+  const bounded = edgeTrimmed.length > 8192 ? truncateCodePoints(edgeTrimmed, 8192, 0) : edgeTrimmed;
+  let clean = bounded.trim().replace(VIDEO_EXT_RE, '');
   // Strip ASCII control characters (0x00-0x1F, 0x7F)
   clean = clean.replace(/[\x00-\x1f\x7f]+/g, '');
   // Replace OS-illegal characters, middle dots, bullets and whitespace with underscore
   clean = clean.replace(/[\\/:?%*|"<>·•\s]+/g, '_');
-  // Collapse repeated underscores and trim edges (including trailing dots/spaces on Windows)
-  clean = clean.replace(/_+/g, '_').replace(/^[_\-.\s]+|[_\-.\s]+$/g, '');
+  // Collapse repeated underscores and trim edges linearly (O(N), zero ReDoS)
+  clean = trimEdgeChars(clean.replace(/_+/g, '_'), isTokenTrimChar);
   if (clean === '.' || clean === '..') clean = '';
   return clean;
 }
@@ -108,20 +205,29 @@ function cleanRawToken(raw: string): string {
 export function joinDisplayPath(base: string, ...segments: string[]): string {
   const cleanBase = base.trim();
   const sep = cleanBase.includes('\\') && !cleanBase.includes('/') ? '\\' : '/';
-  const isPosixRoot = cleanBase === '/' || /^\/+$/.test(cleanBase);
-  const driveRootMatch = cleanBase.match(/^([a-zA-Z]:)[\\/]*$/);
-  const normalizedBase = isPosixRoot
-    ? '/'
-    : driveRootMatch
-      ? `${driveRootMatch[1]}${sep}`
-      : cleanBase.replace(/[\\/]+$/, '');
+  const sepCode = sep.charCodeAt(0);
+  const isPosixRoot = cleanBase.length > 0 && trimEdgeChars(cleanBase, (c) => c === 47).length === 0;
+  const driveRootMatch =
+    cleanBase.length >= 2 &&
+    /^[a-zA-Z]:/.test(cleanBase) &&
+    trimEdgeChars(cleanBase.slice(2), isSlashChar).length === 0
+      ? cleanBase.slice(0, 2)
+      : null;
+  let normalizedBase = cleanBase;
+  if (isPosixRoot) {
+    normalizedBase = '/';
+  } else if (driveRootMatch) {
+    normalizedBase = `${driveRootMatch}${sep}`;
+  } else {
+    let end = cleanBase.length;
+    while (end > 0 && isSlashChar(cleanBase.charCodeAt(end - 1))) end -= 1;
+    normalizedBase = end === cleanBase.length ? cleanBase : cleanBase.slice(0, end);
+  }
   const parts = segments
-    .map((s) =>
-      s
-        .trim()
-        .replace(/[\\/]+/g, sep)
-        .replace(new RegExp(`^\\${sep}+|\\${sep}+$`, 'g'), '')
-    )
+    .map((s) => {
+      const normalized = s.trim().replace(/[\\/]+/g, sep);
+      return trimEdgeChars(normalized, (c) => c === sepCode);
+    })
     .filter(Boolean);
   if (!normalizedBase) return parts.join(sep);
   if (parts.length === 0) return normalizedBase;
@@ -143,17 +249,18 @@ export function sanitizeNameSegment(
   let clean = cleanRawToken(raw);
   const safeFallback = fallback === '' ? '' : cleanRawToken(fallback) || '成片';
   if (!clean) clean = safeFallback;
-  if (clean && maxChars > 0) {
-    clean = truncateCodePoints(clean, maxChars).replace(/[_\-.\s]+$/g, '');
+  if (clean) {
+    const capChars = maxChars > 0 ? maxChars : 0;
+    clean = trimEdgeChars(truncateCodePoints(clean, capChars, 220), isTokenTrimChar);
     if (!clean) {
-      clean = safeFallback ? truncateCodePoints(safeFallback, maxChars).replace(/[_\-.\s]+$/g, '') || '成片' : '';
+      clean = safeFallback
+        ? trimEdgeChars(truncateCodePoints(safeFallback, capChars, 220), isTokenTrimChar) || '成片'
+        : '';
     }
   }
   if (clean && WINDOWS_RESERVED_NAME_RE.test(clean)) {
     clean = `_${clean}`;
-    if (maxChars > 0) {
-      clean = truncateCodePoints(clean, maxChars).replace(/[_\-.\s]+$/g, '') || '_file';
-    }
+    clean = truncateCodePoints(clean, maxChars > 0 ? maxChars : 0, 220) || '_file';
   }
   return clean;
 }
@@ -184,6 +291,31 @@ function escapeRegExp(str: string): string {
  * duration suffixes like `_58s`, stage markers like `_特效` / `-待加特效`) so
  * multi-stage handoffs never accumulate stacked names.
  */
+const DUPLICATE_STAGE_SUFFIXES = [
+  '待加特效',
+  '多层特效',
+  '特效包装',
+  '特效成片',
+  '特效',
+  '混剪成品',
+  '高光混剪',
+  '拼接成片',
+  '拼接投放'
+];
+
+function stripTrailingTaggedSuffix(s: string, suffixLower: string, minRemain = 0): string {
+  const sLower = s.toLowerCase();
+  if (!sLower.endsWith(suffixLower)) return s;
+  const beforeEnd = s.length - suffixLower.length;
+  if (beforeEnd <= 0) return s;
+  let cut = beforeEnd;
+  while (cut > 0 && isDecorationTrimChar(s.charCodeAt(cut - 1))) cut -= 1;
+  if (cut === beforeEnd) return s; // no separator before suffix
+  const candidate = s.slice(0, cut);
+  if (minRemain > 0 && candidate.trim().length < minRemain) return s;
+  return candidate;
+}
+
 export function stripExportDecorations(
   rawStem: string,
   options?: {
@@ -193,14 +325,16 @@ export function stripExportDecorations(
     fallback?: string;
   }
 ): string {
-  let s = (rawStem ?? '').trim().replace(VIDEO_EXT_RE, '');
+  const edgeTrimmed = trimEdgeChars(rawStem ?? '', isDecorationTrimChar);
+  const rawBounded = edgeTrimmed.length > 8192 ? truncateCodePoints(edgeTrimmed, 8192, 0) : edgeTrimmed;
+  let s = rawBounded.trim().replace(VIDEO_EXT_RE, '');
   const cleanProj = options?.projectName
     ? sanitizeNameSegment(options.projectName, 48, '')
     : '';
   const shortProj = options?.projectName
     ? sanitizeNameSegment(options.projectName, 18, '')
     : '';
-  const rawProj = (options?.projectName ?? '').trim();
+  const rawProj = truncateCodePoints((options?.projectName ?? '').trim(), 128, 0);
   const projectPrefixes = Array.from(
     new Set([cleanProj, shortProj, rawProj].filter(Boolean))
   ).sort((a, b) => b.length - a.length);
@@ -210,13 +344,22 @@ export function stripExportDecorations(
 
   for (let pass = 0; pass < 5; pass++) {
     const before = s;
-    s = s.replace(/^[_\-\s]+|[_\-\s]+$/g, '');
+    s = trimEdgeChars(s, isDecorationTrimChar);
 
-    // Strip leading project name prefix (raw, 48-char, or 18-char truncated)
+    // Strip leading project name prefix (O(N), zero backtracking)
     for (const prefix of projectPrefixes) {
-      const re = new RegExp(`^${escapeRegExp(prefix)}[\\s_\\-·]+`, 'i');
-      if (re.test(s) && s.replace(re, '').trim().length >= 2) {
-        s = s.replace(re, '');
+      const pLower = prefix.toLowerCase();
+      if (s.length > prefix.length && s.slice(0, prefix.length).toLowerCase() === pLower) {
+        let idx = prefix.length;
+        while (idx < s.length && (isDecorationTrimChar(s.charCodeAt(idx)) || s.charCodeAt(idx) === 0x00b7)) {
+          idx += 1;
+        }
+        if (idx > prefix.length) {
+          const rest = s.slice(idx);
+          if (rest.trim().length >= 2) {
+            s = rest;
+          }
+        }
       }
     }
 
@@ -224,31 +367,39 @@ export function stripExportDecorations(
     const idxRe = /^\d{2,3}[_\-](?=.{2,})/;
     if (idxRe.test(s)) {
       const stripped = s.replace(idxRe, '');
-      // Do not strip if it was actually something like `01-03`
       if (!/^\d{2,3}(?:$|[_\-])/.test(stripped)) {
         s = stripped;
       }
     }
 
-    // Strip trailing duration tag like `_58s` or `-32s`
-    s = s.replace(/[_\-\s]+\d{1,4}s$/i, '');
-
-    // Strip trailing duplicate stage tags
-    s = s.replace(
-      /[_\-\s]+(?:待加特效|多层特效|特效包装|特效成片|特效|混剪成品|高光混剪|拼接成片|拼接投放)$/i,
-      ''
-    );
-
-    // Strip matching custom suffixes (e.g. template name already appended)
-    for (const suf of extraClean) {
-      const re = new RegExp(`[\\s_\\-]+${escapeRegExp(suf)}$`, 'i');
-      if (re.test(s) && s.replace(re, '').trim().length >= 2) {
-        s = s.replace(re, '');
+    // Strip trailing duration tag like `_58s` or `-32s` in O(1) from the end (BUG-002)
+    if (s.length >= 3 && (s.charCodeAt(s.length - 1) === 115 || s.charCodeAt(s.length - 1) === 83)) {
+      let dStart = s.length - 1;
+      while (dStart > 0 && dStart > s.length - 5) {
+        const c = s.charCodeAt(dStart - 1);
+        if (c >= 48 && c <= 57) dStart -= 1;
+        else break;
+      }
+      if (dStart < s.length - 1 && dStart > 0 && isDecorationTrimChar(s.charCodeAt(dStart - 1))) {
+        let sepStart = dStart;
+        while (sepStart > 0 && isDecorationTrimChar(s.charCodeAt(sepStart - 1))) sepStart -= 1;
+        if (sepStart < dStart) {
+          s = s.slice(0, sepStart);
+        }
       }
     }
 
-    // Also strip trailing copy counter like `-2` or `_2` only if it looks like export dedup
-    s = s.replace(/^[_\-\s]+|[_\-\s]+$/g, '');
+    // Strip trailing duplicate stage tags in O(N)
+    for (const tag of DUPLICATE_STAGE_SUFFIXES) {
+      s = stripTrailingTaggedSuffix(s, tag);
+    }
+
+    // Strip matching custom suffixes (e.g. template name already appended)
+    for (const suf of extraClean) {
+      s = stripTrailingTaggedSuffix(s, suf.toLowerCase(), 2);
+    }
+
+    s = trimEdgeChars(s, isDecorationTrimChar);
     if (s === before) break;
   }
 
@@ -256,23 +407,33 @@ export function stripExportDecorations(
 }
 
 function capStemWithTail(parts: string[], maxTotalChars = 96): string {
+  // Keep UTF-8 bytes <= 220 so `<stem>.mp4` + `_99` counter ALWAYS fits <= 255 bytes on Linux ext4 (BUG-025)
+  const MAX_STEM_UTF8_BYTES = 220;
   const cleanParts = parts.filter(Boolean);
   const full = cleanParts.join('_');
-  if (full.length <= maxTotalChars) return full;
+  if (Array.from(full).length <= maxTotalChars && utf8ByteLength(full) <= MAX_STEM_UTF8_BYTES) {
+    return full;
+  }
 
   // Preserve the first segment (project/index) and last segment (duration tag) when truncating
   const last = cleanParts[cleanParts.length - 1] ?? '';
   const hasDurTail = /^\d+s$/i.test(last);
   if (hasDurTail && cleanParts.length >= 2) {
-    const headBudget = Math.max(12, maxTotalChars - last.length - 1);
-    const head = cleanParts
-      .slice(0, -1)
-      .join('_')
-      .slice(0, headBudget)
-      .replace(/[_\-.]+$/g, '');
+    const lastChars = Array.from(last).length;
+    const lastBytes = utf8ByteLength(last);
+    const headCharBudget = Math.max(12, maxTotalChars - lastChars - 1);
+    const headByteBudget = Math.max(24, MAX_STEM_UTF8_BYTES - lastBytes - 1);
+    const rawHead = cleanParts.slice(0, -1).join('_');
+    const head = trimEdgeChars(
+      truncateCodePoints(rawHead, headCharBudget, headByteBudget),
+      isTokenTrimChar
+    );
     return head ? `${head}_${last}` : last;
   }
-  return full.slice(0, maxTotalChars).replace(/[_\-.]+$/g, '') || '成片';
+  return (
+    trimEdgeChars(truncateCodePoints(full, maxTotalChars, MAX_STEM_UTF8_BYTES), isTokenTrimChar) ||
+    '成片'
+  );
 }
 
 function optionalProjectPrefix(projectName: string, includeProjectName?: boolean): string {
@@ -570,43 +731,88 @@ function isGenericFolderName(name: string): boolean {
 }
 
 function splitPathParts(filePath: string): string[] {
-  return filePath.replace(/\\/g, '/').replace(/\/+$/, '').split('/').filter(Boolean);
+  const normalized = (filePath ?? '').replace(/\\/g, '/');
+  let end = normalized.length;
+  while (end > 0 && normalized.charCodeAt(end - 1) === 47) end -= 1;
+  return (end === normalized.length ? normalized : normalized.slice(0, end)).split('/').filter(Boolean);
 }
 
+const TRAILING_EPISODE_TOKEN_RE =
+  /^(?:第\s*\d+\s*[集话回期]|S\d{1,2}E\d{1,3}|EP?\s*\d{1,4}|\d{1,3}\s*[集话回]|[\(\[（【]\d{1,3}[\)\]）】]|\d{1,3})$/i;
+
 function stripEpisodeMarkersFromStem(rawStem: string): string {
-  let s = rawStem.trim().replace(VIDEO_EXT_RE, '');
-  // Strip trailing episode tokens like `_EP01`, `-第01集`, ` S01E02`, ` 01`, `(1)`
-  s = s
-    .replace(
-      /(?:[\s_\-·.]+(?:第\s*\d+\s*[集话回期]|S\d{1,2}E\d{1,3}|EP?\s*\d{1,4}|\d{1,3}\s*[集话回]|[\(\[（【]\d{1,3}[\)\]）】]|\d{1,3}))+$/i,
-      ''
-    )
-    .replace(
-      /(?:第\s*\d+\s*[集话回期]|(?<![A-Za-z0-9])S\d{1,2}E\d{1,3}|(?<![A-Za-z0-9])EP?\s*\d{1,4})$/i,
-      ''
-    )
-    .trim();
+  const edgeTrimmed = trimEdgeChars(rawStem ?? '', isEpisodeSepChar);
+  const bounded = edgeTrimmed.length > 4096 ? truncateCodePoints(edgeTrimmed, 4096, 0) : edgeTrimmed;
+  let s = bounded.trim().replace(VIDEO_EXT_RE, '');
+  // Linear O(N) tail scan to strip trailing episode tokens like `_EP01`, `-第01集`, ` S01E02`, ` 01`, `(1)` (BUG-002)
+  for (let pass = 0; pass < 8; pass += 1) {
+    let end = s.length;
+    while (end > 0 && isEpisodeSepChar(s.charCodeAt(end - 1))) end -= 1;
+    if (end !== s.length) s = s.slice(0, end);
+    if (!s) break;
+    // Find last separator boundary before trailing token
+    let sepIdx = s.length - 1;
+    while (sepIdx >= 0 && !isEpisodeSepChar(s.charCodeAt(sepIdx))) sepIdx -= 1;
+    if (sepIdx >= 0) {
+      const tailToken = s.slice(sepIdx + 1);
+      if (tailToken && TRAILING_EPISODE_TOKEN_RE.test(tailToken)) {
+        let cut = sepIdx;
+        while (cut > 0 && isEpisodeSepChar(s.charCodeAt(cut - 1))) cut -= 1;
+        s = s.slice(0, cut);
+        continue;
+      }
+    }
+    break;
+  }
+  // Also strip attached suffix like `剧名第01集` or `剧名EP01` (bounded small tail only)
+  const tailWindowStart = Math.max(0, s.length - 32);
+  const tailSlice = s.slice(tailWindowStart);
+  const strippedTail = tailSlice.replace(
+    /(?:第\s*\d+\s*[集话回期]|(?<![A-Za-z0-9])S\d{1,2}E\d{1,3}|(?<![A-Za-z0-9])EP?\s*\d{1,4})$/i,
+    ''
+  );
+  if (strippedTail.length !== tailSlice.length) {
+    s = (s.slice(0, tailWindowStart) + strippedTail).trim();
+  }
   // Strip leading episode tokens like `EP01_` or `第01集_`
-  s = s
-    .replace(/^(?:第\s*\d+\s*[集话回期]|S\d{1,2}E\d{1,3}|EP?\s*\d{1,4})[\s_\-·.]+/i, '')
-    .trim();
-  s = s.replace(/^[\s_\-·.]+|[\s_\-·.]+$/g, '');
+  const headWindowEnd = Math.min(s.length, 32);
+  const headSlice = s.slice(0, headWindowEnd);
+  const leadMatch = /^(?:第\s*\d+\s*[集话回期]|S\d{1,2}E\d{1,3}|EP?\s*\d{1,4})([\s_\-·.]+)/i.exec(
+    headSlice
+  );
+  if (leadMatch) {
+    let idx = leadMatch[0].length;
+    while (idx < s.length && isEpisodeSepChar(s.charCodeAt(idx))) idx += 1;
+    s = s.slice(idx).trim();
+  }
+  s = trimEdgeChars(s, isEpisodeSepChar);
   if (!s || /^\d+$/.test(s) || s.length < 2) return '';
   return s;
 }
 
 function longestCommonPrefix(strings: string[]): string {
   if (strings.length === 0) return '';
-  let prefix = strings[0];
+  // Compare by complete Unicode grapheme clusters/code points so shared high-surrogate Emojis never split (BUG-002, BUG-025)
+  const splitUnits = (s: string): string[] => {
+    const capped = s.length > 4096 ? truncateCodePoints(s, 4096, 0) : s;
+    if (GRAPHEME_SEGMENTER) {
+      return Array.from(GRAPHEME_SEGMENTER.segment(capped), (seg) => seg.segment);
+    }
+    return Array.from(capped);
+  };
+  let prefixUnits = splitUnits(strings[0]);
   for (let i = 1; i < strings.length; i++) {
-    const cur = strings[i];
+    const curUnits = splitUnits(strings[i]);
     let j = 0;
-    const maxLen = Math.min(prefix.length, cur.length);
-    while (j < maxLen && prefix[j] === cur[j]) j++;
-    prefix = prefix.slice(0, j);
-    if (!prefix) break;
+    const maxLen = Math.min(prefixUnits.length, curUnits.length);
+    while (j < maxLen && prefixUnits[j] === curUnits[j]) j++;
+    prefixUnits = prefixUnits.slice(0, j);
+    if (prefixUnits.length === 0) break;
   }
-  return prefix.replace(/[\s_\-·.\d]+$/g, '').trim();
+  const joined = prefixUnits.join('');
+  let end = joined.length;
+  while (end > 0 && isPrefixTailTrimChar(joined.charCodeAt(end - 1))) end -= 1;
+  return (end === joined.length ? joined : joined.slice(0, end)).trim();
 }
 
 function isUserHomeSegment(parts: string[], index: number): boolean {
@@ -629,7 +835,7 @@ export function inferDramaNameFromPaths(params: {
     const parts = splitPathParts(dirs[0]);
     const leaf = parts[parts.length - 1] ?? '';
     if (leaf && !isGenericFolderName(leaf) && !isUserHomeSegment(parts, parts.length - 1)) {
-      return leaf.slice(0, 40).trim();
+      return truncateCodePoints(leaf, 40, 120).trim();
     }
     const parentIdx = parts.length - 2;
     const parent = parts[parentIdx] ?? '';
@@ -639,7 +845,7 @@ export function inferDramaNameFromPaths(params: {
       !isGenericFolderName(parent) &&
       !isUserHomeSegment(parts, parentIdx)
     ) {
-      return parent.slice(0, 40).trim();
+      return truncateCodePoints(parent, 40, 120).trim();
     }
   }
 
@@ -666,7 +872,7 @@ export function inferDramaNameFromPaths(params: {
     !isGenericFolderName(uniqueParents[0]) &&
     !parentSets[0].parentIsUserHome
   ) {
-    return uniqueParents[0].slice(0, 40).trim();
+    return truncateCodePoints(uniqueParents[0], 40, 120).trim();
   }
   if (
     uniqueParents.length === 1 &&
@@ -678,7 +884,7 @@ export function inferDramaNameFromPaths(params: {
       !isGenericFolderName(uniqueGrand[0]) &&
       !parentSets[0].grandIsUserHome
     ) {
-      return uniqueGrand[0].slice(0, 40).trim();
+      return truncateCodePoints(uniqueGrand[0], 40, 120).trim();
     }
   }
 
@@ -690,12 +896,12 @@ export function inferDramaNameFromPaths(params: {
 
   const uniqueStems = Array.from(new Set(cleanedStems));
   if (uniqueStems.length === 1) {
-    return uniqueStems[0].slice(0, 40).trim();
+    return truncateCodePoints(uniqueStems[0], 40, 120).trim();
   }
 
   const lcp = longestCommonPrefix(cleanedStems);
   if (lcp.length >= 2 && !isGenericFolderName(lcp)) {
-    return lcp.slice(0, 40).trim();
+    return truncateCodePoints(lcp, 40, 120).trim();
   }
 
   return null;
@@ -725,6 +931,24 @@ export function inferExportRecordModule(
     return 'effects';
   }
   return 'montage';
+}
+
+/**
+ * Computes a safe filename/subfolder character budget that stays under Windows MAX_PATH (260 chars)
+ * when combined with `parentDir` and reserved suffix bytes (BUG-076).
+ */
+export function computeSafeExportNameBudget(
+  parentDir: string,
+  suffixReserveChars: number,
+  defaultMaxChars: number,
+  platform: string = typeof process !== 'undefined' ? process.platform : 'darwin'
+): number {
+  if (platform !== 'win32') return defaultMaxChars;
+  // Windows legacy MAX_PATH is 260 (259 usable + NUL); reserve 18 chars so even 16-char staging files stay safely under 260 (BUG-076)
+  const WIN_SAFE_PATH_LIMIT = 240;
+  const dirLen = (parentDir ?? '').length + 1;
+  const remaining = WIN_SAFE_PATH_LIMIT - dirLen - Math.max(0, suffixReserveChars);
+  return Math.max(6, Math.min(defaultMaxChars, remaining));
 }
 
 export function getExportRecordBatchFolderLabel(recPath: string): string {

@@ -207,8 +207,8 @@ describe('Phase 2: CapCut/PR NLE Upgrades, Bidirectional Handoffs & Portable Tea
     const first = await ctrl.getVideoFilmstrip(sampleVideoA, 8);
     expect(first).not.toBeNull();
     expect(first!.frameCount).toBe(8);
-    expect(first!.frameWidth).toBe(64);
-    expect(first!.frameHeight).toBe(96);
+    expect(first!.frameWidth).toBe(96);
+    expect(first!.frameHeight).toBe(144);
     expect(first!.duration).toBeGreaterThan(5.0);
     expect(fs.existsSync(first!.spritePath)).toBe(true);
     expect(fs.statSync(first!.spritePath).size).toBeGreaterThan(500);
@@ -216,6 +216,30 @@ describe('Phase 2: CapCut/PR NLE Upgrades, Bidirectional Handoffs & Portable Tea
     // Second call hits disk cache identically
     const second = await ctrl.getVideoFilmstrip(sampleVideoA, 8);
     expect(second?.spritePath).toBe(first!.spritePath);
+    expect(second?.frameWidth).toBe(96);
+    expect(second?.frameHeight).toBe(144);
+
+    // Landscape 16:9 video preserves wide aspect ratio in filmstrip frames
+    const landscapePath = path.join(tmpRoot, 'clip-landscape.mp4');
+    await runFFmpeg([
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=c=darkred:s=640x360:r=24:d=2.0',
+      '-c:v',
+      'libx264',
+      '-preset',
+      'ultrafast',
+      '-pix_fmt',
+      'yuv420p',
+      landscapePath
+    ]);
+    const landscapeStrip = await ctrl.getVideoFilmstrip(landscapePath, 8);
+    expect(landscapeStrip).not.toBeNull();
+    expect(landscapeStrip!.frameWidth).toBe(256);
+    expect(landscapeStrip!.frameHeight).toBe(144);
+    expect(fs.existsSync(landscapeStrip!.spritePath)).toBe(true);
     ctrl.dispose();
   }, 30_000);
 

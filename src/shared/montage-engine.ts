@@ -1,12 +1,19 @@
-import type {
-  Clip,
-  CutStyle,
-  Dialogue,
-  MontageCandidate,
-  Pick,
-  Project,
-  Source
+import {
+  MONTAGE_TARGET_MAX_SECONDS,
+  MONTAGE_TARGET_MIN_SECONDS,
+  type Clip,
+  type CutStyle,
+  type Dialogue,
+  type MontageCandidate,
+  type Pick,
+  type Project,
+  type Source
 } from './types';
+import {
+  DRAMA_FOCUS_STYLE_PROFILES,
+  computeFocusStyleBonus,
+  normalizeDramaFocusStyle
+} from './analysis-config';
 import { SourceLanguageHelper } from './episode-parser';
 
 function makeUUID(): string {
@@ -172,8 +179,35 @@ function normalizeSeed(seed: number): number {
   return Number.isFinite(seed) ? Math.abs(Math.trunc(seed)) : 0;
 }
 
+export function clampTargetSeconds(target: number): number {
+  if (!Number.isFinite(target) || target <= 0) return 30;
+  return Math.min(MONTAGE_TARGET_MAX_SECONDS, Math.max(MONTAGE_TARGET_MIN_SECONDS, target));
+}
+
+export function parseCustomTargetSeconds(raw: string): number | null {
+  const cleaned = raw.trim().replace(/[sS秒]+$/, '').trim();
+  if (!cleaned) return null;
+  const value = Number(cleaned);
+  if (!Number.isFinite(value)) return null;
+  if (value < MONTAGE_TARGET_MIN_SECONDS || value > MONTAGE_TARGET_MAX_SECONDS) return null;
+  return value;
+}
+
 function normalizeTargetSeconds(target: number): number {
-  return Number.isFinite(target) && target > 0 ? Math.max(1, target) : 30;
+  return Number.isFinite(target) && target > 0 ? Math.max(MONTAGE_TARGET_MIN_SECONDS, target) : 30;
+}
+
+function pickShortestFallback(pool: Clip[], seed: number, rankByID: Map<string, number>): Clip {
+  const byShortest = [...pool].sort((a, b) => {
+    const diff = clipLength(a) - clipLength(b);
+    if (Math.abs(diff) > 0.05) return diff;
+    return (rankByID.get(a.id) ?? 0) - (rankByID.get(b.id) ?? 0);
+  });
+  const minLen = clipLength(byShortest[0]);
+  const nearShortest = byShortest.filter(
+    (c) => clipLength(c) <= Math.max(minLen + 3, minLen * 1.35)
+  );
+  return nearShortest[seed % nearShortest.length];
 }
 
 function packBalancedClips(pool: Clip[], limit: number, seed: number): Clip[] {
@@ -225,7 +259,7 @@ function packBalancedClips(pool: Clip[], limit: number, seed: number): Clip[] {
       }
     }
     if (selected.length === 0) {
-      return [cloneClipFresh(rotated[0])];
+      return [cloneClipFresh(pickShortestFallback(pool, safeSeed, rankByID))];
     }
     return selected.map(cloneClipFresh);
   }
@@ -241,7 +275,7 @@ function packBalancedClips(pool: Clip[], limit: number, seed: number): Clip[] {
   }
 
   if (selected.length === 0) {
-    selected = [pool[0]];
+    selected = [pickShortestFallback(pool, safeSeed, rankByID)];
   }
   return selected.map(cloneClipFresh);
 }
@@ -273,14 +307,22 @@ function buildStyleVariantCandidates(
   const nonResolution = allClips.filter((c) => c.pick.role !== 'resolution');
   const teaserPool = nonResolution.length > 0 ? nonResolution : allClips;
   const target = normalizeTargetSeconds(project.target);
+  const focusStyle = normalizeDramaFocusStyle(project.focusStyle);
+  const focusProfile = DRAMA_FOCUS_STYLE_PROFILES[focusStyle];
   const seenSignatures = new Set<string>();
   const candidates: MontageCandidate[] = [];
   const prefix = singleEpisodePrefix ?? '';
 
-  // Variant 1: 投流悬念留钩版
+  // Variant 1: 投流悬念留钩版 (incorporates focusStyle bonus while preserving hook->cliffhanger arc)
   const ranked1 = [...teaserPool].sort((a, b) => {
-    const sa = a.pick.score + (a.pick.role === 'hook' || a.pick.role === 'cliffhanger' ? 6 : 0);
-    const sb = b.pick.score + (b.pick.role === 'hook' || b.pick.role === 'cliffhanger' ? 6 : 0);
+    const sa =
+      a.pick.score +
+      (a.pick.role === 'hook' || a.pick.role === 'cliffhanger' ? 6 : 0) +
+      Math.round(computeFocusStyleBonus(a.pick, focusStyle) * 0.6);
+    const sb =
+      b.pick.score +
+      (b.pick.role === 'hook' || b.pick.role === 'cliffhanger' ? 6 : 0) +
+      Math.round(computeFocusStyleBonus(b.pick, focusStyle) * 0.6);
     if (sa !== sb) return sb - sa;
     return a.pick.start - b.pick.start;
   });
@@ -322,12 +364,13 @@ function buildStyleVariantCandidates(
     });
   }
 
-  // Variant 2: 爽点打脸高燃版
+  // Variant 2: Style-Focused Peak Cut (adapts ranking & label to selected focusStyle)
   const ranked2 = [...teaserPool].sort((a, b) => {
-    const isClimaxA = a.pick.role === 'climax' || a.pick.role === 'hook';
-    const isClimaxB = b.pick.role === 'climax' || b.pick.role === 'hook';
-    if (isClimaxA !== isClimaxB) return isClimaxA ? -1 : 1;
-    if (a.pick.score !== b.pick.score) return b.pick.score - a.pick.score;
+    const styleA = computeFocusStyleBonus(a.pick, focusStyle);
+    const styleB = computeFocusStyleBonus(b.pick, focusStyle);
+    const scoreA = a.pick.score + styleA + (a.pick.role === 'climax' || a.pick.role === 'hook' ? 4 : 0);
+    const scoreB = b.pick.score + styleB + (b.pick.role === 'climax' || b.pick.role === 'hook' ? 4 : 0);
+    if (scoreA !== scoreB) return scoreB - scoreA;
     return a.pick.start - b.pick.start;
   });
   const v2Clips = sortChronological(packBalancedClips(ranked2, target, safeSeed + 1), episodeByID);
@@ -342,11 +385,17 @@ function buildStyleVariantCandidates(
   const sig2 = clipSignature(v2Clips);
   if (v2Clips.length > 0 && !seenSignatures.has(sig2)) {
     seenSignatures.add(sig2);
+    const v2Title =
+      focusStyle === '均衡综合' ? '爽点打脸高燃版' : focusProfile.directorPlans[1].name;
+    const v2Subtitle =
+      focusStyle === '均衡综合'
+        ? '直奔高能反转与情绪爆发片段'
+        : `围绕「${focusStyle}」优先呈现核心爆点片段`;
     candidates.push({
       id: makeUUID(),
-      title: `${prefix}爽点打脸高燃版`,
-      subtitle: '直奔高能反转与情绪爆发片段',
-      badge: '高燃爽感',
+      title: `${prefix}${v2Title}`,
+      subtitle: v2Subtitle,
+      badge: focusStyle === '均衡综合' ? '高燃爽感' : focusProfile.badge,
       style: '混剪',
       score: Math.round(v2Clips.reduce((s, c) => s + c.pick.score, 0) / v2Clips.length),
       clips: v2Clips,
@@ -356,8 +405,8 @@ function buildStyleVariantCandidates(
 
   // Variant 3: 高密度快节奏版
   const ranked3 = [...teaserPool].sort((a, b) => {
-    const da = a.pick.score / Math.max(2.5, clipLength(a));
-    const db = b.pick.score / Math.max(2.5, clipLength(b));
+    const da = (a.pick.score + computeFocusStyleBonus(a.pick, focusStyle) * 0.5) / Math.max(2.5, clipLength(a));
+    const db = (b.pick.score + computeFocusStyleBonus(b.pick, focusStyle) * 0.5) / Math.max(2.5, clipLength(b));
     return db - da;
   });
   const compactLimit = Math.max(Math.min(target, 12.0), target * 0.78);
@@ -378,7 +427,7 @@ function buildStyleVariantCandidates(
   }
 
   // Variant 4: 顺剪 · 剧情原序版
-  const chrono = buildChronologicalCandidate(project, active, singleEpisodePrefix);
+  const chrono = buildChronologicalCandidate(project, active, singleEpisodePrefix, seed);
   if (chrono) {
     candidates.push(chrono);
   }
@@ -389,7 +438,8 @@ function buildStyleVariantCandidates(
 export function buildChronologicalCandidate(
   project: Project,
   active: Source[],
-  singleEpisodePrefix?: string
+  singleEpisodePrefix?: string,
+  seed = 0
 ): MontageCandidate | null {
   const episodeByID = new Map(active.map((s) => [s.id, s.episode]));
   const allClips = active.flatMap((s) => s.highlights ?? []);
@@ -403,8 +453,9 @@ export function buildChronologicalCandidate(
     return a.pick.start - b.pick.start;
   });
 
+  // Forward seed to packBalancedClips so "秒换一批" in single-episode chronological mode rotates selections (BUG-029)
   const packed = sortChronological(
-    packBalancedClips(ranked, normalizeTargetSeconds(project.target), 0),
+    packBalancedClips(ranked, normalizeTargetSeconds(project.target), seed),
     episodeByID
   );
   if (packed.length === 0) return null;
@@ -427,7 +478,7 @@ function buildOneCandidatePerEpisode(project: Project, active: Source[], seed: n
   active.forEach((src, epIdx) => {
     const prefix = `第${src.episode}集 · `;
     if (preferChrono) {
-      const chrono = buildChronologicalCandidate(project, [src], prefix);
+      const chrono = buildChronologicalCandidate(project, [src], prefix, seed + epIdx);
       if (chrono) {
         result.push({ ...chrono, title: `${prefix}顺剪独立版`, badge: '单集顺剪' });
       }

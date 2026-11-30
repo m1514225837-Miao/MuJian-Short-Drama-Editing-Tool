@@ -225,7 +225,22 @@ export function toPinyinInitials(text: string): string {
   return out;
 }
 
+const MAX_PINYIN_VARIANTS_CACHE = 8000;
+const initialVariantsCache = new Map<string, string[]>();
+const fullVariantsCache = new Map<string, string[]>();
+
+function putBoundedPinyinCache(cache: Map<string, string[]>, key: string, val: string[]): string[] {
+  if (cache.size >= MAX_PINYIN_VARIANTS_CACHE) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, val);
+  return val;
+}
+
 export function toPinyinInitialVariants(text: string): string[] {
+  const cached = initialVariantsCache.get(text);
+  if (cached) return cached;
   let variants = [''];
   for (const ch of text) {
     if (isCJKChar(ch)) {
@@ -246,10 +261,12 @@ export function toPinyinInitialVariants(text: string): string[] {
       variants = variants.map((v) => v + low);
     }
   }
-  return variants;
+  return putBoundedPinyinCache(initialVariantsCache, text, variants);
 }
 
 export function toFullPinyinVariants(text: string): string[] {
+  const cached = fullVariantsCache.get(text);
+  if (cached) return cached;
   let variants = [''];
   for (const ch of text) {
     if (isCJKChar(ch)) {
@@ -271,7 +288,7 @@ export function toFullPinyinVariants(text: string): string[] {
       variants = variants.map((v) => v + low);
     }
   }
-  return variants;
+  return putBoundedPinyinCache(fullVariantsCache, text, variants);
 }
 
 export function matchesTextOrPinyin(target: string, token: string): boolean {
@@ -304,12 +321,15 @@ export interface SearchableMediaEntry {
   file: LocalMediaFile;
   tags: string[];
   duration?: number;
+  displayName?: string;
+  extraSearchTexts?: string[];
 }
 
 const KIND_ALIASES: Record<MediaAssetKind, string[]> = {
   video: ['video', 'vid', '视频', 'sp', 'shipin'],
   image: ['image', 'img', 'pic', '图片', '图', 'tp', 'tupian'],
-  audio: ['audio', 'sfx', 'sound', '音频', '音效', '声音', 'yp', 'yx', 'yinpin', 'yinxiao']
+  audio: ['audio', 'sfx', 'sound', '音频', '音效', '声音', 'yp', 'yx', 'yinpin', 'yinxiao'],
+  font: ['font', 'fonts', '字体', '字库', 'zt', 'ziti', 'ttf', 'otf', 'woff', 'woff2']
 };
 
 export function parseSearchTokens(rawQuery: string): {
@@ -334,8 +354,11 @@ export function parseSearchTokens(rawQuery: string): {
   return { tagTokens, textTokens };
 }
 
-export function matchesMediaSearch(entry: SearchableMediaEntry, rawQuery: string): boolean {
-  const { tagTokens, textTokens } = parseSearchTokens(rawQuery);
+function matchesParsedMediaSearch(
+  entry: SearchableMediaEntry,
+  tagTokens: string[],
+  textTokens: string[]
+): boolean {
   if (tagTokens.length === 0 && textTokens.length === 0) return true;
 
   for (const tt of tagTokens) {
@@ -347,6 +370,10 @@ export function matchesMediaSearch(entry: SearchableMediaEntry, rawQuery: string
   for (const tok of textTokens) {
     const ext = entry.file.fileExtension.toLowerCase();
     const hitFile = matchesTextOrPinyin(entry.file.fileName, tok);
+    const hitDisplay = entry.displayName ? matchesTextOrPinyin(entry.displayName, tok) : false;
+    const hitExtra = entry.extraSearchTexts
+      ? entry.extraSearchTexts.some((t) => matchesTextOrPinyin(t, tok))
+      : false;
     const hitFolder =
       matchesTextOrPinyin(entry.file.folderLabel, tok) ||
       matchesTextOrPinyin(entry.file.folderRelativePath, tok);
@@ -354,12 +381,17 @@ export function matchesMediaSearch(entry: SearchableMediaEntry, rawQuery: string
     const hitTag = entry.tags.some((tag) => matchesTextOrPinyin(tag, tok));
     const hitKind = KIND_ALIASES[entry.file.kind].includes(tok);
 
-    if (!hitFile && !hitFolder && !hitExt && !hitTag && !hitKind) {
+    if (!hitFile && !hitDisplay && !hitExtra && !hitFolder && !hitExt && !hitTag && !hitKind) {
       return false;
     }
   }
 
   return true;
+}
+
+export function matchesMediaSearch(entry: SearchableMediaEntry, rawQuery: string): boolean {
+  const { tagTokens, textTokens } = parseSearchTokens(rawQuery);
+  return matchesParsedMediaSearch(entry, tagTokens, textTokens);
 }
 
 export function filterMediaEntries<T extends SearchableMediaEntry>(
@@ -373,7 +405,8 @@ export function filterMediaEntries<T extends SearchableMediaEntry>(
     kindFilter: 'all' | MediaAssetKind;
   }
 ): T[] {
-  const hasQuery = params.query.trim().length > 0;
+  const parsed = parseSearchTokens(params.query);
+  const hasQuery = parsed.tagTokens.length > 0 || parsed.textTokens.length > 0;
   const enforceFolder = !hasQuery || params.searchScope === 'folder';
 
   return entries.filter((entry) => {
@@ -396,7 +429,7 @@ export function filterMediaEntries<T extends SearchableMediaEntry>(
       }
     }
 
-    if (hasQuery && !matchesMediaSearch(entry, params.query)) {
+    if (hasQuery && !matchesParsedMediaSearch(entry, parsed.tagTokens, parsed.textTokens)) {
       return false;
     }
 
@@ -404,8 +437,10 @@ export function filterMediaEntries<T extends SearchableMediaEntry>(
   });
 }
 
+const naturalCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+
 function naturalCompare(a: string, b: string): number {
-  return a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
+  return naturalCollator.compare(a, b);
 }
 
 export function sortMediaEntries<T extends SearchableMediaEntry>(
@@ -418,7 +453,7 @@ export function sortMediaEntries<T extends SearchableMediaEntry>(
     let cmp = 0;
     switch (sortBy) {
       case 'name':
-        cmp = naturalCompare(a.file.fileName, b.file.fileName);
+        cmp = naturalCompare(a.displayName || a.file.fileName, b.displayName || b.file.fileName);
         break;
       case 'size':
         cmp = a.file.fileSizeBytes - b.file.fileSizeBytes;

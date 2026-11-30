@@ -2,14 +2,44 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Readable } from 'node:stream';
-import { app, BrowserWindow, dialog, Menu, ipcMain, nativeTheme, protocol } from 'electron';
+import { fileURLToPath } from 'node:url';
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  Menu,
+  ipcMain,
+  nativeImage,
+  nativeTheme,
+  Notification,
+  powerMonitor,
+  powerSaveBlocker,
+  protocol,
+  screen,
+  session,
+  Tray
+} from 'electron';
 import { toMediaURL } from '../shared/theme';
 import type {
   EffectsLayerPNGRenderer,
   EffectsSubtitlePNGRenderer
 } from './effects-v2-export';
-import { getCrashLogsFolder, resolveAppIconPath } from './paths';
+import { getCrashLogsFolder, resolveAppIconPath, resolveTrayIconPath } from './paths';
+import {
+  isSensitiveAppMetadataFile,
+  isUncPath,
+  redactSensitiveText
+} from './security-utils';
 import { StudioController } from './studio-controller';
+import { DesktopLifecycleCoordinator, type TrayMenuItemSpec } from './tray-and-lifecycle';
+import {
+  MIN_WINDOW_HEIGHT,
+  MIN_WINDOW_WIDTH,
+  loadWindowState,
+  normalizeRestoredWindowBounds,
+  saveWindowState,
+  type DisplayWorkArea
+} from './window-state';
 
 // Must be called before app.whenReady()
 protocol.registerSchemesAsPrivileged([
@@ -40,7 +70,6 @@ const ALLOWED_PROTOCOL_EXTS = new Set([
   'webp',
   'gif',
   'heic',
-  'svg',
   'wav',
   'mp3',
   'm4a',
@@ -101,10 +130,13 @@ function mimeTypeForPath(filePath: string): string {
   }
 }
 
+// Only trust ELECTRON_RENDERER_URL in unpackaged development builds (BUG-060)
+const DEV_RENDERER_URL = !app.isPackaged ? (process.env.ELECTRON_RENDERER_URL || '').trim() : '';
+
 const DEV_RENDERER_ORIGIN = (() => {
-  if (!process.env.ELECTRON_RENDERER_URL) return '';
+  if (!DEV_RENDERER_URL) return '';
   try {
-    return new URL(process.env.ELECTRON_RENDERER_URL).origin;
+    return new URL(DEV_RENDERER_URL).origin;
   } catch {
     return '';
   }
@@ -134,7 +166,8 @@ function getCrashLogPath(): string {
 }
 
 function appendCrashLog(tag: string, details: string): void {
-  const entry = `[${new Date().toISOString()}] [${tag}]\n${details}\n${'-'.repeat(60)}\n`;
+  const safeDetails = redactSensitiveText(details);
+  const entry = `[${new Date().toISOString()}] [${tag}]\n${safeDetails}\n${'-'.repeat(60)}\n`;
   // eslint-disable-next-line no-console
   console.error(entry);
   try {
@@ -142,9 +175,16 @@ function appendCrashLog(tag: string, details: string): void {
     fs.mkdirSync(path.dirname(logPath), { recursive: true });
     if (fs.existsSync(logPath) && fs.statSync(logPath).size > 2 * 1024 * 1024) {
       const prev = fs.readFileSync(logPath, 'utf8');
-      fs.writeFileSync(logPath, prev.slice(-512 * 1024), 'utf8');
+      fs.writeFileSync(logPath, prev.slice(-512 * 1024), { encoding: 'utf8', mode: 0o600 });
     }
-    fs.appendFileSync(logPath, entry, 'utf8');
+    fs.appendFileSync(logPath, entry, { encoding: 'utf8', mode: 0o600 });
+    if (process.platform !== 'win32') {
+      try {
+        fs.chmodSync(logPath, 0o600);
+      } catch {
+        // non-fatal chmod failure
+      }
+    }
   } catch {
     // ignore disk write failures
   }
@@ -161,25 +201,42 @@ function registerMediaProtocol(): void {
       if (method !== 'GET' && method !== 'HEAD') {
         return new Response('Method Not Allowed', { status: 405, headers: baseHeaders });
       }
-      const url = new URL(request.url);
-      const rawPath = url.searchParams.get('path');
-      if (!rawPath || rawPath.includes('\0')) {
-        return new Response('Missing path', { status: 400, headers: baseHeaders });
-      }
-      const filePath = path.resolve(rawPath);
-      const ext = path.extname(filePath).slice(1).toLowerCase();
-      if (!ALLOWED_PROTOCOL_EXTS.has(ext)) {
+      // Fail-closed if StudioController has not initialized (BUG-061)
+      if (!studio) {
         return new Response('Forbidden', { status: 403, headers: baseHeaders });
       }
+      const url = new URL(request.url);
+      const rawPath = url.searchParams.get('path');
+      if (!rawPath || rawPath.includes('\0') || isUncPath(rawPath)) {
+        return new Response('Missing path', { status: 400, headers: baseHeaders });
+      }
+      const resolvedPath = path.resolve(rawPath);
+      const rawExt = path.extname(resolvedPath).slice(1).toLowerCase();
+      if (!ALLOWED_PROTOCOL_EXTS.has(rawExt)) {
+        return new Response('Forbidden', { status: 403, headers: baseHeaders });
+      }
+      // Resolve symlink realpath BEFORE checking real extension & authorization (BUG-061)
+      let realPath: string;
       let stat: fs.Stats;
       try {
-        stat = await fs.promises.stat(filePath);
+        realPath = await fs.promises.realpath(resolvedPath);
+        stat = await fs.promises.stat(realPath);
       } catch {
         return new Response('Not Found', { status: 404, headers: baseHeaders });
       }
       if (!stat.isFile()) {
         return new Response('Not Found', { status: 404, headers: baseHeaders });
       }
+      const realExt = path.extname(realPath).slice(1).toLowerCase();
+      if (
+        !ALLOWED_PROTOCOL_EXTS.has(realExt) ||
+        isSensitiveAppMetadataFile(resolvedPath) ||
+        isSensitiveAppMetadataFile(realPath) ||
+        !studio.isAllowedMediaProtocolPath(realPath, { alreadyCanonical: true })
+      ) {
+        return new Response('Forbidden', { status: 403, headers: baseHeaders });
+      }
+      const filePath = realPath;
       const total = stat.size;
       const mime = mimeTypeForPath(filePath);
       if (total === 0) {
@@ -303,39 +360,93 @@ function registerMediaProtocol(): void {
 
 let mainWindow: BrowserWindow | null = null;
 let studio: StudioController | null = null;
+let appTray: Tray | null = null;
+let lifecycle: DesktopLifecycleCoordinator | null = null;
+let pendingOpenSettingsAfterLoad = false;
+let rendererReadyForMenuCommands = false;
+let lastTaskbarProgressKey = '';
 
 // Renderer OffscreenCanvas PNG bridge (Effects 2.0 text/banner/subtitle layers)
-const activeLayerPNGSessions = new Map<string, (png: Uint8Array | null) => void>();
-const activeSubtitlePNGSessions = new Map<string, (png: Uint8Array | null) => void>();
+interface RenderSessionCallbacks {
+  resolve: (png: Uint8Array | null) => void;
+  reject: (err: Error) => void;
+  touchHeartbeat: () => void;
+}
+const activeLayerPNGSessions = new Map<string, RenderSessionCallbacks>();
+const activeSubtitlePNGSessions = new Map<string, RenderSessionCallbacks>();
+
+function notifyRendererCancelOffscreen(requestId: string): void {
+  try {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('effects:cancelOffscreenRender', requestId);
+    }
+  } catch {
+    // ignore send failure during teardown
+  }
+}
 
 function settleAllRenderSessions(): void {
-  for (const [id, resolver] of Array.from(activeLayerPNGSessions.entries())) {
+  const err = new Error('主窗口已关闭或重载，离屏图层渲染已中止。');
+  for (const [id, cb] of Array.from(activeLayerPNGSessions.entries())) {
     activeLayerPNGSessions.delete(id);
-    resolver(null);
+    cb.reject(err);
   }
-  for (const [id, resolver] of Array.from(activeSubtitlePNGSessions.entries())) {
+  for (const [id, cb] of Array.from(activeSubtitlePNGSessions.entries())) {
     activeSubtitlePNGSessions.delete(id);
-    resolver(null);
+    cb.reject(err);
   }
 }
 
 const rendererLayerPNGRenderer: EffectsLayerPNGRenderer = async (params) => {
-  if (!mainWindow || mainWindow.isDestroyed() || params.signal?.aborted) return null;
+  if (params.signal?.aborted) throw new DOMException('已取消', 'AbortError');
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    throw new Error('主窗口不可用，无法执行文字/横幅图层离屏渲染。');
+  }
   const requestId = crypto.randomUUID();
-  return await new Promise<Uint8Array | null>((resolve) => {
+  return await new Promise<Uint8Array | null>((resolve, reject) => {
     let done = false;
-    const finish = (png: Uint8Array | null) => {
-      if (done) return;
-      done = true;
+    let timer: NodeJS.Timeout;
+    const armTimer = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        notifyRendererCancelOffscreen(requestId);
+        finishErr(new Error('文字/横幅图层离屏渲染超时（45 秒），请重试。'));
+      }, 45000);
+    };
+    const cleanup = () => {
       clearTimeout(timer);
       params.signal?.removeEventListener('abort', onAbort);
       activeLayerPNGSessions.delete(requestId);
+    };
+    const finishOk = (png: Uint8Array | null) => {
+      if (done) return;
+      done = true;
+      cleanup();
+      if (!png || png.byteLength === 0) {
+        reject(new Error('渲染进程未能生成有效的文字/横幅 PNG 图像，已中止导出以避免生成纯色块。'));
+        return;
+      }
       resolve(png);
     };
-    const onAbort = () => finish(null);
-    const timer = setTimeout(() => finish(null), 15000);
+    const finishErr = (err: Error) => {
+      if (done) return;
+      done = true;
+      cleanup();
+      reject(err);
+    };
+    const onAbort = () => {
+      notifyRendererCancelOffscreen(requestId);
+      finishErr(new DOMException('已取消', 'AbortError'));
+    };
+    armTimer();
     params.signal?.addEventListener('abort', onAbort, { once: true });
-    activeLayerPNGSessions.set(requestId, finish);
+    activeLayerPNGSessions.set(requestId, {
+      resolve: finishOk,
+      reject: finishErr,
+      touchHeartbeat: () => {
+        if (!done) armTimer();
+      }
+    });
     try {
       mainWindow!.webContents.send('effects:renderLayerPNG', {
         requestId,
@@ -343,46 +454,334 @@ const rendererLayerPNGRenderer: EffectsLayerPNGRenderer = async (params) => {
         height: params.height,
         layer: params.layer
       });
-    } catch {
-      finish(null);
+    } catch (err) {
+      finishErr(err instanceof Error ? err : new Error(String(err)));
     }
   });
 };
 
 const rendererSubtitlePNGRenderer: EffectsSubtitlePNGRenderer = async (params) => {
-  if (!mainWindow || mainWindow.isDestroyed() || params.signal?.aborted) return null;
+  if (params.signal?.aborted) throw new DOMException('已取消', 'AbortError');
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    throw new Error('主窗口不可用，无法执行字幕图层离屏渲染。');
+  }
   const requestId = crypto.randomUUID();
-  return await new Promise<Uint8Array | null>((resolve) => {
+  return await new Promise<Uint8Array | null>((resolve, reject) => {
     let done = false;
-    const finish = (png: Uint8Array | null) => {
-      if (done) return;
-      done = true;
+    let timer: NodeJS.Timeout;
+    const armTimer = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        notifyRendererCancelOffscreen(requestId);
+        finishErr(new Error('字幕图层离屏渲染超时（45 秒），请重试。'));
+      }, 45000);
+    };
+    const cleanup = () => {
       clearTimeout(timer);
       params.signal?.removeEventListener('abort', onAbort);
       activeSubtitlePNGSessions.delete(requestId);
+    };
+    const finishOk = (png: Uint8Array | null) => {
+      if (done) return;
+      done = true;
+      cleanup();
+      if (!png || png.byteLength === 0) {
+        reject(new Error('渲染进程未能生成有效的字幕 PNG 图像，已中止导出以避免生成空白字幕块。'));
+        return;
+      }
       resolve(png);
     };
-    const onAbort = () => finish(null);
-    const timer = setTimeout(() => finish(null), 15000);
+    const finishErr = (err: Error) => {
+      if (done) return;
+      done = true;
+      cleanup();
+      reject(err);
+    };
+    const onAbort = () => {
+      notifyRendererCancelOffscreen(requestId);
+      finishErr(new DOMException('已取消', 'AbortError'));
+    };
+    armTimer();
     params.signal?.addEventListener('abort', onAbort, { once: true });
-    activeSubtitlePNGSessions.set(requestId, finish);
+    activeSubtitlePNGSessions.set(requestId, {
+      resolve: finishOk,
+      reject: finishErr,
+      touchHeartbeat: () => {
+        if (!done) armTimer();
+      }
+    });
     try {
       mainWindow!.webContents.send('effects:renderSubtitlePNG', {
         requestId,
         width: params.width,
         height: params.height,
         cue: params.cue,
-        config: params.config
+        config: params.config,
+        cropBand: params.cropBand
       });
-    } catch {
-      finish(null);
+    } catch (err) {
+      finishErr(err instanceof Error ? err : new Error(String(err)));
     }
   });
 };
 
+function createTrayImage(): Electron.NativeImage | null {
+  const iconPath = resolveTrayIconPath(process.platform);
+  if (!iconPath) return null;
+  try {
+    const raw = nativeImage.createFromPath(iconPath);
+    if (raw.isEmpty()) return null;
+    if (process.platform === 'win32') {
+      return raw;
+    }
+    if (process.platform === 'darwin') {
+      // Build crisp 1x (18px) + 2x (36px) menu bar icon for Retina displays
+      const trayImg = nativeImage.createEmpty();
+      const png1x = raw.resize({ width: 18, height: 18, quality: 'best' }).toPNG();
+      const png2x = raw.resize({ width: 36, height: 36, quality: 'best' }).toPNG();
+      trayImg.addRepresentation({ scaleFactor: 1.0, width: 18, height: 18, buffer: png1x });
+      trayImg.addRepresentation({ scaleFactor: 2.0, width: 36, height: 36, buffer: png2x });
+      return trayImg;
+    }
+    return raw.resize({ width: 24, height: 24, quality: 'best' });
+  } catch {
+    return null;
+  }
+}
+
+function showDesktopNotification(title: string, body: string, onClick?: () => void): void {
+  try {
+    if (Notification.isSupported()) {
+      const iconPath = resolveAppIconPath();
+      const notification = new Notification({
+        title,
+        body,
+        ...(iconPath && process.platform !== 'darwin' ? { icon: iconPath } : {})
+      });
+      if (onClick) {
+        notification.on('click', () => onClick());
+      }
+      notification.show();
+      return;
+    }
+  } catch {
+    // Fallback to Windows tray balloon below if available
+  }
+  if (process.platform === 'win32' && appTray && !appTray.isDestroyed()) {
+    try {
+      appTray.displayBalloon({
+        title,
+        content: body,
+        respectQuietTime: true
+      });
+    } catch {
+      // ignore balloon errors
+    }
+  }
+}
+
+function showAndFocusMainWindow(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    if (!app.isReady()) return;
+    createWindow();
+    return;
+  }
+  if (mainWindow.isMinimized()) {
+    mainWindow.restore();
+  }
+  if (!mainWindow.isVisible()) {
+    mainWindow.show();
+  }
+  if (process.platform === 'darwin') {
+    app.show?.();
+  }
+  mainWindow.focus();
+}
+
+function openSettingsInMainWindow(): void {
+  const needsFreshWindow = !mainWindow || mainWindow.isDestroyed();
+  showAndFocusMainWindow();
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (needsFreshWindow || !rendererReadyForMenuCommands) {
+    pendingOpenSettingsAfterLoad = true;
+  } else {
+    mainWindow.webContents.send('menu:command', 'open-settings');
+  }
+}
+
+function applyTrayMenuSpec(items: TrayMenuItemSpec[], tooltip: string): void {
+  if (!appTray || appTray.isDestroyed()) return;
+  try {
+    appTray.setToolTip(tooltip);
+    const template: Electron.MenuItemConstructorOptions[] = items.map((item) => {
+      if (item.type === 'separator') {
+        return { type: 'separator' as const };
+      }
+      return {
+        label: item.label ?? '',
+        enabled: item.enabled ?? true,
+        ...(item.action
+          ? {
+              click: () => {
+                lifecycle?.handleTrayAction(item.action!);
+              }
+            }
+          : {})
+      };
+    });
+    appTray.setContextMenu(Menu.buildFromTemplate(template));
+  } catch {
+    // ignore tray menu update errors during shutdown
+  }
+}
+
+function applyTaskbarProgressState(activeCount: number, progressFraction: number | null): void {
+  const winAlive = Boolean(mainWindow && !mainWindow.isDestroyed());
+  const quantized =
+    activeCount > 0
+      ? typeof progressFraction === 'number' && Number.isFinite(progressFraction)
+        ? Math.max(0, Math.min(1, Math.round(progressFraction * 100) / 100))
+        : 2
+      : -1;
+  const key = `${winAlive ? 1 : 0}:${activeCount}:${quantized}`;
+  if (key === lastTaskbarProgressKey) return;
+  lastTaskbarProgressKey = key;
+
+  if (winAlive && mainWindow) {
+    try {
+      mainWindow.setProgressBar(quantized);
+    } catch {
+      // ignore unsupported desktop environments
+    }
+  }
+  if (process.platform === 'darwin') {
+    try {
+      app.dock?.setBadge(activeCount > 0 ? String(activeCount) : '');
+    } catch {
+      // ignore dock badge errors
+    }
+  }
+}
+
+function initTrayAndLifecycle(): void {
+  const trayImage = createTrayImage();
+  if (trayImage) {
+    try {
+      const tray = new Tray(trayImage);
+      appTray = tray;
+      if (process.platform !== 'darwin') {
+        tray.on('click', () => lifecycle?.handleTrayPrimaryClick());
+        tray.on('double-click', () => lifecycle?.handleTrayPrimaryClick());
+      }
+      if (process.platform === 'win32') {
+        tray.on('balloon-click', () => lifecycle?.showWindowFromTray());
+      }
+    } catch (err) {
+      appTray = null;
+      appendCrashLog(
+        'TRAY_INIT_FAILED',
+        err instanceof Error ? err.message : String(err)
+      );
+    }
+  }
+
+  lifecycle = new DesktopLifecycleCoordinator({
+    platform: process.platform,
+    getActiveWorkSummary: () =>
+      studio?.getActiveBackgroundStatusSummary() ?? {
+        count: 0,
+        phase: '',
+        progressFraction: null
+      },
+    isTrayAvailable: () => Boolean(appTray && !appTray.isDestroyed()),
+    getWindowState: () => {
+      const exists = Boolean(mainWindow && !mainWindow.isDestroyed());
+      return {
+        exists,
+        visible: exists ? mainWindow!.isVisible() : false,
+        minimized: exists ? mainWindow!.isMinimized() : false
+      };
+    },
+    showAndFocusWindow: () => showAndFocusMainWindow(),
+    hideWindow: () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.hide();
+      }
+    },
+    closeWindowNow: () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.close();
+      }
+    },
+    quitAppNow: () => {
+      app.quit();
+    },
+    cancelAllBackgroundWork: () => {
+      studio?.cancelAllBackgroundWork();
+      syncPowerSaveBlocker();
+    },
+    settleRenderSessions: () => {
+      settleAllRenderSessions();
+    },
+    openSettings: () => {
+      openSettingsInMainWindow();
+    },
+    showConfirmDialog: async (spec) => {
+      const opts: Electron.MessageBoxOptions = {
+        type: 'warning',
+        title: spec.title,
+        message: spec.message,
+        detail: spec.detail,
+        buttons: spec.buttons,
+        defaultId: spec.defaultId,
+        cancelId: spec.cancelId
+      };
+      const targetWin =
+        mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() ? mainWindow : null;
+      const res = targetWin
+        ? await dialog.showMessageBox(targetWin, opts)
+        : await dialog.showMessageBox(opts);
+      return res.response;
+    },
+    applyTrayMenu: (items, tooltip) => applyTrayMenuSpec(items, tooltip),
+    applyTaskbarProgress: (activeCount, progressFraction) =>
+      applyTaskbarProgressState(activeCount, progressFraction),
+    notifyMinimizedToTray: (activeCount) => {
+      showDesktopNotification(
+        '幕剪已最小化到系统托盘',
+        activeCount > 0
+          ? `当前有 ${activeCount} 个后台任务继续执行，点击托盘图标可随时恢复窗口。`
+          : '点击托盘图标可随时恢复窗口。',
+        () => lifecycle?.showWindowFromTray()
+      );
+    },
+    notifyBackgroundWorkCompleted: () => {
+      showDesktopNotification(
+        '幕剪 · 后台任务已完成',
+        '所有分析或导出任务已执行完毕，点击返回幕剪查看结果。',
+        () => lifecycle?.showWindowFromTray()
+      );
+    },
+    destroyTray: () => {
+      if (appTray && !appTray.isDestroyed()) {
+        try {
+          appTray.destroy();
+        } catch {
+          // ignore
+        }
+      }
+      appTray = null;
+    }
+  });
+}
+
 function setupApplicationMenu(): void {
   const isMac = process.platform === 'darwin';
   const sendCmd = (cmd: 'open-settings' | 'undo' | 'redo') => {
+    if (cmd === 'open-settings') {
+      openSettingsInMainWindow();
+      return;
+    }
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('menu:command', cmd);
     }
@@ -437,9 +836,19 @@ function setupApplicationMenu(): void {
         },
         {
           label: '重做上一步操作',
-          accelerator: 'CmdOrCtrl+Shift+Z',
+          accelerator: isMac ? 'Cmd+Shift+Z' : 'Ctrl+Shift+Z',
           click: () => sendCmd('redo')
         },
+        ...(!isMac
+          ? [
+              {
+                label: '重做（Ctrl+Y）',
+                accelerator: 'Ctrl+Y',
+                visible: false,
+                click: () => sendCmd('redo')
+              }
+            ]
+          : []),
         { type: 'separator' },
         { role: 'cut', label: '剪切' },
         { role: 'copy', label: '拷贝' },
@@ -450,13 +859,20 @@ function setupApplicationMenu(): void {
     {
       label: '视图',
       submenu: [
+        {
+          label: '重新加载界面',
+          accelerator: 'CmdOrCtrl+R',
+          click: () => {
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              rendererCrashTimestamps.length = 0;
+              loadRendererEntry(mainWindow);
+            }
+          }
+        },
         ...(!app.isPackaged
-          ? [
-              { role: 'reload' as const, label: '重新加载' },
-              { role: 'toggleDevTools' as const, label: '开发者工具' },
-              { type: 'separator' as const }
-            ]
+          ? [{ role: 'toggleDevTools' as const, label: '开发者工具' }]
           : []),
+        { type: 'separator' as const },
         { role: 'togglefullscreen', label: '全屏' }
       ]
     }
@@ -465,26 +881,120 @@ function setupApplicationMenu(): void {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
+function isTrustedIpcSender(
+  event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent
+): boolean {
+  if (!mainWindow || mainWindow.isDestroyed()) return false;
+  if (event.sender !== mainWindow.webContents) return false;
+  const frame = event.senderFrame;
+  if (!frame || frame !== mainWindow.webContents.mainFrame) return false;
+  const frameUrl = frame.url || event.sender.getURL();
+  return Boolean(frameUrl && isAllowedRendererNavigation(frameUrl));
+}
+
+let lastDeliveredStateVersion = -1;
+let pendingBroadcastSnapshot: import('../shared/types').StudioStateSnapshot | null = null;
+let broadcastScheduled = false;
+
+/**
+ * Coalesced macrotask (`setImmediate`) state broadcaster (BUG-045):
+ * Unlike `queueMicrotask`, `setImmediate` always drains AFTER all microtask continuations
+ * (including `await listener()` -> `markReturnedSnapshotDelivered(res)`), guaranteeing
+ * zero duplicate 3.4MB IPC-return + `studio:stateUpdated` snapshot clones.
+ */
+function scheduleStateBroadcast(snapshot: import('../shared/types').StudioStateSnapshot): void {
+  pendingBroadcastSnapshot = snapshot;
+  if (broadcastScheduled) return;
+  broadcastScheduled = true;
+  setImmediate(() => {
+    broadcastScheduled = false;
+    const snap = pendingBroadcastSnapshot;
+    pendingBroadcastSnapshot = null;
+    const ver = typeof snap?.stateVersion === 'number' ? snap.stateVersion : -1;
+    if (!snap || (ver >= 0 && ver <= lastDeliveredStateVersion)) return;
+    if (ver >= 0) {
+      lastDeliveredStateVersion = ver;
+    }
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('studio:stateUpdated', snap);
+    }
+  });
+}
+
+function markReturnedSnapshotDelivered(result: unknown): void {
+  if (!result || typeof result !== 'object') return;
+  const obj = result as Record<string, unknown>;
+  if (typeof obj.stateVersion === 'number') {
+    lastDeliveredStateVersion = Math.max(lastDeliveredStateVersion, obj.stateVersion);
+  } else if (
+    obj.snapshot &&
+    typeof obj.snapshot === 'object' &&
+    typeof (obj.snapshot as Record<string, unknown>).stateVersion === 'number'
+  ) {
+    lastDeliveredStateVersion = Math.max(
+      lastDeliveredStateVersion,
+      (obj.snapshot as Record<string, unknown>).stateVersion as number
+    );
+  }
+}
+
 function registerIPC(ctrl: StudioController): void {
-  ipcMain.handle('studio:getState', () => ctrl.getSnapshot());
-  ipcMain.handle('studio:getThumbnailDataURL', (_, sourceID: string, second: number) =>
+  const safeIpc = {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    handle: (channel: string, listener: (event: Electron.IpcMainInvokeEvent, ...args: any[]) => any) => {
+      ipcMain.handle(channel, async (event, ...args) => {
+        if (!isTrustedIpcSender(event)) {
+          throw new Error('拒绝来自未授权帧或窗口上下文的 IPC 调用。');
+        }
+        const maybePromise = listener(event, ...args);
+        const res =
+          maybePromise && typeof (maybePromise as PromiseLike<unknown>).then === 'function'
+            ? await maybePromise
+            : maybePromise;
+        // Suppress redundant `studio:stateUpdated` clone when the IPC return value already delivers this exact stateVersion (BUG-045)
+        markReturnedSnapshotDelivered(res);
+        return res;
+      });
+    },
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    on: (channel: string, listener: (event: Electron.IpcMainEvent, ...args: any[]) => void) => {
+      ipcMain.on(channel, (event, ...args) => {
+        if (!isTrustedIpcSender(event)) return;
+        listener(event, ...args);
+      });
+    }
+  };
+  safeIpc.handle('studio:getState', () => {
+    rendererReadyForMenuCommands = true;
+    const snap = ctrl.getSnapshot();
+    if (pendingOpenSettingsAfterLoad) {
+      pendingOpenSettingsAfterLoad = false;
+      setImmediate(() => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('menu:command', 'open-settings');
+        }
+      });
+    }
+    return snap;
+  });
+  safeIpc.handle('studio:getThumbnailDataURL', (_, sourceID: string, second: number) =>
     ctrl.getThumbnailDataURL(sourceID, second)
   );
-  ipcMain.handle('studio:getMediaAssetThumbMeta', (_, filePath: string) =>
+  safeIpc.handle('studio:getMediaAssetThumbMeta', (_, filePath: string) =>
     ctrl.getMediaAssetThumbMeta(filePath)
   );
-  ipcMain.handle('studio:getMediaAssetThumbMetaBatch', (_, filePaths: string[]) =>
+  safeIpc.handle('studio:getMediaAssetThumbMetaBatch', (_, filePaths: string[]) =>
     ctrl.getMediaAssetThumbMetaBatch(filePaths)
   );
-  ipcMain.handle('studio:getTimelineWaveform', (_, filePath: string, bucketCount?: number) =>
+  safeIpc.handle('studio:getTimelineWaveform', (_, filePath: string, bucketCount?: number) =>
     ctrl.getTimelineWaveform(filePath, bucketCount)
   );
-  ipcMain.handle(
+  safeIpc.handle(
     'studio:getDetailedWaveform',
     (_, filePath: string, audioStreamIndex?: number | null, samplesPerSecond?: number) =>
       ctrl.getDetailedWaveform(filePath, audioStreamIndex, samplesPerSecond)
   );
-  ipcMain.handle(
+  safeIpc.handle(
     'studio:getVideoFilmstrip',
     async (_, filePath: string, frameCount?: number) => {
       const info = await ctrl.getVideoFilmstrip(filePath, frameCount);
@@ -498,17 +1008,17 @@ function registerIPC(ctrl: StudioController): void {
       };
     }
   );
-  ipcMain.handle('studio:getLocalImageDimensions', (_, filePath: string) =>
+  safeIpc.handle('studio:getLocalImageDimensions', (_, filePath: string) =>
     ctrl.getLocalImageDimensions(filePath)
   );
-  ipcMain.handle('studio:probeAudioDuration', (_, filePath: string) =>
+  safeIpc.handle('studio:probeAudioDuration', (_, filePath: string) =>
     ctrl.probeAudioDuration(filePath)
   );
-  ipcMain.handle('studio:resolvePlayableOverlayProxy', async (_, filePath: string, hasAlpha?: boolean) => {
+  safeIpc.handle('studio:resolvePlayableOverlayProxy', async (_, filePath: string, hasAlpha?: boolean) => {
     const playable = await ctrl.resolvePlayableOverlayProxy(filePath, hasAlpha);
     return toMediaURL(playable);
   });
-  ipcMain.handle('studio:getEffectsSFXURLs', (_, config) => {
+  safeIpc.handle('studio:getEffectsSFXURLs', (_, config) => {
     const paths = ctrl.getEffectsSFXPaths(config);
     return {
       领奖弹窗: toMediaURL(paths['领奖弹窗']),
@@ -517,434 +1027,485 @@ function registerIPC(ctrl: StudioController): void {
       到账提示音: toMediaURL(paths['到账提示音'])
     };
   });
-  ipcMain.handle('studio:auditionEffectsSFX', (_, slot, config) =>
+  safeIpc.handle('studio:auditionEffectsSFX', (_, slot, config) =>
     toMediaURL(ctrl.auditionEffectsSFX(slot, config))
   );
-  ipcMain.handle('studio:getActiveSoundSpans', (_, fp, ord, start, dur) =>
+  safeIpc.handle('studio:getActiveSoundSpans', (_, fp, ord, start, dur) =>
     ctrl.getActiveSoundSpans(fp, ord, start, dur)
   );
-  ipcMain.handle('studio:renderCompatibleStitchPreview', async (_, slices, aspectFit, res) =>
+  safeIpc.handle('studio:renderCompatibleStitchPreview', async (_, slices, aspectFit, res) =>
     toMediaURL(await ctrl.renderCompatibleStitchPreview(slices, aspectFit, res))
   );
-  ipcMain.handle('studio:renderCompatibleTimelinePreview', async (_, clips, res) =>
+  safeIpc.handle('studio:renderCompatibleTimelinePreview', async (_, clips, res) =>
     toMediaURL(await ctrl.renderCompatibleTimelinePreview(clips, res))
   );
 
-  ipcMain.handle('studio:pickFilesOrFolders', (_, opts) => ctrl.pickFilesOrFolders(opts));
-  ipcMain.handle('studio:pickSavePath', (_, defName, folder) => ctrl.pickSavePath(defName, folder));
-  ipcMain.handle('studio:openInFileManager', (_, target, reveal) =>
+  safeIpc.handle('studio:pickFilesOrFolders', (_, opts) => ctrl.pickFilesOrFolders(opts));
+  safeIpc.handle('studio:pickSavePath', (_, defName, folder) => ctrl.pickSavePath(defName, folder));
+  safeIpc.handle('studio:openInFileManager', (_, target, reveal) =>
     ctrl.openInFileManager(target, reveal)
   );
 
-  ipcMain.handle('studio:selectProject', (_, idx) => ctrl.selectProject(idx));
-  ipcMain.handle('studio:selectProjectByID', (_, id) => ctrl.selectProjectByID(id));
-  ipcMain.handle('studio:createProject', (_, name) => ctrl.createProject(name));
-  ipcMain.handle('studio:renameProject', (_, id, name, opts) =>
+  safeIpc.handle('studio:selectProject', (_, idx) => ctrl.selectProject(idx));
+  safeIpc.handle('studio:selectProjectByID', (_, id) => ctrl.selectProjectByID(id));
+  safeIpc.handle('studio:createProject', (_, name) => ctrl.createProject(name));
+  safeIpc.handle('studio:renameProject', (_, id, name, opts) =>
     ctrl.renameProject(id, name, opts)
   );
-  ipcMain.handle('studio:deleteProject', (_, id) => ctrl.deleteProject(id));
-  ipcMain.handle('studio:retryProject', (_, id) => ctrl.retryProject(id));
-  ipcMain.handle('studio:removeExportRecord', (_, pid, eid) => ctrl.removeExportRecord(pid, eid));
+  safeIpc.handle('studio:deleteProject', (_, id) => ctrl.deleteProject(id));
+  safeIpc.handle('studio:retryProject', (_, id) => ctrl.retryProject(id));
+  safeIpc.handle('studio:updateProjectMeta', (_, pid, patch) =>
+    ctrl.updateProjectMeta(pid, patch)
+  );
+  safeIpc.handle('studio:removeExportRecord', (_, pid, eid) => ctrl.removeExportRecord(pid, eid));
+  safeIpc.handle('studio:removeExportRecords', (_, pid, eids) =>
+    ctrl.removeExportRecords(pid, eids)
+  );
+  safeIpc.handle('studio:setExportRecordsReviewStatus', (_, pid, eids, status) =>
+    ctrl.setExportRecordsReviewStatus(pid, eids, status)
+  );
+  safeIpc.handle('studio:cleanMissingExportRecords', (_, pid) =>
+    ctrl.cleanMissingExportRecords(pid)
+  );
 
-  ipcMain.handle('studio:addSources', (_, paths) => ctrl.addSources(paths));
-  ipcMain.handle('studio:resolveImportConflicts', (_, session) => ctrl.resolveImportConflicts(session));
-  ipcMain.handle('studio:cancelImportConflicts', () => ctrl.cancelImportConflicts());
-  ipcMain.handle('studio:updateSource', (_, sid, patch, inv) => ctrl.updateSource(sid, patch, inv));
-  ipcMain.handle('studio:relocateSource', (_, sid) => ctrl.relocateSource(sid));
-  ipcMain.handle('studio:removeSource', (_, sid) => ctrl.removeSource(sid));
-  ipcMain.handle('studio:removeSources', (_, sids) => ctrl.removeSources(sids));
-  ipcMain.handle('studio:redetectEpisodes', () => ctrl.redetectEpisodes());
-  ipcMain.handle('studio:updateProject', (_, patch) => ctrl.updateProject(patch));
-  ipcMain.handle('studio:refreshLocalCandidates', (_, params) => ctrl.refreshLocalCandidates(params));
-  ipcMain.handle('studio:applyCandidate', (_, cid) => ctrl.applyCandidate(cid));
-  ipcMain.handle('studio:appendClipsToTimeline', (_, clips, label) =>
+  safeIpc.handle('studio:addSources', (_, paths) => ctrl.addSources(paths));
+  safeIpc.handle('studio:resolveImportConflicts', (_, session) => ctrl.resolveImportConflicts(session));
+  safeIpc.handle('studio:cancelImportConflicts', () => ctrl.cancelImportConflicts());
+  safeIpc.handle('studio:updateSource', (_, sid, patch, inv) => ctrl.updateSource(sid, patch, inv));
+  safeIpc.handle('studio:relocateSource', (_, sid) => ctrl.relocateSource(sid));
+  safeIpc.handle('studio:removeSource', (_, sid) => ctrl.removeSource(sid));
+  safeIpc.handle('studio:removeSources', (_, sids) => ctrl.removeSources(sids));
+  safeIpc.handle('studio:redetectEpisodes', () => ctrl.redetectEpisodes());
+  safeIpc.handle('studio:updateProject', (_, patch) => ctrl.updateProject(patch));
+  safeIpc.handle('studio:refreshLocalCandidates', (_, params) => ctrl.refreshLocalCandidates(params));
+  safeIpc.handle('studio:applyCandidate', (_, cid) => ctrl.applyCandidate(cid));
+  safeIpc.handle('studio:appendClipsToTimeline', (_, clips, label) =>
     ctrl.appendClipsToTimeline(clips, label)
   );
-  ipcMain.handle('studio:replaceTimelineClip', (_, tid, clip) => ctrl.replaceTimelineClip(tid, clip));
-  ipcMain.handle('studio:setTimelineClips', (_, clips, label) => ctrl.setTimelineClips(clips, label));
-  ipcMain.handle('studio:recordReorderSnapshot', (_, prev) => ctrl.recordReorderSnapshot(prev));
-  ipcMain.handle('studio:saveTimelineVersion', () => ctrl.saveTimelineVersion());
-  ipcMain.handle('studio:restoreTimelineVersion', (_, vid) => ctrl.restoreTimelineVersion(vid));
-  ipcMain.handle('studio:undoTimeline', () => ctrl.undoTimeline());
-  ipcMain.handle('studio:redoTimeline', () => ctrl.redoTimeline());
+  safeIpc.handle('studio:replaceTimelineClip', (_, tid, clip) => ctrl.replaceTimelineClip(tid, clip));
+  safeIpc.handle('studio:setTimelineClips', (_, clips, label) => ctrl.setTimelineClips(clips, label));
+  safeIpc.handle('studio:recordReorderSnapshot', (_, prev) => ctrl.recordReorderSnapshot(prev));
+  safeIpc.handle('studio:saveTimelineVersion', () => ctrl.saveTimelineVersion());
+  safeIpc.handle('studio:restoreTimelineVersion', (_, vid) => ctrl.restoreTimelineVersion(vid));
+  safeIpc.handle('studio:undoTimeline', () => ctrl.undoTimeline());
+  safeIpc.handle('studio:redoTimeline', () => ctrl.redoTimeline());
 
-  ipcMain.handle('studio:estimateAnalysis', (_, ids, inc, keep) =>
-    ctrl.estimateAnalysis(ids, inc, keep)
+  safeIpc.handle('studio:estimateAnalysis', (_, ids, inc, keep, options) =>
+    ctrl.estimateAnalysis(ids, inc, keep, options)
   );
-  ipcMain.handle('studio:enqueueAnalyze', (_, params) => ctrl.enqueueAnalyze(params));
-  ipcMain.handle('studio:reanalyzeSingle', (_, sid, keep) => ctrl.reanalyzeSingle(sid, keep));
-  ipcMain.handle('studio:translateEpisode', (_, sid, code, label) =>
+  safeIpc.handle('studio:saveAnalysisPromptPreset', (_, preset) =>
+    ctrl.saveAnalysisPromptPreset(preset)
+  );
+  safeIpc.handle('studio:deleteAnalysisPromptPreset', (_, presetID) =>
+    ctrl.deleteAnalysisPromptPreset(presetID)
+  );
+  safeIpc.handle('studio:polishAnalysisFocusPrompt', (_, params) =>
+    ctrl.polishAnalysisFocusPrompt(params)
+  );
+  safeIpc.handle('studio:enqueueAnalyze', (_, params) => ctrl.enqueueAnalyze(params));
+  safeIpc.handle('studio:reanalyzeSingle', (_, sid, keep) => ctrl.reanalyzeSingle(sid, keep));
+  safeIpc.handle('studio:translateEpisode', (_, sid, code, label) =>
     ctrl.translateEpisode(sid, code, label)
   );
-  ipcMain.handle('studio:translateAllTranscribed', (_, code, label) =>
+  safeIpc.handle('studio:translateAllTranscribed', (_, code, label) =>
     ctrl.translateAllTranscribed(code, label)
   );
-  ipcMain.handle('studio:requestAIMontageDirection', (_, ids) =>
+  safeIpc.handle('studio:requestAIMontageDirection', (_, ids) =>
     ctrl.requestAIMontageDirection(ids)
   );
-  ipcMain.handle('studio:cancelJob', (_, jid) => ctrl.cancelJob(jid));
-  ipcMain.handle('studio:exportSingle', (_, dest) => ctrl.exportSingle(dest));
-  ipcMain.handle('studio:enqueueBatchExport', (_, cids, res, opts) =>
+  safeIpc.handle('studio:cancelJob', (_, jid) => ctrl.cancelJob(jid));
+  safeIpc.handle('studio:exportSingle', (_, dest) => ctrl.exportSingle(dest));
+  safeIpc.handle('studio:enqueueBatchExport', (_, cids, res, opts) =>
     ctrl.enqueueBatchExport(cids, res, opts)
   );
-  ipcMain.handle('studio:sendMontageToEffects', () => ctrl.sendMontageToEffects());
-  ipcMain.handle('studio:sendExportRecordToEffects', (_, rec, pid) =>
+  safeIpc.handle('studio:sendMontageToEffects', () => ctrl.sendMontageToEffects());
+  safeIpc.handle('studio:sendExportRecordToEffects', (_, rec, pid) =>
     ctrl.sendExportRecordToEffects(rec, pid)
   );
+  safeIpc.handle('studio:sendExportRecordsToEffects', (_, recs, pid) =>
+    ctrl.sendExportRecordsToEffects(recs, pid)
+  );
+  safeIpc.handle('studio:sendExportRecordsToStitch', (_, recs, pid, slotID) =>
+    ctrl.sendExportRecordsToStitch(recs, pid, slotID)
+  );
 
-  ipcMain.handle('studio:applyStitchTemplate', (_, tpl, preserve) =>
+  safeIpc.handle('studio:applyStitchTemplate', (_, tpl, preserve) =>
     ctrl.applyStitchTemplate(tpl, preserve)
   );
-  ipcMain.handle('studio:saveCustomStitchTemplate', (_, params) =>
+  safeIpc.handle('studio:saveCustomStitchTemplate', (_, params) =>
     ctrl.saveCustomStitchTemplate(params)
   );
-  ipcMain.handle('studio:applyCustomStitchTemplate', (_, tid, preserve) =>
+  safeIpc.handle('studio:applyCustomStitchTemplate', (_, tid, preserve) =>
     ctrl.applyCustomStitchTemplate(tid, preserve)
   );
-  ipcMain.handle('studio:duplicateCustomStitchTemplate', (_, tid) =>
+  safeIpc.handle('studio:duplicateCustomStitchTemplate', (_, tid) =>
     ctrl.duplicateCustomStitchTemplate(tid)
   );
-  ipcMain.handle('studio:deleteCustomStitchTemplate', (_, tid) =>
+  safeIpc.handle('studio:deleteCustomStitchTemplate', (_, tid) =>
     ctrl.deleteCustomStitchTemplate(tid)
   );
-  ipcMain.handle('studio:addStitchSlot', (_, name, req, cat) =>
+  safeIpc.handle('studio:addStitchSlot', (_, name, req, cat) =>
     ctrl.addStitchSlot(name, req, cat)
   );
-  ipcMain.handle('studio:renameStitchSlot', (_, sid, name) => ctrl.renameStitchSlot(sid, name));
-  ipcMain.handle('studio:updateStitchSlotMeta', (_, sid, patch) =>
+  safeIpc.handle('studio:renameStitchSlot', (_, sid, name) => ctrl.renameStitchSlot(sid, name));
+  safeIpc.handle('studio:updateStitchSlotMeta', (_, sid, patch) =>
     ctrl.updateStitchSlotMeta(sid, patch)
   );
-  ipcMain.handle('studio:clearStitchSlotItems', (_, sid) => ctrl.clearStitchSlotItems(sid));
-  ipcMain.handle('studio:moveStitchSlot', (_, sid, delta) => ctrl.moveStitchSlot(sid, delta));
-  ipcMain.handle('studio:removeStitchSlot', (_, sid) => ctrl.removeStitchSlot(sid));
-  ipcMain.handle('studio:importPathsToStitchSlot', (_, paths, sid) =>
+  safeIpc.handle('studio:clearStitchSlotItems', (_, sid) => ctrl.clearStitchSlotItems(sid));
+  safeIpc.handle('studio:moveStitchSlot', (_, sid, delta) => ctrl.moveStitchSlot(sid, delta));
+  safeIpc.handle('studio:removeStitchSlot', (_, sid) => ctrl.removeStitchSlot(sid));
+  safeIpc.handle('studio:importPathsToStitchSlot', (_, paths, sid) =>
     ctrl.importPathsToStitchSlot(paths, sid)
   );
-  ipcMain.handle('studio:importMediaFilesToStitchSlot', (_, files, sid) =>
+  safeIpc.handle('studio:importMediaFilesToStitchSlot', (_, files, sid) =>
     ctrl.importMediaFilesToStitchSlot(files, sid)
   );
-  ipcMain.handle('studio:importExportsToStitchSlot', (_, recs, sid) =>
+  safeIpc.handle('studio:importExportsToStitchSlot', (_, recs, sid) =>
     ctrl.importExportsToStitchSlot(recs, sid)
   );
-  ipcMain.handle('studio:addMontageCandidatesToStitchSlot', (_, cands, sid) =>
+  safeIpc.handle('studio:addMontageCandidatesToStitchSlot', (_, cands, sid) =>
     ctrl.addMontageCandidatesToStitchSlot(cands, sid)
   );
-  ipcMain.handle('studio:toggleStitchItemEnabled', (_, sid, iid) =>
+  safeIpc.handle('studio:toggleStitchItemEnabled', (_, sid, iid) =>
     ctrl.toggleStitchItemEnabled(sid, iid)
   );
-  ipcMain.handle('studio:toggleStitchItemMuted', (_, sid, iid) =>
+  safeIpc.handle('studio:toggleStitchItemMuted', (_, sid, iid) =>
     ctrl.toggleStitchItemMuted(sid, iid)
   );
-  ipcMain.handle('studio:updateStitchItemTrim', (_, sid, iid, s, e) =>
+  safeIpc.handle('studio:updateStitchItemTrim', (_, sid, iid, s, e) =>
     ctrl.updateStitchItemTrim(sid, iid, s, e)
   );
-  ipcMain.handle('studio:removeStitchItem', (_, sid, iid) => ctrl.removeStitchItem(sid, iid));
-  ipcMain.handle('studio:updateStitchSettings', (_, patch, reg) =>
+  safeIpc.handle('studio:removeStitchItem', (_, sid, iid) => ctrl.removeStitchItem(sid, iid));
+  safeIpc.handle('studio:updateStitchSettings', (_, patch, reg) =>
     ctrl.updateStitchSettings(patch, reg)
   );
-  ipcMain.handle('studio:regenerateStitchCombinations', () =>
+  safeIpc.handle('studio:regenerateStitchCombinations', () =>
     ctrl.regenerateStitchCombinations()
   );
-  ipcMain.handle('studio:toggleStitchComboSelected', (_, cid) =>
+  safeIpc.handle('studio:toggleStitchComboSelected', (_, cid) =>
     ctrl.toggleStitchComboSelected(cid)
   );
-  ipcMain.handle('studio:selectAllStitchCombos', (_, sel) => ctrl.selectAllStitchCombos(sel));
-  ipcMain.handle('studio:removeStitchCombo', (_, cid) => ctrl.removeStitchCombo(cid));
-  ipcMain.handle('studio:saveStitchItemToPool', (_, sid, iid, name, cat, note) =>
+  safeIpc.handle('studio:selectAllStitchCombos', (_, sel) => ctrl.selectAllStitchCombos(sel));
+  safeIpc.handle('studio:removeStitchCombo', (_, cid) => ctrl.removeStitchCombo(cid));
+  safeIpc.handle('studio:saveStitchItemToPool', (_, sid, iid, name, cat, note) =>
     ctrl.saveStitchItemToPool(sid, iid, name, cat, note)
   );
-  ipcMain.handle('studio:importPathsToSharedPool', (_, paths, cat, note) =>
+  safeIpc.handle('studio:importPathsToSharedPool', (_, paths, cat, note) =>
     ctrl.importPathsToSharedPool(paths, cat, note)
   );
-  ipcMain.handle('studio:insertSharedPoolItemToSlot', (_, pid, sid) =>
+  safeIpc.handle('studio:insertSharedPoolItemToSlot', (_, pid, sid) =>
     ctrl.insertSharedPoolItemToSlot(pid, sid)
   );
-  ipcMain.handle('studio:removeSharedPoolItem', (_, pid) => ctrl.removeSharedPoolItem(pid));
-  ipcMain.handle('studio:enqueueStitchBatchExport', (_, dir, batchName) =>
+  safeIpc.handle('studio:insertSharedPoolItemsToSlot', (_, pids, sid) =>
+    ctrl.insertSharedPoolItemsToSlot(pids, sid)
+  );
+  safeIpc.handle('studio:removeSharedPoolItem', (_, pid) => ctrl.removeSharedPoolItem(pid));
+  safeIpc.handle('studio:enqueueStitchBatchExport', (_, dir, batchName) =>
     ctrl.enqueueStitchBatchExport(dir, batchName)
   );
-  ipcMain.handle('studio:undoStitch', () => ctrl.undoStitch());
-  ipcMain.handle('studio:redoStitch', () => ctrl.redoStitch());
+  safeIpc.handle('studio:undoStitch', () => ctrl.undoStitch());
+  safeIpc.handle('studio:redoStitch', () => ctrl.redoStitch());
 
-  ipcMain.handle('studio:setEffectsMode', (_, mode) => ctrl.setEffectsMode(mode));
-  ipcMain.handle('studio:importPathsToEffects', (_, paths) => ctrl.importPathsToEffects(paths));
-  ipcMain.handle('studio:importExportsToEffects', (_, recs, sw) =>
+  safeIpc.handle('studio:setEffectsMode', (_, mode) => ctrl.setEffectsMode(mode));
+  safeIpc.handle('studio:importPathsToEffects', (_, paths) => ctrl.importPathsToEffects(paths));
+  safeIpc.handle('studio:importExportsToEffects', (_, recs, sw) =>
     ctrl.importExportsToEffects(recs, sw)
   );
-  ipcMain.handle('studio:selectEffectsItem', (_, iid) => ctrl.selectEffectsItem(iid));
-  ipcMain.handle('studio:toggleEffectsBatchSelection', (_, iid) =>
+  safeIpc.handle('studio:selectEffectsItem', (_, iid) => ctrl.selectEffectsItem(iid));
+  safeIpc.handle('studio:toggleEffectsBatchSelection', (_, iid) =>
     ctrl.toggleEffectsBatchSelection(iid)
   );
-  ipcMain.handle('studio:setAllEffectsBatchSelection', (_, sel) =>
+  safeIpc.handle('studio:setAllEffectsBatchSelection', (_, sel) =>
     ctrl.setAllEffectsBatchSelection(sel)
   );
-  ipcMain.handle('studio:removeEffectsItem', (_, iid) => ctrl.removeEffectsItem(iid));
-  ipcMain.handle('studio:importPathsToEffectsOverlay', (_, paths) =>
+  safeIpc.handle('studio:removeEffectsItem', (_, iid) => ctrl.removeEffectsItem(iid));
+  safeIpc.handle('studio:importPathsToEffectsOverlay', (_, paths) =>
     ctrl.importPathsToEffectsOverlay(paths)
   );
-  ipcMain.handle('studio:importMediaFilesToEffectsOverlay', (_, files, sw) =>
+  safeIpc.handle('studio:importMediaFilesToEffectsOverlay', (_, files, sw) =>
     ctrl.importMediaFilesToEffectsOverlay(files, sw)
   );
-  ipcMain.handle('studio:selectEffectsOverlayItem', (_, oid) =>
+  safeIpc.handle('studio:selectEffectsOverlayItem', (_, oid) =>
     ctrl.selectEffectsOverlayItem(oid)
   );
-  ipcMain.handle('studio:toggleEffectsOverlayBatchSelection', (_, oid) =>
+  safeIpc.handle('studio:toggleEffectsOverlayBatchSelection', (_, oid) =>
     ctrl.toggleEffectsOverlayBatchSelection(oid)
   );
-  ipcMain.handle('studio:setAllEffectsOverlayBatchSelection', (_, sel) =>
+  safeIpc.handle('studio:setAllEffectsOverlayBatchSelection', (_, sel) =>
     ctrl.setAllEffectsOverlayBatchSelection(sel)
   );
-  ipcMain.handle('studio:removeEffectsOverlayItem', (_, oid) =>
+  safeIpc.handle('studio:removeEffectsOverlayItem', (_, oid) =>
     ctrl.removeEffectsOverlayItem(oid)
   );
-  ipcMain.handle('studio:updateSelectedOverlayTrim', (_, s, e) =>
+  safeIpc.handle('studio:updateSelectedOverlayTrim', (_, s, e) =>
     ctrl.updateSelectedOverlayTrim(s, e)
   );
-  ipcMain.handle('studio:updateEffectsOverlaySettings', (_, patch) =>
+  safeIpc.handle('studio:updateEffectsOverlaySettings', (_, patch) =>
     ctrl.updateEffectsOverlaySettings(patch)
   );
-  ipcMain.handle('studio:resetEffectsOverlayTransform', () =>
+  safeIpc.handle('studio:resetEffectsOverlayTransform', () =>
     ctrl.resetEffectsOverlayTransform()
   );
-  ipcMain.handle('studio:updateEffectsConfig', (_, cfg) => ctrl.updateEffectsConfig(cfg));
-  ipcMain.handle('studio:selectEffectsRegion', (_, preset) => ctrl.selectEffectsRegion(preset));
-  ipcMain.handle('studio:setEffectsCustomIconFromPath', (_, fp) =>
+  safeIpc.handle('studio:updateEffectsConfig', (_, cfg) => ctrl.updateEffectsConfig(cfg));
+  safeIpc.handle('studio:selectEffectsRegion', (_, preset) => ctrl.selectEffectsRegion(preset));
+  safeIpc.handle('studio:setEffectsCustomIconFromPath', (_, fp) =>
     ctrl.setEffectsCustomIconFromPath(fp)
   );
-  ipcMain.handle('studio:clearEffectsCustomIcon', () => ctrl.clearEffectsCustomIcon());
-  ipcMain.handle('studio:setEffectsCustomSFXFromPath', (_, slot, fp) =>
+  safeIpc.handle('studio:clearEffectsCustomIcon', () => ctrl.clearEffectsCustomIcon());
+  safeIpc.handle('studio:setEffectsCustomSFXFromPath', (_, slot, fp) =>
     ctrl.setEffectsCustomSFXFromPath(slot, fp)
   );
-  ipcMain.handle('studio:resetEffectsCustomSFX', (_, slot) => ctrl.resetEffectsCustomSFX(slot));
-  ipcMain.handle('studio:regenerateEffectsEvents', () => ctrl.regenerateEffectsEvents());
-  ipcMain.handle('studio:insertEffectsEventAtTime', (_, kind, ts) =>
+  safeIpc.handle('studio:resetEffectsCustomSFX', (_, slot) => ctrl.resetEffectsCustomSFX(slot));
+  safeIpc.handle('studio:regenerateEffectsEvents', () => ctrl.regenerateEffectsEvents());
+  safeIpc.handle('studio:insertEffectsEventAtTime', (_, kind, ts) =>
     ctrl.insertEffectsEventAtTime(kind, ts)
   );
-  ipcMain.handle('studio:toggleEffectsEventEnabled', (_, eid) =>
+  safeIpc.handle('studio:toggleEffectsEventEnabled', (_, eid) =>
     ctrl.toggleEffectsEventEnabled(eid)
   );
-  ipcMain.handle('studio:nudgeEffectsEvent', (_, eid, d) => ctrl.nudgeEffectsEvent(eid, d));
-  ipcMain.handle('studio:updateEffectsEventAmount', (_, eid, amt) =>
+  safeIpc.handle('studio:nudgeEffectsEvent', (_, eid, d) => ctrl.nudgeEffectsEvent(eid, d));
+  safeIpc.handle('studio:updateEffectsEventAmount', (_, eid, amt) =>
     ctrl.updateEffectsEventAmount(eid, amt)
   );
-  ipcMain.handle('studio:deleteEffectsEvent', (_, eid) => ctrl.deleteEffectsEvent(eid));
-  ipcMain.handle('studio:saveEffectsUserPreset', (_, name) => ctrl.saveEffectsUserPreset(name));
-  ipcMain.handle('studio:applyEffectsUserPreset', (_, pid) => ctrl.applyEffectsUserPreset(pid));
-  ipcMain.handle('studio:deleteEffectsUserPreset', (_, pid) => ctrl.deleteEffectsUserPreset(pid));
+  safeIpc.handle('studio:deleteEffectsEvent', (_, eid) => ctrl.deleteEffectsEvent(eid));
+  safeIpc.handle('studio:saveEffectsUserPreset', (_, name) => ctrl.saveEffectsUserPreset(name));
+  safeIpc.handle('studio:applyEffectsUserPreset', (_, pid) => ctrl.applyEffectsUserPreset(pid));
+  safeIpc.handle('studio:deleteEffectsUserPreset', (_, pid) => ctrl.deleteEffectsUserPreset(pid));
 
-  ipcMain.handle('studio:addEffectsLayerFromMediaFile', (_, file, st, placement) =>
+  safeIpc.handle('studio:addEffectsLayerFromMediaFile', (_, file, st, placement) =>
     ctrl.addEffectsLayerFromMediaFile(file, st, placement)
   );
-  ipcMain.handle('studio:addEffectsLayerFromLocalPaths', (_, paths, st) =>
+  safeIpc.handle('studio:addEffectsLayerFromLocalPaths', (_, paths, st) =>
     ctrl.addEffectsLayerFromLocalPaths(paths, st)
   );
-  ipcMain.handle('studio:addEffectsBuiltinLayer', (_, kind, opts) =>
+  safeIpc.handle('studio:addEffectsBuiltinLayer', (_, kind, opts) =>
     ctrl.addEffectsBuiltinLayer(kind, opts)
   );
-  ipcMain.handle('studio:selectEffectsLayer', (_, lid) => ctrl.selectEffectsLayer(lid));
-  ipcMain.handle('studio:updateEffectsLayer', (_, lid, patch) =>
+  safeIpc.handle('studio:selectEffectsLayer', (_, lid) => ctrl.selectEffectsLayer(lid));
+  safeIpc.handle('studio:updateEffectsLayer', (_, lid, patch) =>
     ctrl.updateEffectsLayer(lid, patch)
   );
-  ipcMain.handle('studio:updateEffectsLayerForVideo', (_, iid, lid, patch) =>
+  safeIpc.handle('studio:updateEffectsLayerForVideo', (_, iid, lid, patch) =>
     ctrl.updateEffectsLayerForVideo(iid, lid, patch)
   );
-  ipcMain.handle('studio:resetEffectsVideoOverrides', (_, iid) =>
+  safeIpc.handle('studio:resetEffectsVideoOverrides', (_, iid) =>
     ctrl.resetEffectsVideoOverrides(iid)
   );
-  ipcMain.handle('studio:reorderEffectsLayerZ', (_, lid, dir) =>
+  safeIpc.handle('studio:reorderEffectsLayerZ', (_, lid, dir) =>
     ctrl.reorderEffectsLayerZ(lid, dir)
   );
-  ipcMain.handle('studio:pasteEffectsLayer', (_, sourceLayer, opts) =>
+  safeIpc.handle('studio:moveEffectsLayersToTrackSlot', (_, lids, insertIndex, opts) =>
+    ctrl.moveEffectsLayersToTrackSlot(lids, insertIndex, opts)
+  );
+  safeIpc.handle('studio:pasteEffectsLayer', (_, sourceLayer, opts) =>
     ctrl.pasteEffectsLayer(sourceLayer, opts)
   );
-  ipcMain.handle('studio:duplicateEffectsLayer', (_, lid, opts) =>
+  safeIpc.handle('studio:duplicateEffectsLayer', (_, lid, opts) =>
     ctrl.duplicateEffectsLayer(lid, opts)
   );
-  ipcMain.handle('studio:splitEffectsLayerAt', (_, lid, t) => ctrl.splitEffectsLayerAt(lid, t));
-  ipcMain.handle('studio:deleteEffectsLayer', (_, lid) => ctrl.deleteEffectsLayer(lid));
-  ipcMain.handle('studio:batchUpdateEffectsLayers', (_, updates, vid, label) =>
+  safeIpc.handle('studio:splitEffectsLayerAt', (_, lid, t) => ctrl.splitEffectsLayerAt(lid, t));
+  safeIpc.handle('studio:deleteEffectsLayer', (_, lid) => ctrl.deleteEffectsLayer(lid));
+  safeIpc.handle('studio:batchUpdateEffectsLayers', (_, updates, vid, label) =>
     ctrl.batchUpdateEffectsLayers(updates, vid, label)
   );
-  ipcMain.handle('studio:batchDeleteEffectsLayers', (_, lids) =>
+  safeIpc.handle('studio:batchDeleteEffectsLayers', (_, lids) =>
     ctrl.batchDeleteEffectsLayers(lids)
   );
-  ipcMain.handle('studio:updateEffectsTrack', (_, tid, patch) =>
+  safeIpc.handle('studio:updateEffectsTrack', (_, tid, patch) =>
     ctrl.updateEffectsTrack(tid, patch)
   );
-  ipcMain.handle('studio:deleteEffectsTrack', (_, tid) => ctrl.deleteEffectsTrack(tid));
-  ipcMain.handle('studio:detachEffectsLayerToNewTrack', (_, lid) =>
+  safeIpc.handle('studio:deleteEffectsTrack', (_, tid) => ctrl.deleteEffectsTrack(tid));
+  safeIpc.handle('studio:detachEffectsLayerToNewTrack', (_, lid) =>
     ctrl.detachEffectsLayerToNewTrack(lid)
   );
-  ipcMain.handle('studio:updateEffectsV2Settings', (_, patch) =>
+  safeIpc.handle('studio:updateEffectsV2Settings', (_, patch) =>
     ctrl.updateEffectsV2Settings(patch)
   );
-  ipcMain.handle('studio:splitEffectsVideoAt', (_, iid, t) =>
+  safeIpc.handle('studio:splitEffectsVideoAt', (_, iid, t) =>
     ctrl.splitEffectsVideoAt(iid, t)
   );
-  ipcMain.handle('studio:deleteEffectsVideoSegment', (_, iid, idx, rippleSync) =>
+  safeIpc.handle('studio:deleteEffectsVideoSegment', (_, iid, idx, rippleSync) =>
     ctrl.deleteEffectsVideoSegment(iid, idx, rippleSync)
   );
-  ipcMain.handle('studio:toggleEffectsVideoSegmentMute', (_, iid, idx) =>
+  safeIpc.handle('studio:toggleEffectsVideoSegmentMute', (_, iid, idx) =>
     ctrl.toggleEffectsVideoSegmentMute(iid, idx)
   );
-  ipcMain.handle('studio:trimEffectsVideoSegment', (_, iid, idx, s, e, rippleSync) =>
+  safeIpc.handle('studio:trimEffectsVideoSegment', (_, iid, idx, s, e, rippleSync) =>
     ctrl.trimEffectsVideoSegment(iid, idx, s, e, rippleSync)
   );
-  ipcMain.handle('studio:setEffectsVideoSegmentSpeed', (_, iid, idx, rate, rippleSync) =>
+  safeIpc.handle('studio:setEffectsVideoSegmentSpeed', (_, iid, idx, rate, rippleSync) =>
     ctrl.setEffectsVideoSegmentSpeed(iid, idx, rate, rippleSync)
   );
-  ipcMain.handle('studio:resetEffectsVideoCuts', (_, iid) => ctrl.resetEffectsVideoCuts(iid));
-  ipcMain.handle('studio:addEffectsMarker', (_, iid, opts) => ctrl.addEffectsMarker(iid, opts));
-  ipcMain.handle('studio:updateEffectsMarker', (_, iid, mid, patch) =>
+  safeIpc.handle('studio:resetEffectsVideoCuts', (_, iid) => ctrl.resetEffectsVideoCuts(iid));
+  safeIpc.handle('studio:addEffectsMarker', (_, iid, opts) => ctrl.addEffectsMarker(iid, opts));
+  safeIpc.handle('studio:updateEffectsMarker', (_, iid, mid, patch) =>
     ctrl.updateEffectsMarker(iid, mid, patch)
   );
-  ipcMain.handle('studio:deleteEffectsMarker', (_, iid, mid) =>
+  safeIpc.handle('studio:deleteEffectsMarker', (_, iid, mid) =>
     ctrl.deleteEffectsMarker(iid, mid)
   );
-  ipcMain.handle('studio:updateEffectsSubtitleConfig', (_, patch) =>
+  safeIpc.handle('studio:updateEffectsSubtitleConfig', (_, patch) =>
     ctrl.updateEffectsSubtitleConfig(patch)
   );
-  ipcMain.handle('studio:setEffectsSubtitleWorkMode', (_, iid, mode, apply) =>
+  safeIpc.handle('studio:setEffectsSubtitleWorkMode', (_, iid, mode, apply) =>
     ctrl.setEffectsSubtitleWorkMode(iid, mode, apply)
   );
-  ipcMain.handle('studio:addEffectsSubtitleCue', (_, iid, opts) =>
+  safeIpc.handle('studio:addEffectsSubtitleCue', (_, iid, opts) =>
     ctrl.addEffectsSubtitleCue(iid, opts)
   );
-  ipcMain.handle('studio:updateEffectsSubtitleCue', (_, iid, cid, patch) =>
+  safeIpc.handle('studio:updateEffectsSubtitleCue', (_, iid, cid, patch) =>
     ctrl.updateEffectsSubtitleCue(iid, cid, patch)
   );
-  ipcMain.handle('studio:deleteEffectsSubtitleCue', (_, iid, cid) =>
+  safeIpc.handle('studio:deleteEffectsSubtitleCue', (_, iid, cid) =>
     ctrl.deleteEffectsSubtitleCue(iid, cid)
   );
-  ipcMain.handle('studio:splitEffectsSubtitleCueAt', (_, iid, cid, t) =>
+  safeIpc.handle('studio:splitEffectsSubtitleCueAt', (_, iid, cid, t) =>
     ctrl.splitEffectsSubtitleCueAt(iid, cid, t)
   );
-  ipcMain.handle('studio:clearEffectsSubtitleCues', (_, iid) =>
+  safeIpc.handle('studio:clearEffectsSubtitleCues', (_, iid) =>
     ctrl.clearEffectsSubtitleCues(iid)
   );
-  ipcMain.handle('studio:importSRTToEffectsVideo', (_, iid, srtPath, mode) =>
+  safeIpc.handle('studio:importSRTToEffectsVideo', (_, iid, srtPath, mode) =>
     ctrl.importSRTToEffectsVideo(iid, srtPath, mode)
   );
-  ipcMain.handle('studio:exportEffectsVideoSRT', (_, iid, dest, dm, onlyEn) =>
+  safeIpc.handle('studio:exportEffectsVideoSRT', (_, iid, dest, dm, onlyEn) =>
     ctrl.exportEffectsVideoSRT(iid, dest, dm, onlyEn)
   );
-  ipcMain.handle('studio:enqueueTranscribeEffectsSubtitles', (_, iid, mode) =>
+  safeIpc.handle('studio:enqueueTranscribeEffectsSubtitles', (_, iid, mode) =>
     ctrl.enqueueTranscribeEffectsSubtitles(iid, mode)
   );
-  ipcMain.handle('studio:setEffectsPoolAssetTags', (_, key, tags) =>
+  safeIpc.handle('studio:setEffectsPoolAssetTags', (_, key, tags) =>
     ctrl.setEffectsPoolAssetTags(key, tags)
   );
-  ipcMain.handle('studio:batchUpdateEffectsAssetTags', (_, params) =>
+  safeIpc.handle('studio:batchUpdateEffectsAssetTags', (_, params) =>
     ctrl.batchUpdateEffectsAssetTags(params)
   );
-  ipcMain.handle('studio:createEffectsTag', (_, params) => ctrl.createEffectsTag(params));
-  ipcMain.handle('studio:updateEffectsTag', (_, tagId, patch) =>
+  safeIpc.handle('studio:createEffectsTag', (_, params) => ctrl.createEffectsTag(params));
+  safeIpc.handle('studio:updateEffectsTag', (_, tagId, patch) =>
     ctrl.updateEffectsTag(tagId, patch)
   );
-  ipcMain.handle('studio:deleteEffectsTag', (_, tagId) => ctrl.deleteEffectsTag(tagId));
-  ipcMain.handle('studio:resetBuiltinEffectsTags', () => ctrl.resetBuiltinEffectsTags());
-  ipcMain.handle('studio:toggleEffectsPoolAssetVerified', (_, key) =>
+  safeIpc.handle('studio:deleteEffectsTag', (_, tagId) => ctrl.deleteEffectsTag(tagId));
+  safeIpc.handle('studio:resetBuiltinEffectsTags', () => ctrl.resetBuiltinEffectsTags());
+  safeIpc.handle('studio:toggleEffectsPoolAssetVerified', (_, key) =>
     ctrl.toggleEffectsPoolAssetVerified(key)
   );
-  ipcMain.handle('studio:updateEffectsTagDefaultPreset', (_, tag, preset) =>
+  safeIpc.handle('studio:updateEffectsPoolAssetMeta', (_, key, patch) =>
+    ctrl.updateEffectsPoolAssetMeta(key, patch)
+  );
+  safeIpc.handle('studio:updateEffectsTagDefaultPreset', (_, tag, preset) =>
     ctrl.updateEffectsTagDefaultPreset(tag, preset)
   );
-  ipcMain.handle('studio:saveEffectsMultiLayerTemplate', (_, name) =>
+  safeIpc.handle('studio:saveEffectsMultiLayerTemplate', (_, name) =>
     ctrl.saveEffectsMultiLayerTemplate(name)
   );
-  ipcMain.handle('studio:applyEffectsMultiLayerTemplate', (_, tid) =>
+  safeIpc.handle('studio:applyEffectsMultiLayerTemplate', (_, tid) =>
     ctrl.applyEffectsMultiLayerTemplate(tid)
   );
-  ipcMain.handle('studio:deleteEffectsMultiLayerTemplate', (_, tid) =>
+  safeIpc.handle('studio:deleteEffectsMultiLayerTemplate', (_, tid) =>
     ctrl.deleteEffectsMultiLayerTemplate(tid)
   );
-  ipcMain.handle('studio:exportTemplateBundle', (_, opts) => ctrl.exportTemplateBundle(opts));
-  ipcMain.handle('studio:inspectTemplateBundle', (_, zipPath) =>
+  safeIpc.handle('studio:exportTemplateBundle', (_, opts) => ctrl.exportTemplateBundle(opts));
+  safeIpc.handle('studio:inspectTemplateBundle', (_, zipPath) =>
     ctrl.inspectTemplateBundle(zipPath)
   );
-  ipcMain.handle('studio:importTemplateBundle', (_, opts) => ctrl.importTemplateBundle(opts));
-  ipcMain.handle('studio:refreshEffectsFonts', () => ctrl.refreshEffectsFonts());
-  ipcMain.handle('studio:importEffectsFonts', (_, paths) => ctrl.importEffectsFonts(paths));
-  ipcMain.handle('studio:renameEffectsFont', (_, fontId, newName) =>
+  safeIpc.handle('studio:importTemplateBundle', (_, opts) => ctrl.importTemplateBundle(opts));
+  safeIpc.handle('studio:refreshEffectsFonts', () => ctrl.refreshEffectsFonts());
+  safeIpc.handle('studio:importEffectsFonts', (_, paths) => ctrl.importEffectsFonts(paths));
+  safeIpc.handle('studio:renameEffectsFont', (_, fontId, newName) =>
     ctrl.renameEffectsFont(fontId, newName)
   );
-  ipcMain.handle('studio:trashEffectsFont', (_, fontId) => ctrl.trashEffectsFont(fontId));
-  ipcMain.handle('studio:openEffectsFontsFolder', () => ctrl.openEffectsFontsFolder());
-  ipcMain.handle('studio:saveEffectsTextStylePreset', (_, name, style) =>
+  safeIpc.handle('studio:trashEffectsFont', (_, fontId) => ctrl.trashEffectsFont(fontId));
+  safeIpc.handle('studio:openEffectsFontsFolder', () => ctrl.openEffectsFontsFolder());
+  safeIpc.handle('studio:saveEffectsTextStylePreset', (_, name, style) =>
     ctrl.saveEffectsTextStylePreset(name, style)
   );
-  ipcMain.handle('studio:deleteEffectsTextStylePreset', (_, presetID) =>
+  safeIpc.handle('studio:deleteEffectsTextStylePreset', (_, presetID) =>
     ctrl.deleteEffectsTextStylePreset(presetID)
   );
-  ipcMain.handle('studio:importStitchComboToEffects', (_, cid) =>
+  safeIpc.handle('studio:importStitchComboToEffects', (_, cid) =>
     ctrl.importStitchComboToEffects(cid)
   );
-  ipcMain.handle('studio:exportEffectsV2Single', (_, opts) =>
+  safeIpc.handle('studio:exportEffectsV2Single', (_, opts) =>
     ctrl.exportEffectsV2Single(opts)
   );
-  ipcMain.handle('studio:enqueueEffectsV2Batch', (_, opts) =>
+  safeIpc.handle('studio:enqueueEffectsV2Batch', (_, opts) =>
     ctrl.enqueueEffectsV2Batch(opts)
   );
-  ipcMain.handle('studio:undoEffects', () => ctrl.undoEffects());
-  ipcMain.handle('studio:redoEffects', () => ctrl.redoEffects());
+  safeIpc.handle('studio:undoEffects', () => ctrl.undoEffects());
+  safeIpc.handle('studio:redoEffects', () => ctrl.redoEffects());
 
-  ipcMain.handle('studio:refreshMediaLibrary', (_, ens) => ctrl.refreshMediaLibrary(ens));
-  ipcMain.handle('studio:initializeMediaLibraryRoot', () => ctrl.initializeMediaLibraryRoot());
-  ipcMain.handle('studio:setMediaImportOperation', (_, op) => ctrl.setMediaImportOperation(op));
-  ipcMain.handle('studio:createMediaCategory', (_, sec, name, parent) =>
+  safeIpc.handle('studio:refreshMediaLibrary', (_, ens) => ctrl.refreshMediaLibrary(ens));
+  safeIpc.handle('studio:initializeMediaLibraryRoot', () => ctrl.initializeMediaLibraryRoot());
+  safeIpc.handle('studio:setMediaImportOperation', (_, op) => ctrl.setMediaImportOperation(op));
+  safeIpc.handle('studio:createMediaCategory', (_, sec, name, parent) =>
     ctrl.createMediaCategory(sec, name, parent)
   );
-  ipcMain.handle('studio:renameMediaCategory', (_, sec, rel, name) =>
+  safeIpc.handle('studio:renameMediaCategory', (_, sec, rel, name) =>
     ctrl.renameMediaCategory(sec, rel, name)
   );
-  ipcMain.handle('studio:trashMediaCategory', (_, sec, rel) => ctrl.trashMediaCategory(sec, rel));
-  ipcMain.handle('studio:ingestPathsToMediaLibrary', (_, paths, sec, target) =>
+  safeIpc.handle('studio:trashMediaCategory', (_, sec, rel) => ctrl.trashMediaCategory(sec, rel));
+  safeIpc.handle('studio:ingestPathsToMediaLibrary', (_, paths, sec, target) =>
     ctrl.ingestPathsToMediaLibrary(paths, sec, target)
   );
-  ipcMain.handle('studio:moveMediaLibraryFiles', (_, fps, sec, target) =>
+  safeIpc.handle('studio:moveMediaLibraryFiles', (_, fps, sec, target) =>
     ctrl.moveMediaLibraryFiles(fps, sec, target)
   );
-  ipcMain.handle('studio:renameMediaLibraryFile', (_, fp, name) =>
+  safeIpc.handle('studio:renameMediaLibraryFile', (_, fp, name) =>
     ctrl.renameMediaLibraryFile(fp, name)
   );
-  ipcMain.handle('studio:trashMediaLibraryFiles', (_, fps) => ctrl.trashMediaLibraryFiles(fps));
-  ipcMain.handle('studio:createProjectFromMediaLibrary', (_, name, fps) =>
+  safeIpc.handle('studio:trashMediaLibraryFiles', (_, fps) => ctrl.trashMediaLibraryFiles(fps));
+  safeIpc.handle('studio:createProjectFromMediaLibrary', (_, name, fps) =>
     ctrl.createProjectFromMediaLibrary(name, fps)
   );
 
-  ipcMain.handle('studio:updateDisplaySettings', (_, next) => ctrl.updateDisplaySettings(next));
-  ipcMain.handle('studio:toggleQuickAppearance', () => ctrl.toggleQuickAppearance());
-  ipcMain.handle('studio:selectMediaLibraryFolder', () => ctrl.selectMediaLibraryFolder());
-  ipcMain.handle('studio:selectExportFolder', () => ctrl.selectExportFolder());
-  ipcMain.handle('studio:getStorageCacheSummary', () => ctrl.getStorageCacheSummary());
-  ipcMain.handle('studio:clearStorageCache', (_, categories) =>
+  safeIpc.handle('studio:updateDisplaySettings', (_, next) => ctrl.updateDisplaySettings(next));
+  safeIpc.handle('studio:toggleQuickAppearance', () => ctrl.toggleQuickAppearance());
+  safeIpc.handle('studio:selectMediaLibraryFolder', () => ctrl.selectMediaLibraryFolder());
+  safeIpc.handle('studio:selectExportFolder', () => ctrl.selectExportFolder());
+  safeIpc.handle('studio:getStorageCacheSummary', () => ctrl.getStorageCacheSummary());
+  safeIpc.handle('studio:clearStorageCache', (_, categories) =>
     ctrl.clearStorageCache(categories)
   );
-  ipcMain.handle('studio:getSecretsAvailability', () => ctrl.secrets.getAvailability());
-  ipcMain.handle('studio:saveAPISettings', (_, params) => ctrl.saveAPISettings(params));
-  ipcMain.handle('studio:clearMagpieKey', () => ctrl.clearMagpieKey());
-  ipcMain.handle('studio:fetchOpenAIModels', (_, base, key) => ctrl.fetchOpenAIModels(base, key));
-  ipcMain.handle('studio:fetchMagpieModels', (_, base, mode, key) =>
+  safeIpc.handle('studio:getSecretsAvailability', () => ctrl.secrets.getAvailability());
+  safeIpc.handle('studio:saveAPISettings', (_, params) => ctrl.saveAPISettings(params));
+  safeIpc.handle('studio:clearMagpieKey', () => ctrl.clearMagpieKey());
+  safeIpc.handle('studio:fetchOpenAIModels', (_, base, key) => ctrl.fetchOpenAIModels(base, key));
+  safeIpc.handle('studio:fetchMagpieModels', (_, base, mode, key) =>
     ctrl.fetchMagpieModels(base, mode, key)
   );
-  ipcMain.handle('studio:testConnections', (_, params) => ctrl.runConnectionTests(params));
-  ipcMain.handle('studio:startWhisperDownload', (_, m) => ctrl.startWhisperDownload(m));
-  ipcMain.handle('studio:cancelWhisperDownload', () => ctrl.cancelWhisperDownload());
-  ipcMain.handle('studio:removeWhisperModel', (_, m) => ctrl.removeWhisperModel(m));
-  ipcMain.handle('studio:clearIssue', () => ctrl.clearIssue());
-  ipcMain.handle('studio:setStatusMessage', (_, msg) => ctrl.setStatusMessage(msg));
+  safeIpc.handle('studio:testConnections', (_, params) => ctrl.runConnectionTests(params));
+  safeIpc.handle('studio:startWhisperDownload', (_, m) => ctrl.startWhisperDownload(m));
+  safeIpc.handle('studio:cancelWhisperDownload', () => ctrl.cancelWhisperDownload());
+  safeIpc.handle('studio:removeWhisperModel', (_, m) => ctrl.removeWhisperModel(m));
+  safeIpc.handle('studio:clearIssue', () => ctrl.clearIssue());
+  safeIpc.handle('studio:setStatusMessage', (_, msg) => ctrl.setStatusMessage(msg));
+  safeIpc.handle('studio:openStorageFolder', () => ctrl.openStorageFolder());
+  safeIpc.handle('studio:resetCorruptLibrary', () => ctrl.resetCorruptLibrary());
 
-  ipcMain.on('effects:renderedLayerPNG', (_, requestId: string, pngBytes: Uint8Array | null) => {
-    const resolver = activeLayerPNGSessions.get(requestId);
-    if (resolver) resolver(pngBytes);
+  safeIpc.on('effects:renderedLayerPNG', (_, requestId: string, pngBytes: Uint8Array | null) => {
+    const session = activeLayerPNGSessions.get(requestId);
+    if (session) session.resolve(pngBytes);
   });
 
-  ipcMain.on('effects:renderedSubtitlePNG', (_, requestId: string, pngBytes: Uint8Array | null) => {
-    const resolver = activeSubtitlePNGSessions.get(requestId);
-    if (resolver) resolver(pngBytes);
+  safeIpc.on('effects:renderedSubtitlePNG', (_, requestId: string, pngBytes: Uint8Array | null) => {
+    const session = activeSubtitlePNGSessions.get(requestId);
+    if (session) session.resolve(pngBytes);
   });
 
-  ipcMain.on(
+  safeIpc.on('effects:renderHeartbeat', (_, requestId: string) => {
+    activeLayerPNGSessions.get(requestId)?.touchHeartbeat();
+    activeSubtitlePNGSessions.get(requestId)?.touchHeartbeat();
+  });
+
+  safeIpc.on('studio:execNativeEditCommand', (event, cmd: string) => {
+    if (cmd === 'undo') {
+      event.sender.undo();
+    } else if (cmd === 'redo') {
+      event.sender.redo();
+    }
+  });
+
+  safeIpc.on(
     'app:reportRendererError',
     (
       _,
@@ -972,6 +1533,25 @@ function registerIPC(ctrl: StudioController): void {
 
 const rendererCrashTimestamps: number[] = [];
 let lastFocusRefreshAt = 0;
+let activePowerSaveBlockerId: number | null = null;
+
+function syncPowerSaveBlocker(): void {
+  try {
+    const activeWork = studio?.getActiveBackgroundWorkCount() ?? 0;
+    if (activeWork > 0) {
+      if (activePowerSaveBlockerId === null || !powerSaveBlocker.isStarted(activePowerSaveBlockerId)) {
+        activePowerSaveBlockerId = powerSaveBlocker.start('prevent-app-suspension');
+      }
+    } else if (activePowerSaveBlockerId !== null) {
+      if (powerSaveBlocker.isStarted(activePowerSaveBlockerId)) {
+        powerSaveBlocker.stop(activePowerSaveBlockerId);
+      }
+      activePowerSaveBlockerId = null;
+    }
+  } catch {
+    // non-fatal powerSaveBlocker failure
+  }
+}
 
 function isAllowedRendererNavigation(targetUrl: string): boolean {
   try {
@@ -981,10 +1561,9 @@ function isAllowedRendererNavigation(targetUrl: string): boolean {
     }
     if (parsed.protocol === 'file:') {
       const expectedEntry = path.resolve(__dirname, '../renderer/index.html');
-      const targetPath = path.resolve(decodeURIComponent(parsed.pathname));
-      if (process.platform === 'win32') {
-        const cleaned = targetPath.replace(/^\\([a-zA-Z]:)/, '$1');
-        return cleaned.toLowerCase() === expectedEntry.toLowerCase();
+      const targetPath = path.resolve(fileURLToPath(parsed));
+      if (process.platform === 'win32' || process.platform === 'darwin') {
+        return targetPath.toLowerCase() === expectedEntry.toLowerCase();
       }
       return targetPath === expectedEntry;
     }
@@ -996,31 +1575,163 @@ function isAllowedRendererNavigation(targetUrl: string): boolean {
 
 function loadRendererEntry(win: BrowserWindow): void {
   if (win.isDestroyed()) return;
-  if (process.env.ELECTRON_RENDERER_URL) {
-    void win.loadURL(process.env.ELECTRON_RENDERER_URL);
+  if (DEV_RENDERER_URL) {
+    void win.loadURL(DEV_RENDERER_URL);
   } else {
     void win.loadFile(path.join(__dirname, '../renderer/index.html'));
   }
 }
 
+let windowBoundsSaveTimer: NodeJS.Timeout | null = null;
+let lastAppliedWindowBgColor = '';
+
+function resolveEffectiveDarkMode(): boolean {
+  const appearance = studio?.displaySettings.appearance ?? '黑夜模式';
+  if (appearance === '黑夜模式') return true;
+  if (appearance === '白天模式') return false;
+  return nativeTheme.shouldUseDarkColors;
+}
+
+function syncWindowThemeBackground(notifyRenderer = false): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const isDark = resolveEffectiveDarkMode();
+  const nextBg = isDark ? '#0E1218' : '#F0F4F9';
+  if (nextBg !== lastAppliedWindowBgColor) {
+    lastAppliedWindowBgColor = nextBg;
+    try {
+      mainWindow.setBackgroundColor(nextBg);
+    } catch {
+      // ignore unsupported window background update
+    }
+  }
+  if (notifyRenderer) {
+    try {
+      mainWindow.webContents.send('nativeTheme:updated', nativeTheme.shouldUseDarkColors);
+    } catch {
+      // ignore disposed webContents
+    }
+  }
+}
+
+function getDisplayWorkAreas(): DisplayWorkArea[] {
+  try {
+    const primary = screen.getPrimaryDisplay();
+    const all = screen.getAllDisplays();
+    const ordered = [primary, ...all.filter((d) => d.id !== primary.id)];
+    return ordered.map((d) => ({
+      x: d.workArea.x,
+      y: d.workArea.y,
+      width: d.workArea.width,
+      height: d.workArea.height
+    }));
+  } catch {
+    return [];
+  }
+}
+
+function persistMainWindowBounds(win: BrowserWindow): void {
+  if (win.isDestroyed()) return;
+  try {
+    const normal = win.getNormalBounds();
+    saveWindowState(
+      {
+        x: normal.x,
+        y: normal.y,
+        width: normal.width,
+        height: normal.height,
+        isMaximized: win.isMaximized(),
+        isFullScreen: win.isFullScreen()
+      },
+      studio?.storageRoot
+    );
+  } catch {
+    // non-fatal window bounds capture failure
+  }
+}
+
+function schedulePersistMainWindowBounds(win: BrowserWindow): void {
+  if (windowBoundsSaveTimer) clearTimeout(windowBoundsSaveTimer);
+  windowBoundsSaveTimer = setTimeout(() => {
+    windowBoundsSaveTimer = null;
+    persistMainWindowBounds(win);
+  }, 350);
+  windowBoundsSaveTimer.unref?.();
+}
+
+function ensureMainWindowOnVisibleDisplay(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized() || mainWindow.isFullScreen()) return;
+  try {
+    const current = mainWindow.getNormalBounds();
+    const normalized = normalizeRestoredWindowBounds(
+      {
+        x: current.x,
+        y: current.y,
+        width: current.width,
+        height: current.height
+      },
+      getDisplayWorkAreas()
+    );
+    if (
+      normalized.x !== undefined &&
+      normalized.y !== undefined &&
+      (normalized.x !== current.x ||
+        normalized.y !== current.y ||
+        normalized.width !== current.width ||
+        normalized.height !== current.height)
+    ) {
+      mainWindow.setBounds({
+        x: normalized.x,
+        y: normalized.y,
+        width: normalized.width,
+        height: normalized.height
+      });
+    }
+  } catch {
+    // ignore display reconfiguration race
+  }
+}
+
 function createWindow(): void {
   const appIconPath = resolveAppIconPath();
+  const initialDark = resolveEffectiveDarkMode();
+  const initialBg = initialDark ? '#0E1218' : '#F0F4F9';
+  lastAppliedWindowBgColor = initialBg;
+
+  const savedState = loadWindowState(studio?.storageRoot);
+  const restored = normalizeRestoredWindowBounds(savedState, getDisplayWorkAreas());
+
   const win = new BrowserWindow({
-    width: 1360,
-    height: 840,
-    minWidth: 1100,
-    minHeight: 680,
+    ...(restored.x !== undefined && restored.y !== undefined
+      ? { x: restored.x, y: restored.y }
+      : {}),
+    width: restored.width,
+    height: restored.height,
+    minWidth: MIN_WINDOW_WIDTH,
+    minHeight: MIN_WINDOW_HEIGHT,
     title: '幕剪 · 竖屏短剧剪辑台',
-    backgroundColor: '#0E1218',
+    backgroundColor: initialBg,
     ...(appIconPath ? { icon: appIconPath } : {}),
     webPreferences: {
       preload: path.join(__dirname, '../preload/index.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: true
+      sandbox: true,
+      additionalArguments: [
+        initialDark ? '--dramacut-initial-theme=dark' : '--dramacut-initial-theme=light'
+      ],
+      // Prevent Chromium background throttling from freezing offscreen Canvas exports while minimized (BUG-070)
+      backgroundThrottling: false
     }
   });
   mainWindow = win;
+  rendererReadyForMenuCommands = false;
+
+  if (restored.isFullScreen) {
+    win.setFullScreen(true);
+  } else if (restored.isMaximized) {
+    win.maximize();
+  }
 
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
 
@@ -1032,22 +1743,55 @@ function createWindow(): void {
 
   win.webContents.on('did-start-navigation', (_event, _url, _isInPlace, isMainFrame) => {
     if (isMainFrame) {
+      rendererReadyForMenuCommands = false;
       settleAllRenderSessions();
     }
+  });
+
+  win.on('resize', () => schedulePersistMainWindowBounds(win));
+  win.on('move', () => schedulePersistMainWindowBounds(win));
+  win.on('maximize', () => schedulePersistMainWindowBounds(win));
+  win.on('unmaximize', () => schedulePersistMainWindowBounds(win));
+  win.on('enter-full-screen', () => schedulePersistMainWindowBounds(win));
+  win.on('leave-full-screen', () => schedulePersistMainWindowBounds(win));
+
+  win.on('close', (event) => {
+    persistMainWindowBounds(win);
+    lifecycle?.handleWindowClose(() => event.preventDefault());
+  });
+
+  win.on('show', () => {
+    lifecycle?.onWindowShown();
+  });
+
+  win.on('hide', () => {
+    lifecycle?.onWindowHidden();
+  });
+
+  win.on('minimize', () => {
+    lifecycle?.onWindowMinimizedOrRestored();
+  });
+
+  win.on('restore', () => {
+    lifecycle?.onWindowMinimizedOrRestored();
   });
 
   win.on('closed', () => {
     if (mainWindow === win) {
       mainWindow = null;
+      rendererReadyForMenuCommands = false;
     }
     settleAllRenderSessions();
+    syncPowerSaveBlocker();
+    lifecycle?.onWindowClosed();
   });
 
   win.on('focus', () => {
     const now = Date.now();
-    if (now - lastFocusRefreshAt < 3000) return;
+    // Non-blocking async refresh with 10s throttle so Alt-Tab never stalls main thread (BUG-048)
+    if (now - lastFocusRefreshAt < 10_000) return;
     lastFocusRefreshAt = now;
-    studio?.refreshMediaLibrary(false);
+    void studio?.refreshMediaLibraryIfChangedAsync();
   });
 
   win.on('unresponsive', () => {
@@ -1101,9 +1845,15 @@ function createWindow(): void {
   });
 
   loadRendererEntry(win);
+  lifecycle?.syncStatus({ immediate: true });
 }
 
 process.on('uncaughtException', (err) => {
+  try {
+    studio?.flushSyncNow();
+  } catch {
+    // best-effort state flush before crash logging
+  }
   appendCrashLog('MAIN_UNCAUGHT_EXCEPTION', err.stack || err.message || String(err));
 });
 
@@ -1121,15 +1871,62 @@ if (!gotSingleInstanceLock) {
   app.exit(0);
 } else {
   app.on('second-instance', () => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
-    } else if (app.isReady()) {
-      createWindow();
-    }
+    showAndFocusMainWindow();
   });
 
   app.whenReady().then(() => {
+    if (process.platform === 'win32') {
+      app.setAppUserModelId('studio.dramacut.crossplatform');
+    }
+
+    // Defense-in-depth Electron hardening (BUG-066): deny permissions (except sanitized clipboard write for ErrorBoundary copy), block webview/subframe navigation, enforce CSP response header
+    session.defaultSession.setPermissionRequestHandler((_wc, _permission, callback) => {
+      callback(false);
+    });
+    session.defaultSession.setPermissionCheckHandler(
+      (_wc, permission) => permission === 'clipboard-sanitized-write'
+    );
+
+    const cspHeader = DEV_RENDERER_ORIGIN
+      ? `default-src 'self' ${DEV_RENDERER_ORIGIN}; script-src 'self' 'unsafe-inline' ${DEV_RENDERER_ORIGIN}; style-src 'self' 'unsafe-inline' ${DEV_RENDERER_ORIGIN}; img-src 'self' data: blob: dramacut-media: ${DEV_RENDERER_ORIGIN}; media-src 'self' blob: dramacut-media: ${DEV_RENDERER_ORIGIN}; font-src 'self' data: dramacut-media: ${DEV_RENDERER_ORIGIN}; connect-src 'self' ws: wss: dramacut-media: ${DEV_RENDERER_ORIGIN}; object-src 'none'; form-action 'none'; frame-ancestors 'none'; base-uri 'self';`
+      : "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: dramacut-media:; media-src 'self' blob: dramacut-media:; font-src 'self' data: dramacut-media:; connect-src 'self' dramacut-media:; object-src 'none'; form-action 'none'; frame-ancestors 'none'; base-uri 'self';";
+
+    session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+      if (details.resourceType === 'mainFrame' || details.resourceType === 'subFrame') {
+        const headers: Record<string, string[]> = {};
+        for (const [k, v] of Object.entries(details.responseHeaders ?? {})) {
+          if (k.toLowerCase() === 'content-security-policy') continue;
+          headers[k] = v;
+        }
+        headers['Content-Security-Policy'] = [cspHeader];
+        callback({ responseHeaders: headers });
+        return;
+      }
+      callback({ responseHeaders: details.responseHeaders });
+    });
+
+    app.on('web-contents-created', (_event, contents) => {
+      contents.setWindowOpenHandler(() => ({ action: 'deny' }));
+      contents.on('will-navigate', (ev, url) => {
+        if (!isAllowedRendererNavigation(url)) {
+          ev.preventDefault();
+        }
+      });
+      contents.on('will-attach-webview', (ev) => {
+        ev.preventDefault();
+      });
+      contents.on('will-frame-navigate', (ev) => {
+        if (!isAllowedRendererNavigation(ev.url)) {
+          ev.preventDefault();
+        }
+      });
+      contents.on('will-redirect', (ev, url) => {
+        if (!isAllowedRendererNavigation(url)) {
+          ev.preventDefault();
+        }
+      });
+    });
+
     app.on('child-process-gone', (_event, details) => {
       if (details.reason === 'clean-exit') return;
       appendCrashLog(
@@ -1140,14 +1937,18 @@ if (!gotSingleInstanceLock) {
 
     registerMediaProtocol();
     studio = new StudioController({
+      enforceStrictPathGrants: true,
       layerPNGRenderer: rendererLayerPNGRenderer,
       subtitlePNGRenderer: rendererSubtitlePNGRenderer,
       onStateChanged: (snapshot) => {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('studio:stateUpdated', snapshot);
-        }
+        syncPowerSaveBlocker();
+        syncWindowThemeBackground(false);
+        lifecycle?.syncStatus();
+        scheduleStateBroadcast(snapshot);
       },
       onJobProgress: (progress) => {
+        syncPowerSaveBlocker();
+        lifecycle?.syncStatus();
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('studio:jobProgress', progress);
         }
@@ -1171,19 +1972,57 @@ if (!gotSingleInstanceLock) {
 
     setupApplicationMenu();
     registerIPC(studio);
+    initTrayAndLifecycle();
     createWindow();
 
+    // Sync window background & renderer when OS light/dark theme flips dynamically (DESK-011)
+    nativeTheme.on('updated', () => {
+      syncWindowThemeBackground(true);
+    });
+
+    // Snap window back onto a visible display if secondary monitor is disconnected or DPI changes (DESK-008)
+    screen.on('display-removed', () => ensureMainWindowOnVisibleDisplay());
+    screen.on('display-metrics-changed', () => ensureMainWindowOnVisibleDisplay());
+
+    // Recover stalled file watchers and rescan external disk changes after sleep/resume or unlock (DESK-013)
+    powerMonitor.on('resume', () => {
+      studio?.handleSystemResume();
+    });
+    powerMonitor.on('unlock-screen', () => {
+      studio?.handleSystemResume();
+    });
+
     app.on('activate', () => {
-      if (BrowserWindow.getAllWindows().length === 0) createWindow();
+      showAndFocusMainWindow();
     });
   });
 }
+
+app.on('before-quit', (event) => {
+  lifecycle?.handleBeforeQuit(() => event.preventDefault());
+});
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
 });
 
 app.on('will-quit', () => {
+  if (windowBoundsSaveTimer) {
+    clearTimeout(windowBoundsSaveTimer);
+    windowBoundsSaveTimer = null;
+  }
+  lifecycle?.dispose();
+  lifecycle = null;
   settleAllRenderSessions();
   studio?.dispose();
+  if (activePowerSaveBlockerId !== null) {
+    try {
+      if (powerSaveBlocker.isStarted(activePowerSaveBlockerId)) {
+        powerSaveBlocker.stop(activePowerSaveBlockerId);
+      }
+    } catch {
+      // ignore
+    }
+    activePowerSaveBlockerId = null;
+  }
 });

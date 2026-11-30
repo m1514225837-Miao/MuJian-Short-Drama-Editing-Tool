@@ -12,7 +12,10 @@ export function getElectronModule(): typeof import('electron') | null {
   }
 }
 
+let cachedProjectRoot: string | null = null;
+
 export function findProjectRoot(): string {
+  if (cachedProjectRoot !== null) return cachedProjectRoot;
   const candidates = [
     ...(typeof __dirname !== 'undefined'
       ? [path.resolve(__dirname, '../..'), path.resolve(__dirname, '..')]
@@ -23,6 +26,7 @@ export function findProjectRoot(): string {
     let dir = base;
     for (let depth = 0; depth < 6; depth++) {
       if (fs.existsSync(path.join(dir, 'package.json'))) {
+        cachedProjectRoot = dir;
         return dir;
       }
       const parent = path.dirname(dir);
@@ -30,7 +34,8 @@ export function findProjectRoot(): string {
       dir = parent;
     }
   }
-  return process.cwd();
+  cachedProjectRoot = process.cwd();
+  return cachedProjectRoot;
 }
 
 function defaultAppDataRoot(): string {
@@ -109,6 +114,12 @@ export function normalizeMediaLibraryRoot(selectedPath: string): string {
     if (base === '剧情素材' && fs.existsSync(path.join(parent, '特效素材'))) {
       return parent;
     }
+    if (
+      base === '字体' &&
+      (fs.existsSync(path.join(parent, '特效素材')) || fs.existsSync(path.join(parent, '剧情素材')))
+    ) {
+      return parent;
+    }
   }
   return resolved;
 }
@@ -131,7 +142,9 @@ function isExecutableFile(candidate: string): boolean {
 export function resolveBinaryPath(tool: BundledToolName): string {
   const exeName = process.platform === 'win32' ? `${tool}.exe` : tool;
 
-  const envRuntime = process.env.DRAMACUT_RUNTIME_DIR;
+  const el = getElectronModule();
+  const isPackaged = Boolean(el?.app?.isPackaged);
+  const envRuntime = !isPackaged ? process.env.DRAMACUT_RUNTIME_DIR : undefined;
   if (envRuntime) {
     const p1 = path.join(envRuntime, 'bin', exeName);
     if (isExecutableFile(p1)) return p1;
@@ -168,23 +181,50 @@ export function resolveBinaryPath(tool: BundledToolName): string {
   throw new Error(`找不到视频处理组件：${exeName}。请确认安装包完整性或运行 npm run fetch:runtime。`);
 }
 
+let cachedBundledPresetsRoot: string | null | undefined;
+
 export function resolveBundledPresetsRoot(): string | null {
+  if (cachedBundledPresetsRoot !== undefined) return cachedBundledPresetsRoot;
   const resPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
   if (resPath) {
     const packaged = path.join(resPath, '预置素材');
-    if (fs.existsSync(packaged)) return packaged;
+    if (fs.existsSync(packaged)) {
+      cachedBundledPresetsRoot = packaged;
+      return packaged;
+    }
   }
   const devPresets = path.join(findProjectRoot(), 'resources', '预置素材');
-  if (fs.existsSync(devPresets)) return devPresets;
+  if (fs.existsSync(devPresets)) {
+    cachedBundledPresetsRoot = devPresets;
+    return devPresets;
+  }
+  cachedBundledPresetsRoot = null;
   return null;
 }
 
 export function resolveAppIconPath(): string | null {
   const resPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
   const candidates = [
-    path.join(findProjectRoot(), 'resources', 'icons', 'icon.png'),
-    ...(resPath ? [path.join(resPath, 'icons', 'icon.png')] : [])
+    ...(resPath ? [path.join(resPath, 'icons', 'icon.png')] : []),
+    path.join(findProjectRoot(), 'resources', 'icons', 'icon.png')
   ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+export function resolveTrayIconPath(platform: NodeJS.Platform = process.platform): string | null {
+  const resPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  const projectIcons = path.join(findProjectRoot(), 'resources', 'icons');
+  const preferredNames = platform === 'win32' ? ['icon.ico', 'icon.png'] : ['icon.png', 'icon.ico'];
+  const candidates: string[] = [];
+  for (const name of preferredNames) {
+    if (resPath) {
+      candidates.push(path.join(resPath, 'icons', name));
+    }
+    candidates.push(path.join(projectIcons, name));
+  }
   for (const candidate of candidates) {
     if (fs.existsSync(candidate)) return candidate;
   }

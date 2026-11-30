@@ -4,7 +4,9 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import type { EffectsFontItem, EffectsFontsSnapshot } from '../shared/types';
 import { fontCssFamilyForId } from '../shared/effects-v2';
+import { renameFileWithRetrySync } from './disk-and-secrets';
 import { moveToTrashOrDelete, uniqueDestinationPath } from './media-library-fs';
+import { readJsonFileStripBom, validateFontMagicBytes } from './security-utils';
 
 export const FONTS_FOLDER_NAME = '字体';
 export const PORTABLE_FONTS_META_FILENAME = '.dramacut-fonts.json';
@@ -22,7 +24,7 @@ interface ParsedNameCacheEntry {
   detectedName: string;
 }
 
-const PARSED_NAME_CACHE_MAX = 1000;
+const PARSED_NAME_CACHE_MAX = 5000;
 const MAX_FONT_NAME_TABLE_BYTES = 2 * 1024 * 1024;
 const parsedNameCache = new Map<string, ParsedNameCacheEntry>();
 
@@ -352,7 +354,7 @@ export function loadPortableFontsMeta(mediaLibraryRoot: string): Record<string, 
     const dir = fontsRootPath(mediaLibraryRoot);
     const target = fontsMetaFilePath(dir);
     if (!fs.existsSync(target) || !fs.statSync(target).isFile()) return {};
-    const raw = JSON.parse(fs.readFileSync(target, 'utf8')) as Partial<PortableFontsMeta>;
+    const raw = readJsonFileStripBom(target) as Partial<PortableFontsMeta>;
     const out: Record<string, string> = {};
     if (raw.customNames && typeof raw.customNames === 'object') {
       for (const [k, v] of Object.entries(raw.customNames)) {
@@ -371,10 +373,11 @@ export function savePortableFontsMeta(
   mediaLibraryRoot: string,
   customNames: Record<string, string>
 ): boolean {
+  let tmp = '';
   try {
     const dir = ensureFontsFolder(mediaLibraryRoot);
     const target = fontsMetaFilePath(dir);
-    const tmp = path.join(dir, `.dramacut-fonts.${crypto.randomUUID()}.tmp`);
+    tmp = path.join(dir, `.dramacut-fonts.${crypto.randomUUID()}.tmp`);
     const cleaned: Record<string, string> = {};
     for (const [k, v] of Object.entries(customNames)) {
       const ck = k.trim();
@@ -387,9 +390,16 @@ export function savePortableFontsMeta(
       customNames: cleaned
     };
     fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf8');
-    fs.renameSync(tmp, target);
+    renameFileWithRetrySync(tmp, target);
     return true;
   } catch {
+    if (tmp) {
+      try {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      } catch {
+        // ignore cleanup
+      }
+    }
     return false;
   }
 }
@@ -411,10 +421,10 @@ export function scanEffectsFonts(mediaLibraryRoot: string): EffectsFontsSnapshot
 
   const customNames = loadPortableFontsMeta(mediaLibraryRoot);
   const fonts: EffectsFontItem[] = [];
-  const maxFonts = 500;
+  const maxFonts = 5000;
 
   function walk(dirPath: string, depth: number): void {
-    if (depth > 4 || fonts.length >= maxFonts) return;
+    if (depth > 6 || fonts.length >= maxFonts) return;
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(dirPath, { withFileTypes: true });
@@ -466,9 +476,70 @@ export function scanEffectsFonts(mediaLibraryRoot: string): EffectsFontsSnapshot
   };
 }
 
+/**
+ * Builds an EffectsFontsSnapshot directly from already-scanned `SectionMediaSnapshot` font files
+ * without re-walking the `字体` directory tree a second time (BUG-048).
+ */
+export function scanEffectsFontsFromSection(
+  mediaLibraryRoot: string,
+  fontsSection: { rootPath: string; rootExists: boolean; files: Array<{ path: string; fileName: string; fileExtension: string; fileSizeBytes: number; modifiedAt: number }> }
+): EffectsFontsSnapshot {
+  if (!fontsSection.rootExists) {
+    return {
+      rootPath: fontsSection.rootPath,
+      rootExists: false,
+      fonts: []
+    };
+  }
+  const resolvedRoot = safeRealpath(fontsSection.rootPath);
+  const customNames = loadPortableFontsMeta(mediaLibraryRoot);
+  const fonts: EffectsFontItem[] = [];
+  for (const file of fontsSection.files) {
+    if (fonts.length >= 5000) break;
+    const ext = file.fileExtension.toLowerCase();
+    if (!SUPPORTED_FONT_EXTS.has(ext)) continue;
+    const relId = toPosixRelative(resolvedRoot, file.path);
+    const detectedName = detectFontDisplayName(file.path, {
+      size: file.fileSizeBytes,
+      mtimeMs: file.modifiedAt
+    } as fs.Stats);
+    const customName = customNames[relId]?.trim() || undefined;
+    fonts.push({
+      id: relId,
+      path: file.path,
+      fileName: file.fileName,
+      fileExtension: ext,
+      detectedName,
+      displayName: customName || detectedName,
+      customName,
+      cssFamily: fontCssFamilyForId(relId),
+      fileSizeBytes: file.fileSizeBytes,
+      modifiedAt: file.modifiedAt
+    });
+  }
+  fonts.sort((a, b) => naturalCompare(a.displayName, b.displayName));
+  return {
+    rootPath: resolvedRoot,
+    rootExists: true,
+    fonts
+  };
+}
+
+const MAX_IMPORT_FONT_BYTES = 100 * 1024 * 1024; // 100 MB safety ceiling (BUG-012)
+
+/** Chunked streaming SHA-256 to avoid reading huge files entirely into V8 memory (BUG-012). */
 function sha256File(filePath: string): string {
   const h = crypto.createHash('sha256');
-  h.update(fs.readFileSync(filePath));
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const chunk = Buffer.allocUnsafe(64 * 1024);
+    let bytesRead = 0;
+    while ((bytesRead = fs.readSync(fd, chunk, 0, chunk.length, null)) > 0) {
+      h.update(bytesRead === chunk.length ? chunk : chunk.subarray(0, bytesRead));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
   return h.digest('hex');
 }
 
@@ -500,6 +571,19 @@ export function importFontsToLibrary(
       return;
     }
 
+    // Reject 0-byte, oversized (>100MB), or forged non-font binary headers before importing (BUG-012)
+    let stSrc: fs.Stats;
+    try {
+      stSrc = fs.statSync(stdSrc);
+    } catch {
+      unsupportedFiles.push({ name: fileName, ext });
+      return;
+    }
+    if (stSrc.size <= 0 || stSrc.size > MAX_IMPORT_FONT_BYTES || !validateFontMagicBytes(stdSrc).valid) {
+      unsupportedFiles.push({ name: fileName, ext: stSrc.size <= 0 ? '空文件' : '非有效字体文件' });
+      return;
+    }
+
     // Already inside the fonts library directory
     const relCheck = toPosixRelative(stdDir, stdSrc);
     if (
@@ -517,7 +601,6 @@ export function importFontsToLibrary(
     const sameNameDest = path.join(stdDir, fileName);
     if (fs.existsSync(sameNameDest)) {
       try {
-        const stSrc = fs.statSync(stdSrc);
         const stDst = fs.statSync(sameNameDest);
         if (stSrc.size === stDst.size && sha256File(stdSrc) === sha256File(sameNameDest)) {
           duplicateCount += 1;
@@ -599,7 +682,7 @@ export function renameEffectsFontAlias(
   const target = snapshot.fonts.find((f) => f.id === cleanId);
   if (!target) throw new Error('未找到指定的字体文件。');
 
-  const trimmed = newName.trim();
+  const trimmed = Array.from(String(newName ?? '').trim()).slice(0, 80).join('').trim();
   const customNames = loadPortableFontsMeta(mediaLibraryRoot);
   if (!trimmed || trimmed === target.detectedName) {
     delete customNames[cleanId];
@@ -630,4 +713,77 @@ export async function trashEffectsFont(
     savePortableFontsMeta(mediaLibraryRoot, customNames);
   }
   return { deletedDisplayName: target.displayName };
+}
+
+export function remapFontIdByRelMoves(
+  existingFontId: string | null | undefined,
+  relMoves: Array<[string, string]>
+): string | null {
+  const clean = (existingFontId ?? '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (!clean || relMoves.length === 0) return null;
+  const caseInsensitive = process.platform === 'win32' || process.platform === 'darwin';
+  const cmpClean = caseInsensitive ? clean.toLowerCase() : clean;
+
+  for (const [rawOld, rawNew] of relMoves) {
+    const oldRel = rawOld.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    const newRel = rawNew.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (!oldRel || !newRel || oldRel === newRel) continue;
+    const cmpOld = caseInsensitive ? oldRel.toLowerCase() : oldRel;
+    if (cmpClean === cmpOld) {
+      return newRel;
+    }
+    if (cmpClean.startsWith(`${cmpOld}/`)) {
+      return `${newRel}${clean.slice(oldRel.length)}`;
+    }
+  }
+  return null;
+}
+
+export function remapPortableFontAliases(
+  mediaLibraryRoot: string,
+  relMoves: Array<[string, string]>
+): boolean {
+  if (relMoves.length === 0) return false;
+  const customNames = loadPortableFontsMeta(mediaLibraryRoot);
+  const entries = Object.entries(customNames);
+  if (entries.length === 0) return false;
+
+  let changed = false;
+  const nextNames: Record<string, string> = {};
+  for (const [key, val] of entries) {
+    const mapped = remapFontIdByRelMoves(key, relMoves);
+    if (mapped && mapped !== key) {
+      nextNames[mapped] = val;
+      changed = true;
+    } else {
+      nextNames[key] = val;
+    }
+  }
+  if (!changed) return false;
+  savePortableFontsMeta(mediaLibraryRoot, nextNames);
+  return true;
+}
+
+export function prunePortableFontAliases(
+  mediaLibraryRoot: string,
+  existingFontIds?: ReadonlySet<string>
+): boolean {
+  const customNames = loadPortableFontsMeta(mediaLibraryRoot);
+  const keys = Object.keys(customNames);
+  if (keys.length === 0) return false;
+
+  const validIds =
+    existingFontIds ?? new Set(scanEffectsFonts(mediaLibraryRoot).fonts.map((f) => f.id));
+  let changed = false;
+  const nextNames: Record<string, string> = {};
+  for (const key of keys) {
+    if (validIds.has(key)) {
+      nextNames[key] = customNames[key];
+    } else {
+      changed = true;
+    }
+  }
+  if (!changed) return false;
+  savePortableFontsMeta(mediaLibraryRoot, nextNames);
+  return true;
 }

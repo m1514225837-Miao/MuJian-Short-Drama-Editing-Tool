@@ -47,17 +47,22 @@ export const SequencePlayer: React.FC<SequencePlayerProps> = ({
   const [activeSlot, setActiveSlot] = useState<0 | 1>(0);
   const [fallbackProxyPath, setFallbackProxyPath] = useState<string | null>(null);
   const [isGeneratingProxy, setIsGeneratingProxy] = useState(false);
+  const [playbackError, setPlaybackError] = useState<string | null>(null);
 
   const activeIdxRef = useRef(0);
   const activeSlotRef = useRef<0 | 1>(0);
   const isPlayingRef = useRef(isPlaying);
   const slotUrlsRef = useRef<[string, string]>(['', '']);
+  const slotErrorsRef = useRef<[boolean, boolean]>([false, false]);
   const proxyAttemptedRef = useRef(false);
+  const proxyReqTokenRef = useRef(0);
+  const isGeneratingProxyRef = useRef(false);
   const mountedRef = useRef(true);
   const segmentsKeyRef = useRef('');
 
   isPlayingRef.current = isPlaying;
   activeSlotRef.current = activeSlot;
+  isGeneratingProxyRef.current = isGeneratingProxy;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -104,12 +109,23 @@ export const SequencePlayer: React.FC<SequencePlayerProps> = ({
     () => segments.map((s) => `${s.id}:${s.path}:${s.start.toFixed(2)}-${s.end.toFixed(2)}:${s.muted ? 1 : 0}`).join('|'),
     [segments]
   );
+  const effectiveSegmentsKey = useMemo(
+    () => `${fallbackProxyPath ?? ''}|${segmentsKey}`,
+    [fallbackProxyPath, segmentsKey]
+  );
+  const metaRef = useRef<SegmentTimelineMeta[]>(meta);
+  metaRef.current = meta;
   segmentsKeyRef.current = segmentsKey;
 
-  // Reset proxy when segment composition changes
+  // Reset proxy, errors & in-flight token whenever segment composition changes (BUG-008)
   useEffect(() => {
+    proxyReqTokenRef.current += 1;
     setFallbackProxyPath(null);
+    setIsGeneratingProxy(false);
+    isGeneratingProxyRef.current = false;
+    setPlaybackError(null);
     proxyAttemptedRef.current = false;
+    slotErrorsRef.current = [false, false];
   }, [segmentsKey]);
 
   const getVideoEl = (slot: 0 | 1) => (slot === 0 ? videoARef.current : videoBRef.current);
@@ -155,13 +171,16 @@ export const SequencePlayer: React.FC<SequencePlayerProps> = ({
       }
     };
 
-    if (currentUrl !== url || !hasDomSrc) {
+    const hasError = Boolean(el.error || slotErrorsRef.current[slot]);
+    if (currentUrl !== url || !hasDomSrc || hasError) {
       const nextUrls: [string, string] = [...slotUrlsRef.current] as [string, string];
       nextUrls[slot] = url;
       slotUrlsRef.current = nextUrls;
+      slotErrorsRef.current[slot] = false;
       el.src = url;
       el.onloadedmetadata = () => {
         el.onloadedmetadata = null;
+        slotErrorsRef.current[slot] = false;
         applySeek();
       };
       el.load();
@@ -170,14 +189,16 @@ export const SequencePlayer: React.FC<SequencePlayerProps> = ({
     } else {
       el.onloadedmetadata = () => {
         el.onloadedmetadata = null;
+        slotErrorsRef.current[slot] = false;
         applySeek();
       };
     }
   };
 
-  // Seek or rebuild active segment when seekToken or meta changes
+  // Seek or rebuild active segment ONLY when seekToken or actual segment composition changes
   useEffect(() => {
-    if (meta.length === 0) {
+    const curMeta = metaRef.current;
+    if (curMeta.length === 0) {
       videoARef.current?.pause();
       videoBRef.current?.pause();
       slotUrlsRef.current = ['', ''];
@@ -185,10 +206,10 @@ export const SequencePlayer: React.FC<SequencePlayerProps> = ({
     }
 
     let targetIdx = 0;
-    let localTime = meta[0].seg.start;
-    for (let i = 0; i < meta.length; i++) {
-      const m = meta[i];
-      if (seekTime < m.offset + m.duration - 0.02 || i === meta.length - 1) {
+    let localTime = curMeta[0].seg.start;
+    for (let i = 0; i < curMeta.length; i++) {
+      const m = curMeta[i];
+      if (seekTime < m.offset + m.duration - 0.02 || i === curMeta.length - 1) {
         targetIdx = i;
         localTime = m.seg.start + Math.max(0, Math.min(m.duration, seekTime - m.offset));
         break;
@@ -199,40 +220,48 @@ export const SequencePlayer: React.FC<SequencePlayerProps> = ({
     const slot = activeSlotRef.current;
     const standby: 0 | 1 = slot === 0 ? 1 : 0;
 
-    loadSlotMedia(slot, meta[targetIdx].seg, localTime, isPlayingRef.current);
+    loadSlotMedia(slot, curMeta[targetIdx].seg, localTime, isPlayingRef.current);
 
-    if (meta[targetIdx + 1]) {
-      loadSlotMedia(standby, meta[targetIdx + 1].seg, meta[targetIdx + 1].seg.start, false);
+    if (curMeta[targetIdx + 1]) {
+      loadSlotMedia(standby, curMeta[targetIdx + 1].seg, curMeta[targetIdx + 1].seg.start, false);
     }
-  }, [seekToken, meta]);
+  }, [seekToken, effectiveSegmentsKey]);
 
   // Play / Pause toggle
   useEffect(() => {
+    const curMeta = metaRef.current;
     const activeEl = getVideoEl(activeSlotRef.current);
     const standbyEl = getVideoEl(activeSlotRef.current === 0 ? 1 : 0);
     if (standbyEl) standbyEl.pause();
-    if (!activeEl || meta.length === 0) return;
+    if (!activeEl || curMeta.length === 0) return;
 
-    const currentSeg = meta[activeIdxRef.current]?.seg;
+    const currentSeg = curMeta[activeIdxRef.current]?.seg;
     if (isPlaying) {
       if (currentSeg) activeEl.muted = Boolean(currentSeg.muted);
       void activeEl.play().catch(() => undefined);
     } else {
       activeEl.pause();
     }
-  }, [isPlaying, meta]);
+  }, [isPlaying, effectiveSegmentsKey]);
 
   // High-precision playback monitor & 0-second seamless handoff
   useEffect(() => {
-    if (!isPlaying || meta.length === 0) return;
+    const curMeta = metaRef.current;
+    if (!isPlaying || curMeta.length === 0) return;
     let raf = 0;
 
     const tick = () => {
+      const liveMeta = metaRef.current;
       const idx = activeIdxRef.current;
-      const m = meta[idx];
+      const m = liveMeta[idx];
       const slot = activeSlotRef.current;
       const activeEl = getVideoEl(slot);
       if (!m || !activeEl) return;
+
+      if (activeEl.error || slotErrorsRef.current[slot]) {
+        triggerActiveMediaError();
+        return;
+      }
 
       if (activeEl.seeking || activeEl.readyState < 2) {
         raf = requestAnimationFrame(tick);
@@ -242,9 +271,9 @@ export const SequencePlayer: React.FC<SequencePlayerProps> = ({
       const t = activeEl.currentTime;
       if (t >= m.seg.end - 0.04 || activeEl.ended) {
         const nextIdx = idx + 1;
-        if (nextIdx < meta.length) {
+        if (nextIdx < liveMeta.length) {
           const nextSlot: 0 | 1 = slot === 0 ? 1 : 0;
-          const nextM = meta[nextIdx];
+          const nextM = liveMeta[nextIdx];
           activeEl.pause();
           activeIdxRef.current = nextIdx;
           activeSlotRef.current = nextSlot;
@@ -253,6 +282,8 @@ export const SequencePlayer: React.FC<SequencePlayerProps> = ({
           const nextEl = getVideoEl(nextSlot);
           if (
             nextEl &&
+            !nextEl.error &&
+            !slotErrorsRef.current[nextSlot] &&
             nextEl.readyState >= 1 &&
             slotUrlsRef.current[nextSlot] === toMediaURL(nextM.seg.path) &&
             Boolean(nextEl.getAttribute('src'))
@@ -267,13 +298,17 @@ export const SequencePlayer: React.FC<SequencePlayerProps> = ({
             }
             nextEl.muted = Boolean(nextM.seg.muted);
             void nextEl.play().catch(() => undefined);
+          } else if (nextEl && (nextEl.error || slotErrorsRef.current[nextSlot])) {
+            // Standby preload already failed: surface error / trigger fallback proxy immediately instead of hanging (BUG-008)
+            triggerActiveMediaError();
+            return;
           } else {
             loadSlotMedia(nextSlot, nextM.seg, nextM.seg.start, true);
           }
 
           // Preload idx + 2 onto old slot
-          if (meta[nextIdx + 1]) {
-            loadSlotMedia(slot, meta[nextIdx + 1].seg, meta[nextIdx + 1].seg.start, false);
+          if (liveMeta[nextIdx + 1]) {
+            loadSlotMedia(slot, liveMeta[nextIdx + 1].seg, liveMeta[nextIdx + 1].seg.start, false);
           }
           onPlayheadUpdateRef.current(nextM.offset, nextIdx);
         } else {
@@ -292,24 +327,48 @@ export const SequencePlayer: React.FC<SequencePlayerProps> = ({
 
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [isPlaying, meta]);
+  }, [isPlaying, effectiveSegmentsKey]);
 
-  const handleVideoError = () => {
-    if (!onRequestFallbackProxy || proxyAttemptedRef.current || isGeneratingProxy) return;
+  const triggerActiveMediaError = () => {
+    if (isGeneratingProxyRef.current) return;
+    if (!onRequestFallbackProxy || proxyAttemptedRef.current) {
+      setPlaybackError('该视频片段编码不兼容或文件损坏，预览解码失败');
+      onEndedRef.current();
+      return;
+    }
     proxyAttemptedRef.current = true;
     const reqKey = segmentsKeyRef.current;
+    const reqToken = ++proxyReqTokenRef.current;
+    isGeneratingProxyRef.current = true;
     setIsGeneratingProxy(true);
+    setPlaybackError(null);
     void onRequestFallbackProxy()
       .catch(() => null)
       .then((proxyPath) => {
-        if (!mountedRef.current || segmentsKeyRef.current !== reqKey) return;
+        if (!mountedRef.current || segmentsKeyRef.current !== reqKey || proxyReqTokenRef.current !== reqToken) {
+          return;
+        }
         if (proxyPath) {
+          slotErrorsRef.current = [false, false];
           setFallbackProxyPath(proxyPath);
+        } else {
+          setPlaybackError('兼容预览代理生成失败，请检查该原片是否损坏');
+          onEndedRef.current();
         }
       })
       .finally(() => {
-        if (mountedRef.current) setIsGeneratingProxy(false);
+        if (mountedRef.current && proxyReqTokenRef.current === reqToken) {
+          isGeneratingProxyRef.current = false;
+          setIsGeneratingProxy(false);
+        }
       });
+  };
+
+  const handleSlotError = (slot: 0 | 1) => {
+    slotErrorsRef.current[slot] = true;
+    if (slot === activeSlotRef.current) {
+      triggerActiveMediaError();
+    }
   };
 
   if (segments.length === 0) {
@@ -359,7 +418,7 @@ export const SequencePlayer: React.FC<SequencePlayerProps> = ({
         ref={videoARef}
         playsInline
         preload="auto"
-        onError={activeSlot === 0 ? handleVideoError : undefined}
+        onError={() => handleSlotError(0)}
         style={{
           position: 'absolute',
           inset: 0,
@@ -376,7 +435,7 @@ export const SequencePlayer: React.FC<SequencePlayerProps> = ({
         ref={videoBRef}
         playsInline
         preload="auto"
-        onError={activeSlot === 1 ? handleVideoError : undefined}
+        onError={() => handleSlotError(1)}
         style={{
           position: 'absolute',
           inset: 0,
@@ -388,6 +447,26 @@ export const SequencePlayer: React.FC<SequencePlayerProps> = ({
           pointerEvents: 'none'
         }}
       />
+
+      {playbackError && !isGeneratingProxy && (
+        <div
+          style={{
+            position: 'absolute',
+            inset: 0,
+            zIndex: 9,
+            background: 'rgba(6, 8, 11, 0.82)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            color: '#F87171',
+            fontSize: 12,
+            padding: 16,
+            textAlign: 'center'
+          }}
+        >
+          {playbackError}
+        </div>
+      )}
 
       {isGeneratingProxy && (
         <div

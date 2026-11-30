@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type {
   CacheCategoryKey,
@@ -19,10 +20,19 @@ export const DEFAULT_PREVIEW_MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000; // 3 days
 export const DEFAULT_PREVIEW_MAX_FILES = 20;
 export const DEFAULT_PREVIEW_CAP_MIN_AGE_MS = 5 * 60 * 1000; // 5 minutes
 export const DEFAULT_STALE_TMP_MAX_AGE_MS = 60 * 60 * 1000; // 1 hour
+export const DEFAULT_STALE_OS_TMP_DIR_MAX_AGE_MS = 24 * 60 * 60 * 1000; // 24 hours
+export const DEFAULT_PROXY_CACHE_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000; // 14 days
+export const DEFAULT_PROXY_CACHE_MAX_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB
+export const DEFAULT_THUMB_CACHE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+export const DEFAULT_THUMB_CACHE_MAX_BYTES = 1 * 1024 * 1024 * 1024; // 1 GB
 
 const PREVIEW_VIDEO_RE = /^preview-(stitch|timeline)-.+\.mp4$/i;
 const CACHE_TMP_FILE_RE = /\.tmp(?:\.[^./\\]+)?$/i;
 const HIDDEN_PROXY_TMP_RE = /^\.[0-9a-f-]{8,}\.(?:webm|mp4)$/i;
+// Orphan atomic-write temp files left in storageRoot root after kill -9 / power loss (DESK-014)
+const ROOT_ATOMIC_TMP_RE = /^\.(?:library|preferences|secrets|window-state)\.json\.[A-Za-z0-9._-]+\.tmp$/i;
+// Include dramacut-whisper-* temp work directories alongside render/stitch/fxv2 (BUG-056 / DESK-014)
+const OS_TMP_WORK_DIR_RE = /^dramacut-(?:render|stitch|fxv2|whisper)-[A-Za-z0-9_-]{4,}$/i;
 const ACTIVE_TMP_PROTECT_MS = 10 * 60 * 1000; // 10 minutes
 
 const PROTECTED_ROOT_FILES = ['library.json', 'preferences.json', 'secrets.json'] as const;
@@ -116,7 +126,7 @@ function removeEmptySubdirsSafe(dirPath: string): void {
 }
 
 function isPreviewCacheFileName(name: string): boolean {
-  return PREVIEW_VIDEO_RE.test(name) || CACHE_TMP_FILE_RE.test(name);
+  return PREVIEW_VIDEO_RE.test(name) || CACHE_TMP_FILE_RE.test(name) || HIDDEN_PROXY_TMP_RE.test(name);
 }
 
 function collectCategoryFiles(storageRoot: string): Record<CacheCategoryKey, WalkedFile[]> {
@@ -298,6 +308,9 @@ export function pruneStalePreviewCache(options?: {
   maxPreviewFiles?: number;
   minAgeForCapMs?: number;
   staleTmpMaxAgeMs?: number;
+  staleOsTmpMaxAgeMs?: number;
+  osTempDir?: string;
+  includeOsTemp?: boolean;
   nowMs?: number;
 }): { freedBytes: number; deletedFiles: number } {
   const storageRoot = options?.storageRoot ?? getStorageRoot();
@@ -305,6 +318,7 @@ export function pruneStalePreviewCache(options?: {
   const maxPreviewFiles = options?.maxPreviewFiles ?? DEFAULT_PREVIEW_MAX_FILES;
   const minAgeForCapMs = options?.minAgeForCapMs ?? DEFAULT_PREVIEW_CAP_MIN_AGE_MS;
   const staleTmpMaxAgeMs = options?.staleTmpMaxAgeMs ?? DEFAULT_STALE_TMP_MAX_AGE_MS;
+  const staleOsTmpMaxAgeMs = options?.staleOsTmpMaxAgeMs ?? DEFAULT_STALE_OS_TMP_DIR_MAX_AGE_MS;
   const nowMs = options?.nowMs ?? Date.now();
 
   let freedBytes = 0;
@@ -347,10 +361,11 @@ export function pruneStalePreviewCache(options?: {
     path.join(storageRoot, 'EffectsSFXCache')
   ];
   for (const dir of cacheDirs) {
-    const isProxyDir = dir === proxyDir;
+    const allowHiddenStaging = dir === proxyDir || dir === cacheDir;
     for (const file of walkFilesSafe(dir)) {
       const isTmp =
-        CACHE_TMP_FILE_RE.test(file.name) || (isProxyDir && HIDDEN_PROXY_TMP_RE.test(file.name));
+        CACHE_TMP_FILE_RE.test(file.name) ||
+        (allowHiddenStaging && HIDDEN_PROXY_TMP_RE.test(file.name));
       if (!isTmp) continue;
       if (nowMs - file.mtimeMs > staleTmpMaxAgeMs) {
         tryDelete(file);
@@ -358,5 +373,156 @@ export function pruneStalePreviewCache(options?: {
     }
   }
 
+  // 2B. Bounded TTL + LRU size-cap eviction for EffectsOverlayProxyCache, media-thumbs, and Cache/*.jpg (BUG-055)
+  const pruneDirectoryByTtlAndCap = (
+    dirPath: string,
+    ttlMs: number,
+    maxBytes: number,
+    predicate?: (f: WalkedFile) => boolean
+  ): void => {
+    const files = walkFilesSafe(dirPath)
+      .filter((f) => !CACHE_TMP_FILE_RE.test(f.name) && (!predicate || predicate(f)))
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+    let keptBytes = 0;
+    for (const file of files) {
+      const ageMs = nowMs - file.mtimeMs;
+      if (ageMs > ttlMs || (keptBytes + file.size > maxBytes && ageMs >= minAgeForCapMs)) {
+        tryDelete(file);
+      } else {
+        keptBytes += file.size;
+      }
+    }
+  };
+  pruneDirectoryByTtlAndCap(
+    proxyDir,
+    DEFAULT_PROXY_CACHE_MAX_AGE_MS,
+    DEFAULT_PROXY_CACHE_MAX_BYTES
+  );
+  pruneDirectoryByTtlAndCap(
+    path.join(storageRoot, 'media-thumbs'),
+    DEFAULT_THUMB_CACHE_MAX_AGE_MS,
+    DEFAULT_THUMB_CACHE_MAX_BYTES
+  );
+  pruneDirectoryByTtlAndCap(
+    cacheDir,
+    DEFAULT_THUMB_CACHE_MAX_AGE_MS,
+    512 * 1024 * 1024,
+    (f) => !PREVIEW_VIDEO_RE.test(f.name) && /\.(?:jpg|jpeg|png|webp)$/i.test(f.name)
+  );
+
+  // 2C. Prune abandoned atomic-write .tmp files in storageRoot top-level (kill -9 residue, never touches live JSON/.bak/.corrupt) (DESK-014)
+  try {
+    const rootEntries = fs.readdirSync(storageRoot, { withFileTypes: true });
+    for (const entry of rootEntries) {
+      if (!entry.isFile() || entry.isSymbolicLink()) continue;
+      if (!ROOT_ATOMIC_TMP_RE.test(entry.name)) continue;
+      const fullPath = path.join(storageRoot, entry.name);
+      try {
+        const st = fs.lstatSync(fullPath);
+        if (!st.isFile() || st.isSymbolicLink()) continue;
+        if (nowMs - st.mtimeMs > staleTmpMaxAgeMs) {
+          tryDelete({ fullPath, name: entry.name, size: st.size, mtimeMs: st.mtimeMs });
+        }
+      } catch {
+        // ignore transient file race
+      }
+    }
+  } catch {
+    // ignore missing storageRoot
+  }
+
+  // 3. Prune abandoned OS temp render/stitch/fxv2/whisper work directories & fallback caches (BUG-056)
+  if (options?.includeOsTemp === true) {
+    const tmpBase = options?.osTempDir ?? os.tmpdir();
+    try {
+      const entries = fs.readdirSync(tmpBase, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!OS_TMP_WORK_DIR_RE.test(entry.name)) continue;
+        const fullDir = path.join(tmpBase, entry.name);
+        try {
+          const st = fs.lstatSync(fullDir);
+          if (!st.isDirectory() || st.isSymbolicLink()) continue;
+          if (nowMs - st.mtimeMs <= staleOsTmpMaxAgeMs) continue;
+          const innerFiles = walkFilesSafe(fullDir);
+          const dirBytes = sumBytes(innerFiles);
+          fs.rmSync(fullDir, { recursive: true, force: true });
+          freedBytes += dirBytes;
+          deletedFiles += Math.max(1, innerFiles.length);
+        } catch {
+          // ignore active/protected temp dir
+        }
+      }
+      // Also prune stale files inside OS-temp fallback caches (legacy + per-user isolated dir)
+      const uidTag = typeof process.getuid === 'function' ? String(process.getuid()) : 'user';
+      const userTmpRoot = path.join(tmpBase, `dramacut-${uidTag}`);
+      for (const base of [tmpBase, userTmpRoot]) {
+        for (const fbName of ['DramaCutEffectsOverlayProxyCache', 'DramaCutEffectsSFXCache']) {
+          const fbDir = path.join(base, fbName);
+          for (const f of walkFilesSafe(fbDir)) {
+            if (nowMs - f.mtimeMs > DEFAULT_PROXY_CACHE_MAX_AGE_MS) {
+              try {
+                fs.unlinkSync(f.fullPath);
+                freedBytes += f.size;
+                deletedFiles += 1;
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore unreadable os tmpdir
+    }
+  }
+
+  return { freedBytes, deletedFiles };
+}
+
+/**
+ * Garbage-collects unreferenced orphan custom Icons/SFX files under `storageRoot/EffectsAssets`
+ * older than `gracePeriodMs` (default 24h) so replacing custom assets never leaks disk space forever (BUG-055).
+ */
+export function pruneOrphanEffectsAssets(params: {
+  storageRoot?: string;
+  referencedPaths: Iterable<string>;
+  gracePeriodMs?: number;
+  nowMs?: number;
+}): { freedBytes: number; deletedFiles: number } {
+  const storageRoot = params.storageRoot ?? getStorageRoot();
+  const graceMs = params.gracePeriodMs ?? 24 * 3600 * 1000;
+  const nowMs = params.nowMs ?? Date.now();
+  const assetsDir = path.join(storageRoot, 'EffectsAssets');
+  if (!fs.existsSync(assetsDir)) return { freedBytes: 0, deletedFiles: 0 };
+
+  const norm = (p: string): string => {
+    try {
+      const real = fs.realpathSync(path.resolve(p));
+      return process.platform === 'win32' ? real.toLowerCase() : real;
+    } catch {
+      const res = path.resolve(p);
+      return process.platform === 'win32' ? res.toLowerCase() : res;
+    }
+  };
+  const referenced = new Set<string>();
+  for (const p of params.referencedPaths) {
+    if (p && typeof p === 'string' && p.trim()) {
+      referenced.add(norm(p.trim()));
+    }
+  }
+
+  let freedBytes = 0;
+  let deletedFiles = 0;
+  for (const file of walkFilesSafe(assetsDir)) {
+    if (referenced.has(norm(file.fullPath))) continue;
+    if (nowMs - file.mtimeMs < graceMs) continue;
+    try {
+      fs.unlinkSync(file.fullPath);
+      freedBytes += file.size;
+      deletedFiles += 1;
+    } catch {
+      // ignore locked/protected files
+    }
+  }
   return { freedBytes, deletedFiles };
 }

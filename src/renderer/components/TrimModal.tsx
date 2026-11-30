@@ -37,11 +37,20 @@ import {
   roundTrimTime
 } from '@shared/trim-utils';
 import {
+  isComposingEvent,
+  isEditableKeyboardTarget,
+  matchPhysicalKey
+} from '@shared/shortcuts';
+import {
   getCurrentProject,
   runStudioAction,
   useStudioStore,
   type TrimModalTarget
 } from '../store/useStudioStore';
+import {
+  computeCanvasBackingSize,
+  useDevicePixelRatio
+} from '../hooks/useDevicePixelRatio';
 
 type PlayMode = 'range' | 'free' | 'prerollIn' | 'prerollOut';
 type ZoomPreset = '10' | '30' | '60' | 'full' | 'custom';
@@ -104,12 +113,13 @@ export const TrimModal: React.FC = () => {
     return `append:${trimTarget.sourceID}:${trimTarget.start}:${trimTarget.end}:${trimTarget.initialPlayhead ?? ''}`;
   }, [trimTarget]);
 
-  const duration = Math.max(0.5, source?.duration ?? 10);
+  const duration = Math.max(0.05, source?.duration ?? 10);
   const isDark = resolveIsDark(
     snapshot?.displaySettings.appearance ?? '黑夜模式',
     systemPrefersDark
   );
   const palette = useMemo(() => getPalette(isDark), [isDark]);
+  const devicePixelRatio = useDevicePixelRatio();
 
   // Core editable clip state
   const [start, setStart] = useState(0);
@@ -226,9 +236,10 @@ export const TrimModal: React.FC = () => {
   // Initialize state whenever a new target (or clip via Prev/Next) is opened
   useEffect(() => {
     if (!trimTarget || !targetIdentityKey || !source) return;
-    const dur = Math.max(0.5, source.duration ?? 10);
-    const s = roundTrimTime(clampTrimTime(trimTarget.start, 0, Math.max(0, dur - TRIM_MIN_CLIP_DURATION)));
-    const e = roundTrimTime(clampTrimTime(trimTarget.end, s + TRIM_MIN_CLIP_DURATION, dur));
+    const dur = Math.max(0.05, source.duration ?? 10);
+    const effMin = Math.min(TRIM_MIN_CLIP_DURATION, dur);
+    const s = roundTrimTime(clampTrimTime(trimTarget.start, 0, Math.max(0, dur - effMin)));
+    const e = roundTrimTime(clampTrimTime(trimTarget.end, s + effMin, dur));
     const initPlayhead =
       trimTarget.kind === 'appendFromSource'
         ? clampTrimTime(trimTarget.initialPlayhead ?? s, 0, dur)
@@ -420,6 +431,7 @@ export const TrimModal: React.FC = () => {
           // ignore
         }
         void v.play().catch(() => {
+          isPlayingRef.current = false;
           setIsPlaying(false);
         });
       }
@@ -638,23 +650,29 @@ export const TrimModal: React.FC = () => {
     [setTrimTarget, stopPlayback, submitting]
   );
 
-  // Keyboard shortcuts
+  // Keyboard shortcuts (only active when modal is actually rendered - BUG-043 / DESK-012)
   useEffect(() => {
-    if (!targetIdentityKey) return;
+    if (!targetIdentityKey || !source || !project) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Alt') altPressedRef.current = true;
-      const el = e.target as HTMLElement | null;
-      const tag = el?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (isComposingEvent(e)) return;
+      if (isEditableKeyboardTarget(e.target)) return;
 
-      if (e.code === 'Escape') {
+      if (e.code === 'Escape' || e.key === 'Escape') {
         e.preventDefault();
         if (guardAction) {
           setGuardAction(null);
         } else {
           requestClose();
         }
-      } else if (e.code === 'Space') {
+        return;
+      }
+
+      // Block transport & trim hotkeys while the unsaved-changes confirmation dialog is open (DESK-012)
+      if (guardAction) return;
+
+      if (e.code === 'Space') {
+        if (e.repeat) return;
         e.preventDefault();
         startPlayback(e.shiftKey ? 'free' : 'range');
       } else if (e.code === 'ArrowLeft') {
@@ -667,10 +685,10 @@ export const TrimModal: React.FC = () => {
         stopPlayback();
         const step = e.shiftKey ? 0.5 : TRIM_FRAME_STEP;
         seekTo(playheadRef.current + step, true);
-      } else if (e.key === '[') {
+      } else if (matchPhysicalKey(e, 'BracketLeft', ['[', '【'])) {
         e.preventDefault();
         applySmartStart(playheadRef.current);
-      } else if (e.key === ']') {
+      } else if (matchPhysicalKey(e, 'BracketRight', [']', '】'])) {
         e.preventDefault();
         applySmartEnd(playheadRef.current);
       }
@@ -678,11 +696,16 @@ export const TrimModal: React.FC = () => {
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.key === 'Alt') altPressedRef.current = false;
     };
+    const onBlur = () => {
+      altPressedRef.current = false;
+    };
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
     };
   }, [
     applySmartEnd,
@@ -692,7 +715,9 @@ export const TrimModal: React.FC = () => {
     seekTo,
     startPlayback,
     stopPlayback,
-    targetIdentityKey
+    targetIdentityKey,
+    source,
+    project
   ]);
 
   // =========================================================================
@@ -705,14 +730,14 @@ export const TrimModal: React.FC = () => {
     const rect = wrap.getBoundingClientRect();
     const w = Math.max(260, Math.floor(rect.width));
     const h = Math.max(96, Math.floor(rect.height));
-    const dpr = window.devicePixelRatio || 1;
-    if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
-      canvas.width = w * dpr;
-      canvas.height = h * dpr;
+    const backing = computeCanvasBackingSize(w, h, devicePixelRatio);
+    if (canvas.width !== backing.width || canvas.height !== backing.height) {
+      canvas.width = backing.width;
+      canvas.height = backing.height;
     }
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.setTransform(backing.scaleX, 0, 0, backing.scaleY, 0, 0);
 
     const span = Math.max(0.5, viewMax - viewMin);
     const timeToX = (t: number) => ((t - viewMin) / span) * w;
@@ -914,19 +939,23 @@ export const TrimModal: React.FC = () => {
       ctx.closePath();
       ctx.fill();
     }
-  }, [duration, end, isDark, palette, playhead, project, segments, start, viewMax, viewMin, waveform]);
+  }, [devicePixelRatio, duration, end, isDark, palette, playhead, project, segments, start, viewMax, viewMin, waveform]);
+
+  const drawTimelineRef = useRef(drawTimeline);
+  drawTimelineRef.current = drawTimeline;
 
   useEffect(() => {
     drawTimeline();
   }, [drawTimeline]);
 
+  // Register ResizeObserver only on mount / target change — never tear down at 60 FPS during playback (BUG-054)
   useEffect(() => {
     const wrap = timelineWrapRef.current;
     if (!wrap || typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(() => drawTimeline());
+    const ro = new ResizeObserver(() => drawTimelineRef.current());
     ro.observe(wrap);
     return () => ro.disconnect();
-  }, [drawTimeline, targetIdentityKey]);
+  }, [targetIdentityKey]);
 
   // Wheel zoom listener (non-passive so we prevent scroll)
   useEffect(() => {
@@ -1052,7 +1081,7 @@ export const TrimModal: React.FC = () => {
       const nextIn = roundTrimTime(
         clampTrimTime(dragOriginRef.current.origStart + delta, 0, Math.max(0, durationRef.current - clipDur))
       );
-      const nextOut = roundTrimTime(nextIn + clipDur);
+      const nextOut = Math.min(durationRef.current, roundTrimTime(nextIn + clipDur));
       setStart(nextIn);
       setEnd(nextOut);
       seekTo(nextIn);
@@ -2227,7 +2256,7 @@ export const TrimModal: React.FC = () => {
                     onChange={(e) => setTimeFieldDraft(e.target.value)}
                     onBlur={() => commitTimeField('in')}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter') commitTimeField('in');
+                      if (e.key === 'Enter' && !e.nativeEvent.isComposing) commitTimeField('in');
                       if (e.key === 'Escape') setEditingTimeField(null);
                     }}
                     style={{ width: 76, padding: '2px 6px', textAlign: 'center' }}
@@ -2328,7 +2357,7 @@ export const TrimModal: React.FC = () => {
                     onChange={(e) => setTimeFieldDraft(e.target.value)}
                     onBlur={() => commitTimeField('out')}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter') commitTimeField('out');
+                      if (e.key === 'Enter' && !e.nativeEvent.isComposing) commitTimeField('out');
                       if (e.key === 'Escape') setEditingTimeField(null);
                     }}
                     style={{ width: 76, padding: '2px 6px', textAlign: 'center' }}
@@ -2525,11 +2554,12 @@ export const TrimModal: React.FC = () => {
                 你已调整了入出点、角色或备注，直接离开会丢失本次未保存的改动。
               </div>
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                <button className="dc-btn dc-btn-xs" onClick={() => setGuardAction(null)}>
+                <button className="dc-btn dc-btn-xs" disabled={submitting} onClick={() => setGuardAction(null)}>
                   继续编辑
                 </button>
                 <button
                   className="dc-btn dc-btn-xs dc-btn-danger"
+                  disabled={submitting}
                   onClick={() => {
                     const action = guardAction;
                     setGuardAction(null);

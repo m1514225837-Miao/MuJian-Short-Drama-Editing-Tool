@@ -31,7 +31,9 @@ import {
   normalizeEffectsSubtitleConfig
 } from '../shared/effects-v2';
 import { NarrativeRoleResolver, TranslationTarget } from '../shared/episode-parser';
+import { normalizeDramaFocusStyle } from '../shared/analysis-config';
 import { DEFAULT_PROJECT_NAME, inferExportRecordModule } from '../shared/export-naming';
+import { normalizeExportReviewStatus } from '../shared/project-review';
 import {
   getDefaultExportFolderPath,
   getDefaultMediaLibraryFolderPath,
@@ -39,6 +41,7 @@ import {
   getStorageRoot,
   normalizeMediaLibraryRoot
 } from './paths';
+import { isPlainObject, readJsonFileStripBom, safeFiniteNumber } from './security-utils';
 
 const SWIFT_EPOCH_OFFSET_SEC = 978307200; // 2001-01-01T00:00:00Z
 
@@ -65,6 +68,8 @@ export function createDefaultProject(name = DEFAULT_PROJECT_NAME): Project {
     exports: [],
     focusStyle: '均衡综合',
     customFocusPrompt: '',
+    storyContext: '',
+    analysisVisionDetail: 'standard',
     translationTarget: 'zh',
     showTranslation: true,
     stitch: {
@@ -102,6 +107,8 @@ export function createDefaultProject(name = DEFAULT_PROJECT_NAME): Project {
     },
     lastError: null,
     lastFailedStage: null,
+    pinned: false,
+    archived: false,
     createdAt: now,
     updatedAt: now
   };
@@ -116,6 +123,7 @@ export function createDefaultLibrary(): Library {
     sharedEffectsPresets: [],
     sharedEffectsTemplates: [],
     sharedTextStylePresets: [],
+    sharedAnalysisPromptPresets: [],
     effectsPoolMeta: defaultEffectsPoolMeta()
   };
 }
@@ -152,6 +160,63 @@ function sleepSyncMs(ms: number): void {
   }
 }
 
+export function renameFileWithRetrySync(srcPath: string, destPath: string, attempts = 4): void {
+  let lastErr: unknown = null;
+  const maxAttempts = Math.max(1, attempts);
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      fs.renameSync(srcPath, destPath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if ((code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') && attempt < maxAttempts - 1) {
+        sleepSyncMs(25 * (attempt + 1));
+        continue;
+      }
+      throw err;
+    }
+  }
+  if (lastErr) throw lastErr;
+}
+
+function canonicalizePathForCompare(target: string): string {
+  const abs = path.resolve(target);
+  let resolved = abs;
+  try {
+    resolved = fs.realpathSync(abs);
+  } catch {
+    try {
+      const parentReal = fs.realpathSync(path.dirname(abs));
+      resolved = path.join(parentReal, path.basename(abs));
+    } catch {
+      resolved = abs;
+    }
+  }
+  return process.platform === 'win32' || process.platform === 'darwin'
+    ? resolved.toLowerCase()
+    : resolved;
+}
+
+/**
+ * Cross-platform same-file check resilient to case-insensitive filesystems (APFS/NTFS)
+ * and symlinks/hard links.
+ */
+export function isSameFilePath(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  if (canonicalizePathForCompare(a) === canonicalizePathForCompare(b)) return true;
+  try {
+    const sa = fs.statSync(a);
+    const sb = fs.statSync(b);
+    if (sa.ino !== 0 && sb.ino !== 0 && sa.dev === sb.dev && sa.ino === sb.ino) {
+      return true;
+    }
+  } catch {
+    // One or both paths may not exist yet
+  }
+  return false;
+}
+
 export function writeFileAtomicSync(
   filePath: string,
   content: string | Buffer,
@@ -169,22 +234,7 @@ export function writeFileAtomicSync(
     fs.closeSync(fd);
     fd = null;
 
-    let lastErr: unknown = null;
-    for (let attempt = 0; attempt < 4; attempt++) {
-      try {
-        fs.renameSync(tmpPath, filePath);
-        return;
-      } catch (err) {
-        lastErr = err;
-        const code = (err as NodeJS.ErrnoException)?.code;
-        if ((code === 'EPERM' || code === 'EBUSY') && attempt < 3) {
-          sleepSyncMs(25 * (attempt + 1));
-          continue;
-        }
-        throw err;
-      }
-    }
-    if (lastErr) throw lastErr;
+    renameFileWithRetrySync(tmpPath, filePath, 4);
   } catch (err) {
     if (fd !== null) {
       try {
@@ -205,7 +255,7 @@ export function writeFileAtomicSync(
 export async function writeFileAtomicAsync(
   filePath: string,
   content: string | Buffer,
-  options?: { mode?: number; shouldCommit?: () => boolean }
+  options?: { mode?: number; shouldCommit?: () => boolean; backupPath?: string }
 ): Promise<boolean> {
   const dir = path.dirname(filePath);
   const base = path.basename(filePath);
@@ -222,6 +272,8 @@ export async function writeFileAtomicAsync(
     await fh.close();
     fh = null;
 
+    // Critical section on JS main thread: zero await between shouldCommit() check
+    // and atomic rename so an in-flight async write can NEVER overwrite a newer flushSync().
     if (options?.shouldCommit && !options.shouldCommit()) {
       try {
         await fs.promises.unlink(tmpPath);
@@ -231,31 +283,16 @@ export async function writeFileAtomicAsync(
       return false;
     }
 
-    let lastErr: unknown = null;
-    for (let attempt = 0; attempt < 4; attempt++) {
-      if (options?.shouldCommit && !options.shouldCommit()) {
-        try {
-          await fs.promises.unlink(tmpPath);
-        } catch {
-          // ignore cleanup
-        }
-        return false;
-      }
+    if (options?.backupPath && fs.existsSync(filePath)) {
       try {
-        await fs.promises.rename(tmpPath, filePath);
-        return true;
-      } catch (err) {
-        lastErr = err;
-        const code = (err as NodeJS.ErrnoException)?.code;
-        if ((code === 'EPERM' || code === 'EBUSY') && attempt < 3) {
-          await new Promise((r) => setTimeout(r, 25 * (attempt + 1)));
-          continue;
-        }
-        throw err;
+        fs.copyFileSync(filePath, options.backupPath);
+      } catch {
+        // non-fatal backup failure
       }
     }
-    if (lastErr) throw lastErr;
-    return false;
+
+    renameFileWithRetrySync(tmpPath, filePath, 4);
+    return true;
   } catch (err) {
     if (fh !== null) {
       try {
@@ -357,24 +394,23 @@ export function matchesFileHash(filePath: string, expectedHash: string): boolean
 
 function hydrateSource(raw: Record<string, unknown>): Source {
   const segments = Array.isArray(raw.segments)
-    ? raw.segments.map((seg: Record<string, unknown>) => ({
-        start: Number(seg.start ?? 0),
-        end: Number(seg.end ?? 0),
+    ? raw.segments.filter(isPlainObject).map((seg) => ({
+        start: safeFiniteNumber(seg.start, 0, 0),
+        end: safeFiniteNumber(seg.end, 0, 0),
         text: String(seg.text ?? ''),
-        translations:
-          seg.translations && typeof seg.translations === 'object'
-            ? (seg.translations as Record<string, string>)
-            : {}
+        translations: isPlainObject(seg.translations)
+          ? (seg.translations as Record<string, string>)
+          : {}
       }))
     : [];
 
   const hydratePick = (p: Record<string, unknown>) => {
     const kind = String(p.kind ?? '');
     const reason = String(p.reason ?? '');
-    const score = Number(p.score ?? 80);
+    const score = safeFiniteNumber(p.score, 80, 0, 100);
     return {
-      start: Number(p.start ?? 0),
-      end: Number(p.end ?? 0),
+      start: safeFiniteNumber(p.start, 0, 0),
+      end: safeFiniteNumber(p.end, 0, 0),
       kind,
       reason,
       score,
@@ -386,99 +422,241 @@ function hydrateSource(raw: Record<string, unknown>): Source {
     id: String(raw.id ?? makeUUID()),
     path: String(raw.path ?? ''),
     hash: String(raw.hash ?? ''),
-    duration: Number(raw.duration ?? 0),
-    width: Number(raw.width ?? 720),
-    height: Number(raw.height ?? 1280),
-    tracks: Array.isArray(raw.tracks) ? (raw.tracks as Source['tracks']) : [],
-    audio: raw.audio !== undefined ? (raw.audio as number | null) : null,
-    episode: Number(raw.episode ?? 1),
+    duration: safeFiniteNumber(raw.duration, 0, 0),
+    width: Math.round(safeFiniteNumber(raw.width, 720, 1)),
+    height: Math.round(safeFiniteNumber(raw.height, 1280, 1)),
+    tracks: Array.isArray(raw.tracks)
+      ? (raw.tracks.filter(isPlainObject) as unknown as Source['tracks'])
+      : [],
+    audio:
+      typeof raw.audio === 'number' && Number.isInteger(raw.audio) && raw.audio >= 0
+        ? raw.audio
+        : null,
+    episode: Math.max(1, Math.round(safeFiniteNumber(raw.episode, 1, 1))),
     forcedLanguage: String(raw.forcedLanguage ?? ''),
     segments,
-    languages: Array.isArray(raw.languages) ? (raw.languages as string[]) : [],
-    through: Number(raw.through ?? 0),
+    languages: Array.isArray(raw.languages)
+      ? raw.languages.filter((x): x is string => typeof x === 'string')
+      : [],
+    through: safeFiniteNumber(raw.through, 0, 0),
     proposed: Array.isArray(raw.proposed)
-      ? raw.proposed.map((p) => hydratePick(p as Record<string, unknown>))
+      ? raw.proposed.filter(isPlainObject).map((p) => hydratePick(p))
       : null,
-    visualThrough: Number(raw.visualThrough ?? 0),
+    visualThrough: safeFiniteNumber(raw.visualThrough, 0, 0),
     reviewed: Array.isArray(raw.reviewed)
-      ? raw.reviewed.map((p) => hydratePick(p as Record<string, unknown>))
+      ? raw.reviewed.filter(isPlainObject).map((p) => hydratePick(p))
       : [],
     highlights: Array.isArray(raw.highlights)
-      ? raw.highlights.map((c: Record<string, unknown>) => ({
+      ? raw.highlights.filter(isPlainObject).map((c) => ({
           id: String(c.id ?? makeUUID()),
           source: String(c.source ?? ''),
-          audio: c.audio !== undefined ? (c.audio as number | null) : null,
-          pick: hydratePick((c.pick ?? {}) as Record<string, unknown>)
+          audio:
+            typeof c.audio === 'number' && Number.isInteger(c.audio) && c.audio >= 0
+              ? c.audio
+              : null,
+          pick: hydratePick(isPlainObject(c.pick) ? c.pick : {})
         }))
       : null,
-    error: raw.error !== undefined ? (raw.error as string | null) : null,
-    voiceCost: Number(raw.voiceCost ?? 0),
-    bailianTask: (raw.bailianTask as Source['bailianTask']) ?? null,
-    aiCost: Number(raw.aiCost ?? 0),
-    inputTokens: Number(raw.inputTokens ?? 0),
-    outputTokens: Number(raw.outputTokens ?? 0),
-    analysisRevision: Number(raw.analysisRevision ?? 0),
+    error: typeof raw.error === 'string' ? raw.error : null,
+    voiceCost: safeFiniteNumber(raw.voiceCost, 0, 0),
+    bailianTask: isPlainObject(raw.bailianTask)
+      ? (raw.bailianTask as unknown as Source['bailianTask'])
+      : null,
+    aiCost: safeFiniteNumber(raw.aiCost, 0, 0),
+    inputTokens: Math.round(safeFiniteNumber(raw.inputTokens, 0, 0)),
+    outputTokens: Math.round(safeFiniteNumber(raw.outputTokens, 0, 0)),
+    analysisRevision: Math.round(safeFiniteNumber(raw.analysisRevision, 0, 0)),
     displaySuffix: String(raw.displaySuffix ?? '')
+  };
+}
+
+function hydratePick(p: Record<string, unknown>) {
+  const kind = String(p.kind ?? '');
+  const reason = String(p.reason ?? '');
+  const score = safeFiniteNumber(p.score, 80, 0, 100);
+  return {
+    start: safeFiniteNumber(p.start, 0, 0),
+    end: safeFiniteNumber(p.end, 0, 0),
+    kind,
+    reason,
+    score,
+    role: NarrativeRoleResolver.resolve(p.role as string | undefined, kind, reason, score)
+  };
+}
+
+function hydrateClipEntry(raw: Record<string, unknown>): Project['clips'][number] {
+  return {
+    ...(raw as unknown as Project['clips'][number]),
+    id: String(raw.id ?? makeUUID()),
+    source: String(raw.source ?? ''),
+    audio:
+      typeof raw.audio === 'number' && Number.isInteger(raw.audio) && raw.audio >= 0
+        ? raw.audio
+        : null,
+    pick: hydratePick(isPlainObject(raw.pick) ? raw.pick : {})
+  };
+}
+
+function hydrateEffectsLayer(raw: Record<string, unknown>): Project['effects']['layers'][number] {
+  const base = raw as unknown as Project['effects']['layers'][number];
+  const out: Record<string, unknown> = {
+    ...raw,
+    id: typeof raw.id === 'string' && raw.id.trim() ? raw.id : makeUUID(),
+    name: typeof raw.name === 'string' ? raw.name : '图层',
+    visible: raw.visible !== undefined ? Boolean(raw.visible) : true,
+    locked: Boolean(raw.locked),
+    zIndex: Math.round(safeFiniteNumber(raw.zIndex, 0, -9999, 9999)),
+    startOffset: safeFiniteNumber(raw.startOffset, 0, 0, 86400),
+    duration: safeFiniteNumber(raw.duration, 3, 0.05, 86400),
+    x: safeFiniteNumber(raw.x, 50, -200, 300),
+    y: safeFiniteNumber(raw.y, 50, -200, 300),
+    width: safeFiniteNumber(raw.width, 80, 1, 300),
+    height: safeFiniteNumber(raw.height, 20, 1, 300),
+    scale: safeFiniteNumber(raw.scale, 1, 0.05, 5),
+    opacity: safeFiniteNumber(raw.opacity, 1, 0, 1)
+  };
+  if (raw.volume !== undefined) out.volume = safeFiniteNumber(raw.volume, 1, 0, 4);
+  if (raw.playbackRate !== undefined) out.playbackRate = safeFiniteNumber(raw.playbackRate, 1, 0.25, 4);
+  if (raw.fontSize !== undefined) out.fontSize = safeFiniteNumber(raw.fontSize, 42, 8, 360);
+  if (raw.letterSpacing !== undefined) out.letterSpacing = safeFiniteNumber(raw.letterSpacing, 0, -20, 100);
+  if (raw.lineHeight !== undefined) out.lineHeight = safeFiniteNumber(raw.lineHeight, 1.32, 0.6, 3);
+  if (raw.strokeWidth !== undefined) out.strokeWidth = safeFiniteNumber(raw.strokeWidth, 0, 0, 40);
+  if (raw.shadowBlur !== undefined) out.shadowBlur = safeFiniteNumber(raw.shadowBlur, 0, 0, 60);
+  if (raw.bgAlpha !== undefined) out.bgAlpha = safeFiniteNumber(raw.bgAlpha, 0.6, 0, 1);
+  if (raw.bgRadius !== undefined) out.bgRadius = safeFiniteNumber(raw.bgRadius, 12, 0, 100);
+  if (raw.fadeInDuration !== undefined) out.fadeInDuration = safeFiniteNumber(raw.fadeInDuration, 0, 0, 10);
+  if (raw.fadeOutDuration !== undefined) out.fadeOutDuration = safeFiniteNumber(raw.fadeOutDuration, 0, 0, 10);
+  if (raw.animDuration !== undefined) out.animDuration = safeFiniteNumber(raw.animDuration, 0.35, 0.05, 5);
+  if (raw.mediaTrimStart !== undefined) out.mediaTrimStart = safeFiniteNumber(raw.mediaTrimStart, 0, 0, 86400);
+  if (raw.mediaTrimEnd !== undefined && raw.mediaTrimEnd !== null) {
+    out.mediaTrimEnd = safeFiniteNumber(raw.mediaTrimEnd, 0, 0, 86400);
+  }
+  if (Array.isArray(raw.keyframes)) {
+    out.keyframes = raw.keyframes.filter(isPlainObject).map((kf) => ({
+      ...kf,
+      id: typeof kf.id === 'string' && kf.id.trim() ? kf.id : makeUUID(),
+      time: safeFiniteNumber(kf.time, 0, 0, 86400),
+      ...(kf.x !== undefined ? { x: safeFiniteNumber(kf.x, Number(out.x), -200, 300) } : {}),
+      ...(kf.y !== undefined ? { y: safeFiniteNumber(kf.y, Number(out.y), -200, 300) } : {}),
+      ...(kf.width !== undefined ? { width: safeFiniteNumber(kf.width, Number(out.width), 1, 300) } : {}),
+      ...(kf.height !== undefined ? { height: safeFiniteNumber(kf.height, Number(out.height), 1, 300) } : {}),
+      ...(kf.scale !== undefined ? { scale: safeFiniteNumber(kf.scale, Number(out.scale), 0.05, 5) } : {}),
+      ...(kf.opacity !== undefined ? { opacity: safeFiniteNumber(kf.opacity, Number(out.opacity), 0, 1) } : {})
+    }));
+  } else if (raw.keyframes !== undefined) {
+    delete out.keyframes;
+  }
+  return out as unknown as typeof base;
+}
+
+function hydrateEffectsVideoItem(raw: Record<string, unknown>): Project['effects']['items'][number] {
+  const duration = safeFiniteNumber(raw.duration, 0, 0, 86400);
+  const cues = Array.isArray(raw.subtitleCues)
+    ? raw.subtitleCues.filter(isPlainObject).map((c) => {
+        const start = safeFiniteNumber(c.start, 0, 0, 86400);
+        const end = safeFiniteNumber(c.end, start + 0.5, start + 0.05, 86400);
+        return {
+          ...(c as unknown as NonNullable<Project['effects']['items'][number]['subtitleCues']>[number]),
+          id: typeof c.id === 'string' && c.id.trim() ? c.id : makeUUID(),
+          start,
+          end,
+          text: typeof c.text === 'string' ? c.text : '',
+          enabled: c.enabled !== undefined ? Boolean(c.enabled) : true,
+          coverOriginal: Boolean(c.coverOriginal)
+        };
+      })
+    : undefined;
+  return {
+    ...(raw as unknown as Project['effects']['items'][number]),
+    id: typeof raw.id === 'string' && raw.id.trim() ? raw.id : makeUUID(),
+    name: typeof raw.name === 'string' ? raw.name : '未命名视频',
+    path: typeof raw.path === 'string' ? raw.path : '',
+    duration,
+    width: Math.round(safeFiniteNumber(raw.width, 1080, 0, 16384)),
+    height: Math.round(safeFiniteNumber(raw.height, 1920, 0, 16384)),
+    ...(cues !== undefined ? { subtitleCues: cues } : {})
   };
 }
 
 function hydrateProject(raw: Record<string, unknown>): Project {
   const def = createDefaultProject(String(raw.name ?? DEFAULT_PROJECT_NAME));
-  const rawEffects = (raw.effects ?? {}) as Record<string, unknown>;
-  const rawItems = Array.isArray(rawEffects.items) ? rawEffects.items : [];
-  const rawOverlays = Array.isArray(rawEffects.overlayItems) ? rawEffects.overlayItems : [];
+  const rawEffects = isPlainObject(raw.effects) ? raw.effects : {};
+  const rawItems = Array.isArray(rawEffects.items)
+    ? rawEffects.items.filter(isPlainObject).map((it) => hydrateEffectsVideoItem(it))
+    : [];
+  const rawOverlays = Array.isArray(rawEffects.overlayItems)
+    ? rawEffects.overlayItems.filter(isPlainObject)
+    : [];
 
   let effectsMode = rawEffects.mode as Project['effects']['mode'] | undefined;
   if (!effectsMode) {
     effectsMode = rawItems.length > 0 && rawOverlays.length === 0 ? '内置生成模板' : '特效视频叠加';
   }
 
-  const rawStitch = (raw.stitch ?? {}) as Record<string, unknown>;
+  const rawStitch = isPlainObject(raw.stitch) ? raw.stitch : {};
+  const rawStitchSlots = Array.isArray(rawStitch.slots)
+    ? rawStitch.slots.filter(isPlainObject).map((slot) => ({
+        ...(slot as unknown as Project['stitch']['slots'][number]),
+        items: Array.isArray(slot.items)
+          ? (slot.items.filter(isPlainObject) as unknown as Project['stitch']['slots'][number]['items'])
+          : []
+      }))
+    : [];
 
   return {
     ...def,
     id: String(raw.id ?? def.id),
     name: String(raw.name ?? def.name),
     sources: Array.isArray(raw.sources)
-      ? raw.sources.map((s) => hydrateSource(s as Record<string, unknown>))
+      ? raw.sources.filter(isPlainObject).map((s) => hydrateSource(s))
       : [],
-    clips: Array.isArray(raw.clips) ? (raw.clips as Project['clips']) : [],
+    clips: Array.isArray(raw.clips)
+      ? raw.clips.filter(isPlainObject).map((c) => hydrateClipEntry(c))
+      : [],
     versions: Array.isArray(raw.versions)
-      ? raw.versions.map((v: Record<string, unknown>) => ({
+      ? raw.versions.filter(isPlainObject).map((v) => ({
           id: String(v.id ?? makeUUID()),
           date: decodeDateValue(v.date),
-          clips: Array.isArray(v.clips) ? (v.clips as Project['clips']) : []
+          clips: Array.isArray(v.clips)
+            ? v.clips.filter(isPlainObject).map((c) => hydrateClipEntry(c))
+            : []
         }))
       : [],
-    target: Number(raw.target ?? 60),
-    budget: Number(raw.budget ?? 1),
+    target: safeFiniteNumber(raw.target, 60, 1, 7200),
+    budget: safeFiniteNumber(raw.budget, 1, 0, 100000),
     preferredCutStyle: (raw.preferredCutStyle as Project['preferredCutStyle']) ?? null,
     candidateScope: (raw.candidateScope as Project['candidateScope']) ?? '跨集混剪',
     lastCandidateSourceIDs: Array.isArray(raw.lastCandidateSourceIDs)
-      ? (raw.lastCandidateSourceIDs as string[])
+      ? raw.lastCandidateSourceIDs.filter((x): x is string => typeof x === 'string')
       : [],
     montageCandidates: Array.isArray(raw.montageCandidates)
-      ? raw.montageCandidates.map((c: Record<string, unknown>) => ({
+      ? raw.montageCandidates.filter(isPlainObject).map((c) => ({
           ...(c as unknown as Project['montageCandidates'][number]),
+          clips: Array.isArray(c.clips)
+            ? c.clips.filter(isPlainObject).map((cl) => hydrateClipEntry(cl))
+            : [],
           createdAt: decodeDateValue(c.createdAt)
         }))
       : [],
-    activeCandidateID: (raw.activeCandidateID as string | null) ?? null,
-    variationCounter: Number(raw.variationCounter ?? 0),
+    activeCandidateID: typeof raw.activeCandidateID === 'string' ? raw.activeCandidateID : null,
+    variationCounter: Math.max(0, Math.round(safeFiniteNumber(raw.variationCounter, 0, 0))),
     exports: Array.isArray(raw.exports)
-      ? raw.exports.map((e: Record<string, unknown>) => {
+      ? raw.exports.filter(isPlainObject).map((e) => {
           const base = {
             ...(e as unknown as Project['exports'][number]),
             createdAt: decodeDateValue(e.createdAt)
           };
           return {
             ...base,
-            module: inferExportRecordModule(base)
+            module: inferExportRecordModule(base),
+            reviewStatus: normalizeExportReviewStatus(e.reviewStatus)
           };
         })
       : [],
-    focusStyle: (raw.focusStyle as Project['focusStyle']) ?? '均衡综合',
+    focusStyle: normalizeDramaFocusStyle(raw.focusStyle),
     customFocusPrompt: String(raw.customFocusPrompt ?? ''),
+    storyContext: String(raw.storyContext ?? ''),
+    analysisVisionDetail: raw.analysisVisionDetail === 'high' ? 'high' : 'standard',
     translationTarget: (() => {
       const rawTarget = String(raw.translationTarget ?? 'zh').trim();
       if (!rawTarget || rawTarget === '__custom__') return 'zh';
@@ -488,29 +666,33 @@ function hydrateProject(raw: Record<string, unknown>): Project {
     stitch: {
       ...def.stitch,
       ...(rawStitch as Partial<Project['stitch']>),
+      randomCount: Math.round(safeFiniteNumber(rawStitch.randomCount, def.stitch.randomCount, 1, 300)),
       activeTemplateID:
         rawStitch.activeTemplateID !== undefined
           ? (rawStitch.activeTemplateID as string | null)
-          : Array.isArray(rawStitch.slots) && rawStitch.slots.length > 0
+          : rawStitchSlots.length > 0
             ? null
             : def.stitch.activeTemplateID,
       activeTemplateName:
         rawStitch.activeTemplateName !== undefined
           ? (rawStitch.activeTemplateName as string | null)
-          : Array.isArray(rawStitch.slots) && rawStitch.slots.length > 0
+          : rawStitchSlots.length > 0
             ? null
             : def.stitch.activeTemplateName,
       activeTemplateKind:
         rawStitch.activeTemplateKind !== undefined
           ? (rawStitch.activeTemplateKind as Project['stitch']['activeTemplateKind'])
-          : Array.isArray(rawStitch.slots) && rawStitch.slots.length > 0
+          : rawStitchSlots.length > 0
             ? null
             : def.stitch.activeTemplateKind,
-      slots: Array.isArray(rawStitch.slots) && rawStitch.slots.length > 0
-        ? (rawStitch.slots as Project['stitch']['slots'])
-        : def.stitch.slots,
+      slots: rawStitchSlots.length > 0 ? rawStitchSlots : def.stitch.slots,
       combinations: Array.isArray(rawStitch.combinations)
-        ? (rawStitch.combinations as Project['stitch']['combinations'])
+        ? rawStitch.combinations.filter(isPlainObject).map((combo) => ({
+            ...(combo as unknown as Project['stitch']['combinations'][number]),
+            segments: Array.isArray(combo.segments)
+              ? (combo.segments.filter(isPlainObject) as unknown as Project['stitch']['combinations'][number]['segments'])
+              : []
+          }))
         : []
     },
     effects: {
@@ -519,36 +701,184 @@ function hydrateProject(raw: Record<string, unknown>): Project {
       mode: effectsMode,
       config: {
         ...def.effects.config,
-        ...((rawEffects.config ?? {}) as Partial<Project['effects']['config']>),
+        ...(isPlainObject(rawEffects.config)
+          ? (rawEffects.config as Partial<Project['effects']['config']>)
+          : {}),
         toggles: {
           ...def.effects.config.toggles,
-          ...(((rawEffects.config as Record<string, unknown> | undefined)?.toggles ?? {}) as Partial<
-            Project['effects']['config']['toggles']
-          >)
+          ...(isPlainObject(rawEffects.config) && isPlainObject(rawEffects.config.toggles)
+            ? (rawEffects.config.toggles as Partial<Project['effects']['config']['toggles']>)
+            : {})
         }
       },
       overlaySettings: {
         ...def.effects.overlaySettings,
-        ...((rawEffects.overlaySettings ?? {}) as Partial<Project['effects']['overlaySettings']>)
+        ...(isPlainObject(rawEffects.overlaySettings)
+          ? (rawEffects.overlaySettings as Partial<Project['effects']['overlaySettings']>)
+          : {})
       },
+      items: rawItems,
+      overlayItems: rawOverlays as unknown as Project['effects']['overlayItems'],
       layers: Array.isArray(rawEffects.layers)
-        ? (rawEffects.layers as Project['effects']['layers'])
+        ? rawEffects.layers.filter(isPlainObject).map((l) => hydrateEffectsLayer(l))
         : [],
-      selectedLayerID: (rawEffects.selectedLayerID as string | null) ?? null,
-      activeTemplateName: (rawEffects.activeTemplateName as string | null) ?? null,
+      selectedLayerID:
+        typeof rawEffects.selectedLayerID === 'string' ? rawEffects.selectedLayerID : null,
+      activeTemplateName:
+        typeof rawEffects.activeTemplateName === 'string' ? rawEffects.activeTemplateName : null,
       subtitleConfig: normalizeEffectsSubtitleConfig(
         rawEffects.subtitleConfig as Partial<Project['effects']['subtitleConfig']> | null | undefined
       ),
-      originalVolume: Number(rawEffects.originalVolume ?? 1.0),
+      originalVolume: safeFiniteNumber(rawEffects.originalVolume, 1.0, 0, 4),
       smartDucking: rawEffects.smartDucking !== undefined ? Boolean(rawEffects.smartDucking) : true,
-      duckingFloorRatio: Number(rawEffects.duckingFloorRatio ?? 0.68),
+      duckingFloorRatio: safeFiniteNumber(rawEffects.duckingFloorRatio, 0.68, 0, 1),
       resolution: (rawEffects.resolution as Project['effects']['resolution']) ?? '1080×1920 高清竖屏',
       aspectFit: (rawEffects.aspectFit as Project['effects']['aspectFit']) ?? '模糊填充'
     },
-    lastError: (raw.lastError as string | null) ?? null,
-    lastFailedStage: (raw.lastFailedStage as string | null) ?? null,
+    lastError: typeof raw.lastError === 'string' ? raw.lastError : null,
+    lastFailedStage: typeof raw.lastFailedStage === 'string' ? raw.lastFailedStage : null,
+    extraVoiceCost: safeFiniteNumber(raw.extraVoiceCost, 0, 0),
+    extraAiCost: safeFiniteNumber(raw.extraAiCost, 0, 0),
+    pinned: Boolean(raw.pinned),
+    archived: Boolean(raw.archived),
     createdAt: decodeDateValue(raw.createdAt, def.createdAt),
     updatedAt: decodeDateValue(raw.updatedAt, def.updatedAt)
+  };
+}
+
+function parseLibraryFileStrict(filePath: string): Library {
+  const parsed: unknown = readJsonFileStripBom(filePath);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('library.json 顶层结构损坏。');
+  }
+  const raw = parsed as Record<string, unknown>;
+  if (raw.projects !== undefined && !Array.isArray(raw.projects)) {
+    throw new Error('projects 字段格式损坏。');
+  }
+  const rawProjectsList = Array.isArray(raw.projects) ? raw.projects : [];
+  const projectsRaw = rawProjectsList.filter(
+    (item): item is Record<string, unknown> =>
+      Boolean(item && typeof item === 'object' && !Array.isArray(item))
+  );
+  if (rawProjectsList.length > 0 && projectsRaw.length === 0) {
+    throw new Error('projects 数组条目损坏，已停止加载以防覆盖原数据。');
+  }
+  const projects =
+    projectsRaw.length > 0
+      ? projectsRaw.map((p) => hydrateProject(p))
+      : [createDefaultProject()];
+  const rawCurrent = Number(raw.current ?? 0);
+  if (!Number.isFinite(rawCurrent) || !Number.isInteger(rawCurrent)) {
+    throw new Error('项目索引损坏。请恢复本地项目备份。');
+  }
+  const current = Math.max(0, Math.min(projects.length - 1, rawCurrent));
+  const sharedPool = Array.isArray(raw.sharedStitchPool)
+    ? raw.sharedStitchPool
+        .filter(isPlainObject)
+        .map((item) => ({
+          ...(item as unknown as Library['sharedStitchPool'][number]),
+          createdAt: decodeDateValue(item.createdAt)
+        }))
+    : [];
+  const sharedStitchTemplates = Array.isArray(raw.sharedStitchTemplates)
+    ? raw.sharedStitchTemplates
+        .filter(isPlainObject)
+        .map((item) => {
+          const createdAt = decodeDateValue(item.createdAt);
+          const slots = Array.isArray(item.slots)
+            ? sanitizeTemplateSlotSpecs(item.slots as Library['sharedStitchTemplates'][number]['slots'])
+            : [];
+          return {
+            id: String(item.id ?? makeUUID()),
+            name: String(item.name ?? '未命名模版').trim() || '未命名模版',
+            description: String(item.description ?? ''),
+            slots,
+            createdAt,
+            updatedAt: decodeDateValue(item.updatedAt, createdAt)
+          };
+        })
+        .filter((tpl) => tpl.slots.length > 0)
+    : [];
+  const sharedPresets = Array.isArray(raw.sharedEffectsPresets)
+    ? raw.sharedEffectsPresets
+        .filter(isPlainObject)
+        .map((item) => ({
+          ...(item as unknown as Library['sharedEffectsPresets'][number]),
+          createdAt: decodeDateValue(item.createdAt)
+        }))
+    : [];
+  const sharedTemplates = Array.isArray(raw.sharedEffectsTemplates)
+    ? raw.sharedEffectsTemplates
+        .filter(isPlainObject)
+        .map((item) => ({
+          ...(item as unknown as Library['sharedEffectsTemplates'][number]),
+          layers: Array.isArray(item.layers)
+            ? item.layers.filter(isPlainObject).map((l) => hydrateEffectsLayer(l))
+            : [],
+          createdAt: decodeDateValue(item.createdAt)
+        }))
+    : [];
+  const sharedTextStylePresets = Array.isArray(raw.sharedTextStylePresets)
+    ? raw.sharedTextStylePresets
+        .filter(isPlainObject)
+        .map((item) => ({
+          ...(item as unknown as NonNullable<Library['sharedTextStylePresets']>[number]),
+          id: String(item.id ?? makeUUID()),
+          name: String(item.name ?? '自定义样式').trim() || '自定义样式',
+          builtin: false,
+          createdAt: decodeDateValue(item.createdAt)
+        }))
+    : [];
+  const sharedAnalysisPromptPresets = Array.isArray(raw.sharedAnalysisPromptPresets)
+    ? raw.sharedAnalysisPromptPresets
+        .filter(isPlainObject)
+        .map((item) => ({
+          id: String(item.id ?? makeUUID()),
+          name: String(item.name ?? '未命名指令模板').trim() || '未命名指令模板',
+          focusStyle: normalizeDramaFocusStyle(item.focusStyle),
+          storyContext: String(item.storyContext ?? ''),
+          customFocusPrompt: String(item.customFocusPrompt ?? ''),
+          createdAt: decodeDateValue(item.createdAt)
+        }))
+    : [];
+  const rawPoolMeta = (raw.effectsPoolMeta ?? {}) as Record<string, unknown>;
+  const effectsPoolMeta = normalizeEffectsPoolMeta({
+    assetTags:
+      rawPoolMeta.assetTags && typeof rawPoolMeta.assetTags === 'object'
+        ? (rawPoolMeta.assetTags as Record<string, string[]>)
+        : {},
+    verifiedAssets:
+      rawPoolMeta.verifiedAssets && typeof rawPoolMeta.verifiedAssets === 'object'
+        ? (rawPoolMeta.verifiedAssets as Record<string, boolean>)
+        : {},
+    tagPresets: {
+      ...structuredClone(DEFAULT_EFFECTS_TAG_PRESETS),
+      ...(rawPoolMeta.tagPresets && typeof rawPoolMeta.tagPresets === 'object'
+        ? (rawPoolMeta.tagPresets as Library['effectsPoolMeta']['tagPresets'])
+        : {})
+    },
+    tagCatalog: Array.isArray(rawPoolMeta.tagCatalog)
+      ? (rawPoolMeta.tagCatalog as Library['effectsPoolMeta']['tagCatalog'])
+      : undefined,
+    deletedBuiltinTagIds: Array.isArray(rawPoolMeta.deletedBuiltinTagIds)
+      ? (rawPoolMeta.deletedBuiltinTagIds as string[])
+      : undefined,
+    updatedAt:
+      typeof rawPoolMeta.updatedAt === 'number' && Number.isFinite(rawPoolMeta.updatedAt)
+        ? rawPoolMeta.updatedAt
+        : undefined
+  });
+
+  return {
+    projects,
+    current,
+    sharedStitchPool: sharedPool,
+    sharedStitchTemplates,
+    sharedEffectsPresets: sharedPresets,
+    sharedEffectsTemplates: sharedTemplates,
+    sharedTextStylePresets,
+    sharedAnalysisPromptPresets,
+    effectsPoolMeta
   };
 }
 
@@ -558,126 +888,56 @@ export function loadLibraryFromDisk(storageRoot = getStorageRoot()): {
   issue: string;
 } {
   const filePath = path.join(storageRoot, 'library.json');
+  const backupPath = `${filePath}.bak`;
   if (!fs.existsSync(filePath)) {
+    if (fs.existsSync(backupPath)) {
+      try {
+        const recovered = parseLibraryFileStrict(backupPath);
+        try {
+          writeFileAtomicSync(filePath, serializeLibraryForDisk(recovered));
+        } catch {
+          // non-fatal restore write
+        }
+        return {
+          library: recovered,
+          locked: false,
+          issue: '主项目库文件缺失，已自动从最近备份（library.json.bak）恢复。'
+        };
+      } catch {
+        // fall through to default library
+      }
+    }
     return { library: createDefaultLibrary(), locked: false, issue: '' };
   }
   try {
-    const parsed: unknown = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      throw new Error('library.json 顶层结构损坏。');
-    }
-    const raw = parsed as Record<string, unknown>;
-    if (raw.projects !== undefined && !Array.isArray(raw.projects)) {
-      throw new Error('projects 字段格式损坏。');
-    }
-    const projectsRaw = Array.isArray(raw.projects)
-      ? raw.projects.filter(
-          (item): item is Record<string, unknown> =>
-            Boolean(item && typeof item === 'object' && !Array.isArray(item))
-        )
-      : [];
-    const projects =
-      projectsRaw.length > 0
-        ? projectsRaw.map((p) => hydrateProject(p))
-        : [createDefaultProject()];
-    const rawCurrent = Number(raw.current ?? 0);
-    if (!Number.isFinite(rawCurrent) || !Number.isInteger(rawCurrent)) {
-      throw new Error('项目索引损坏。请恢复本地项目备份。');
-    }
-    const current = Math.max(0, Math.min(projects.length - 1, rawCurrent));
-    const sharedPool = Array.isArray(raw.sharedStitchPool)
-      ? raw.sharedStitchPool
-          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
-          .map((item) => ({
-            ...(item as unknown as Library['sharedStitchPool'][number]),
-            createdAt: decodeDateValue(item.createdAt)
-          }))
-      : [];
-    const sharedStitchTemplates = Array.isArray(raw.sharedStitchTemplates)
-      ? raw.sharedStitchTemplates
-          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
-          .map((item) => {
-            const createdAt = decodeDateValue(item.createdAt);
-            const slots = Array.isArray(item.slots)
-              ? sanitizeTemplateSlotSpecs(item.slots as Library['sharedStitchTemplates'][number]['slots'])
-              : [];
-            return {
-              id: String(item.id ?? makeUUID()),
-              name: String(item.name ?? '未命名模版').trim() || '未命名模版',
-              description: String(item.description ?? ''),
-              slots,
-              createdAt,
-              updatedAt: decodeDateValue(item.updatedAt, createdAt)
-            };
-          })
-          .filter((tpl) => tpl.slots.length > 0)
-      : [];
-    const sharedPresets = Array.isArray(raw.sharedEffectsPresets)
-      ? raw.sharedEffectsPresets
-          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
-          .map((item) => ({
-            ...(item as unknown as Library['sharedEffectsPresets'][number]),
-            createdAt: decodeDateValue(item.createdAt)
-          }))
-      : [];
-    const sharedTemplates = Array.isArray(raw.sharedEffectsTemplates)
-      ? raw.sharedEffectsTemplates
-          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
-          .map((item) => ({
-            ...(item as unknown as Library['sharedEffectsTemplates'][number]),
-            createdAt: decodeDateValue(item.createdAt)
-          }))
-      : [];
-    const sharedTextStylePresets = Array.isArray(raw.sharedTextStylePresets)
-      ? raw.sharedTextStylePresets
-          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
-          .map((item) => ({
-            ...(item as unknown as NonNullable<Library['sharedTextStylePresets']>[number]),
-            id: String(item.id ?? makeUUID()),
-            name: String(item.name ?? '自定义样式').trim() || '自定义样式',
-            builtin: false,
-            createdAt: decodeDateValue(item.createdAt)
-          }))
-      : [];
-    const rawPoolMeta = (raw.effectsPoolMeta ?? {}) as Record<string, unknown>;
-    const effectsPoolMeta = normalizeEffectsPoolMeta({
-      assetTags:
-        rawPoolMeta.assetTags && typeof rawPoolMeta.assetTags === 'object'
-          ? (rawPoolMeta.assetTags as Record<string, string[]>)
-          : {},
-      verifiedAssets:
-        rawPoolMeta.verifiedAssets && typeof rawPoolMeta.verifiedAssets === 'object'
-          ? (rawPoolMeta.verifiedAssets as Record<string, boolean>)
-          : {},
-      tagPresets: {
-        ...structuredClone(DEFAULT_EFFECTS_TAG_PRESETS),
-        ...(rawPoolMeta.tagPresets && typeof rawPoolMeta.tagPresets === 'object'
-          ? (rawPoolMeta.tagPresets as Library['effectsPoolMeta']['tagPresets'])
-          : {})
-      },
-      tagCatalog: Array.isArray(rawPoolMeta.tagCatalog)
-        ? (rawPoolMeta.tagCatalog as Library['effectsPoolMeta']['tagCatalog'])
-        : undefined,
-      deletedBuiltinTagIds: Array.isArray(rawPoolMeta.deletedBuiltinTagIds)
-        ? (rawPoolMeta.deletedBuiltinTagIds as string[])
-        : undefined
-    });
-
     return {
-      library: {
-        projects,
-        current,
-        sharedStitchPool: sharedPool,
-        sharedStitchTemplates,
-        sharedEffectsPresets: sharedPresets,
-        sharedEffectsTemplates: sharedTemplates,
-        sharedTextStylePresets,
-        effectsPoolMeta
-      },
+      library: parseLibraryFileStrict(filePath),
       locked: false,
       issue: ''
     };
   } catch (err) {
+    if (fs.existsSync(backupPath)) {
+      try {
+        const recovered = parseLibraryFileStrict(backupPath);
+        try {
+          fs.copyFileSync(filePath, `${filePath}.corrupt-${Date.now()}`);
+        } catch {
+          // non-fatal preservation of corrupt copy
+        }
+        try {
+          writeFileAtomicSync(filePath, serializeLibraryForDisk(recovered));
+        } catch {
+          // non-fatal restore write
+        }
+        return {
+          library: recovered,
+          locked: false,
+          issue: '检测到 library.json 损坏，已自动从最近备份（library.json.bak）恢复项目数据。'
+        };
+      } catch {
+        // backup is also invalid; lock persistence below
+      }
+    }
     return {
       library: createDefaultLibrary(),
       locked: true,
@@ -686,6 +946,52 @@ export function loadLibraryFromDisk(storageRoot = getStorageRoot()): {
       }`
     };
   }
+}
+
+/**
+ * Backs up a corrupt `library.json` (and any unreadable `.bak`) to timestamped
+ * `.corrupt-<ts>` files and initializes a clean empty library on disk (DESK-001).
+ */
+export function backupCorruptLibraryAndReset(storageRoot = getStorageRoot()): {
+  library: Library;
+  backupPath: string | null;
+} {
+  fs.mkdirSync(storageRoot, { recursive: true });
+  const filePath = path.join(storageRoot, 'library.json');
+  const backupPath = `${filePath}.bak`;
+  const ts = Date.now();
+  let savedCorruptPath: string | null = null;
+
+  if (fs.existsSync(filePath)) {
+    const dest = `${filePath}.corrupt-${ts}`;
+    try {
+      fs.renameSync(filePath, dest);
+      savedCorruptPath = dest;
+    } catch {
+      try {
+        fs.copyFileSync(filePath, dest);
+        savedCorruptPath = dest;
+      } catch {
+        // best-effort backup preservation
+      }
+    }
+  }
+
+  if (fs.existsSync(backupPath)) {
+    try {
+      parseLibraryFileStrict(backupPath);
+    } catch {
+      try {
+        fs.renameSync(backupPath, `${backupPath}.corrupt-${ts}`);
+      } catch {
+        // non-fatal invalid backup quarantine
+      }
+    }
+  }
+
+  const fresh = createDefaultLibrary();
+  writeFileAtomicSync(filePath, serializeLibraryForDisk(fresh));
+  return { library: fresh, backupPath: savedCorruptPath };
 }
 
 export function serializeLibraryForDisk(library: Library): string {
@@ -726,15 +1032,31 @@ export function serializeLibraryForDisk(library: Library): string {
       ...item,
       createdAt: encodeSwiftDate(item.createdAt)
     })),
+    sharedAnalysisPromptPresets: (library.sharedAnalysisPromptPresets ?? []).map((item) => ({
+      ...item,
+      createdAt: encodeSwiftDate(item.createdAt)
+    })),
     effectsPoolMeta: library.effectsPoolMeta ?? defaultEffectsPoolMeta()
   };
-  return JSON.stringify(serialized, null, 2);
+  // Use compact JSON for heavy libraries (>2,000 dialogues or >100 stitch combos) to shrink disk & peak RAM (BUG-053)
+  let totalDialogues = 0;
+  let totalCombos = 0;
+  for (const p of library.projects) {
+    totalCombos += p.stitch?.combinations?.length ?? 0;
+    for (const s of p.sources ?? []) totalDialogues += s.segments?.length ?? 0;
+  }
+  const compact = totalDialogues > 2000 || totalCombos > 100;
+  return compact ? JSON.stringify(serialized) : JSON.stringify(serialized, null, 2);
 }
 
-export function saveLibraryToDisk(library: Library, storageRoot = getStorageRoot()): void {
+export function saveLibraryToDisk(
+  library: Library,
+  storageRoot = getStorageRoot(),
+  preSerializedJson?: string
+): void {
   fs.mkdirSync(storageRoot, { recursive: true });
   const filePath = path.join(storageRoot, 'library.json');
-  const json = serializeLibraryForDisk(library);
+  const json = preSerializedJson ?? serializeLibraryForDisk(library);
 
   if (fs.existsSync(filePath)) {
     try {
@@ -759,12 +1081,10 @@ export async function saveLibraryJsonToDiskAsync(
     return false;
   }
   const filePath = path.join(storageRoot, 'library.json');
-  try {
-    await fs.promises.copyFile(filePath, `${filePath}.bak`);
-  } catch {
-    // non-fatal backup failure (e.g. file does not exist yet)
-  }
-  return await writeFileAtomicAsync(filePath, json, { shouldCommit: options?.shouldCommit });
+  return await writeFileAtomicAsync(filePath, json, {
+    shouldCommit: options?.shouldCommit,
+    backupPath: `${filePath}.bak`
+  });
 }
 
 export function createTempWorkDir(prefix = 'dramacut-'): string {
@@ -810,6 +1130,11 @@ export function defaultVoiceSettings(): VoiceSettings {
       baseURL: 'http://127.0.0.1:3425/v1',
       model: '',
       mode: 'responses'
+    },
+    customVisionPricing: {
+      mode: 'auto',
+      inputPerMillionUSD: 0.75,
+      outputPerMillionUSD: 4.5
     }
   };
 }
@@ -834,53 +1159,140 @@ export function defaultDisplaySettings(): DisplaySettings {
 
 export function loadPreferences(storageRoot = getStorageRoot()): PersistedPreferences {
   const filePath = path.join(storageRoot, 'preferences.json');
+  const backupPath = `${filePath}.bak`;
   const defVoice = defaultVoiceSettings();
   const defDisplay = defaultDisplaySettings();
-  if (!fs.existsSync(filePath)) {
-    return {
-      voiceSettings: defVoice,
-      displaySettings: defDisplay,
-      mediaImportOperation: '复制（保留原件）'
-    };
-  }
-  try {
-    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Partial<PersistedPreferences>;
-    const v = raw.voiceSettings;
-    const d = raw.displaySettings;
+  const parsePrefsFile = (candidate: string): PersistedPreferences => {
+    const raw = readJsonFileStripBom(candidate) as Partial<PersistedPreferences>;
+    if (!isPlainObject(raw)) {
+      throw new Error('preferences.json 结构损坏');
+    }
+    const v = isPlainObject(raw.voiceSettings)
+      ? (raw.voiceSettings as Partial<VoiceSettings>)
+      : undefined;
+    const d = isPlainObject(raw.displaySettings)
+      ? (raw.displaySettings as Partial<DisplaySettings>)
+      : undefined;
+    const rawPricing = isPlainObject(v?.customVisionPricing)
+      ? (v.customVisionPricing as NonNullable<VoiceSettings['customVisionPricing']>)
+      : undefined;
+    const allowedAppearances = new Set<DisplaySettings['appearance']>([
+      '黑夜模式',
+      '白天模式',
+      '跟随系统'
+    ]);
+    const appearance =
+      d?.appearance && allowedAppearances.has(d.appearance)
+        ? d.appearance
+        : defDisplay.appearance;
+    const rawOpenAI = isPlainObject(v?.openAI) ? (v.openAI as Record<string, unknown>) : {};
+    const rawWorkspace = isPlainObject(v?.workspace) ? (v.workspace as Record<string, unknown>) : {};
+    const rawWhisper = isPlainObject(v?.whisper) ? (v.whisper as Record<string, unknown>) : {};
+    const rawMagpie = isPlainObject(v?.magpie) ? (v.magpie as Record<string, unknown>) : {};
+    const strOr = (val: unknown, fb: string): string => (typeof val === 'string' ? val : fb);
     return {
       voiceSettings: {
         ...defVoice,
         ...(v ?? {}),
-        openAI: { ...defVoice.openAI, ...(v?.openAI ?? {}) },
-        workspace: { ...defVoice.workspace, ...(v?.workspace ?? {}) },
-        whisper: { ...defVoice.whisper, ...(v?.whisper ?? {}) },
-        magpie: { ...defVoice.magpie, ...(v?.magpie ?? {}) }
+        openAI: {
+          baseURL: strOr(rawOpenAI.baseURL, defVoice.openAI.baseURL),
+          model: strOr(rawOpenAI.model, defVoice.openAI.model)
+        },
+        workspace: {
+          ...defVoice.workspace,
+          id: strOr(rawWorkspace.id, defVoice.workspace.id),
+          asrModel: strOr(rawWorkspace.asrModel, defVoice.workspace.asrModel),
+          visualModel: strOr(rawWorkspace.visualModel, defVoice.workspace.visualModel),
+          region:
+            rawWorkspace.region === 'ap-southeast-1'
+              ? 'ap-southeast-1'
+              : 'cn-beijing'
+        },
+        whisper: {
+          ...defVoice.whisper,
+          model: strOr(rawWhisper.model, defVoice.whisper.model) as VoiceSettings['whisper']['model'],
+          customPath: strOr(rawWhisper.customPath, defVoice.whisper.customPath)
+        },
+        magpie: {
+          ...defVoice.magpie,
+          baseURL: strOr(rawMagpie.baseURL, defVoice.magpie.baseURL),
+          model: strOr(rawMagpie.model, defVoice.magpie.model),
+          mode:
+            rawMagpie.mode === 'responses' || rawMagpie.mode === 'chat'
+              ? rawMagpie.mode
+              : defVoice.magpie.mode
+        },
+        customVisionPricing: {
+          mode:
+            rawPricing?.mode === 'free' || rawPricing?.mode === 'custom'
+              ? rawPricing.mode
+              : 'auto',
+          inputPerMillionUSD: safeFiniteNumber(
+            rawPricing?.inputPerMillionUSD,
+            defVoice.customVisionPricing!.inputPerMillionUSD,
+            0,
+            10000
+          ),
+          outputPerMillionUSD: safeFiniteNumber(
+            rawPricing?.outputPerMillionUSD,
+            defVoice.customVisionPricing!.outputPerMillionUSD,
+            0,
+            10000
+          )
+        }
       },
       displaySettings: {
-        appearance: d?.appearance ?? defDisplay.appearance,
-        exportFolderPath: d?.exportFolderPath?.trim() || defDisplay.exportFolderPath,
-        mediaLibraryFolderPath: d?.mediaLibraryFolderPath?.trim()
-          ? normalizeMediaLibraryRoot(d.mediaLibraryFolderPath)
-          : defDisplay.mediaLibraryFolderPath,
-        exportResolution: d?.exportResolution ?? defDisplay.exportResolution,
+        appearance,
+        exportFolderPath:
+          typeof d?.exportFolderPath === 'string' && d.exportFolderPath.trim()
+            ? d.exportFolderPath.trim()
+            : defDisplay.exportFolderPath,
+        mediaLibraryFolderPath:
+          typeof d?.mediaLibraryFolderPath === 'string' && d.mediaLibraryFolderPath.trim()
+            ? normalizeMediaLibraryRoot(d.mediaLibraryFolderPath)
+            : defDisplay.mediaLibraryFolderPath,
+        exportResolution:
+          typeof d?.exportResolution === 'string' && d.exportResolution.trim()
+            ? (d.exportResolution as DisplaySettings['exportResolution'])
+            : defDisplay.exportResolution,
         includeProjectNameInExport: Boolean(d?.includeProjectNameInExport ?? false),
         exportConcurrency: normalizeExportConcurrencySetting(d?.exportConcurrency)
       },
-      mediaImportOperation: raw.mediaImportOperation ?? '复制（保留原件）'
-    };
-  } catch {
-    return {
-      voiceSettings: defVoice,
-      displaySettings: defDisplay,
+      // Media library imports are locked to safe copy mode (preserve original files)
       mediaImportOperation: '复制（保留原件）'
     };
+  };
+
+  for (const candidate of [filePath, backupPath]) {
+    if (!fs.existsSync(candidate)) continue;
+    try {
+      return parsePrefsFile(candidate);
+    } catch {
+      // try next candidate
+    }
   }
+  return {
+    voiceSettings: defVoice,
+    displaySettings: defDisplay,
+    mediaImportOperation: '复制（保留原件）'
+  };
 }
 
 export function savePreferences(prefs: PersistedPreferences, storageRoot = getStorageRoot()): void {
   fs.mkdirSync(storageRoot, { recursive: true });
   const filePath = path.join(storageRoot, 'preferences.json');
-  writeFileAtomicSync(filePath, JSON.stringify(prefs, null, 2));
+  const normalized: PersistedPreferences = {
+    ...prefs,
+    mediaImportOperation: '复制（保留原件）'
+  };
+  if (fs.existsSync(filePath)) {
+    try {
+      fs.copyFileSync(filePath, `${filePath}.bak`);
+    } catch {
+      // non-fatal backup failure
+    }
+  }
+  writeFileAtomicSync(filePath, JSON.stringify(normalized, null, 2));
 }
 
 // ============================================================================
@@ -898,22 +1310,44 @@ interface StoredSecretEntry {
   val: string;
 }
 
+export interface SecretsRepairResult {
+  status: 'ok' | 'recovered-from-backup' | 'quarantined-reset';
+  backupPath?: string;
+  message?: string;
+}
+
 export class SecretsStore {
   private cache = new Map<string, string>();
   private readonly filePath: string;
+  private readonly backupPath: string;
+  private keychainUnavailable = false;
 
   constructor(storageRoot = getStorageRoot()) {
     this.filePath = path.join(storageRoot, 'secrets.json');
+    this.backupPath = `${this.filePath}.bak`;
+  }
+
+  private parseSecretsFileStrict(targetPath: string): Record<string, StoredSecretEntry> {
+    const parsed: unknown = readJsonFileStripBom(targetPath);
+    if (!isPlainObject(parsed)) {
+      throw new Error('secrets.json 结构损坏');
+    }
+    return parsed as Record<string, StoredSecretEntry>;
   }
 
   private readMap(strict = false): Record<string, StoredSecretEntry> {
-    if (!fs.existsSync(this.filePath)) return {};
-    try {
-      const parsed: unknown = JSON.parse(fs.readFileSync(this.filePath, 'utf8'));
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        throw new Error('secrets.json 结构损坏');
+    if (!fs.existsSync(this.filePath)) {
+      if (!strict && fs.existsSync(this.backupPath)) {
+        try {
+          return this.parseSecretsFileStrict(this.backupPath);
+        } catch {
+          // backup unusable
+        }
       }
-      return parsed as Record<string, StoredSecretEntry>;
+      return {};
+    }
+    try {
+      return this.parseSecretsFileStrict(this.filePath);
     } catch (err) {
       if (strict) {
         throw new Error(
@@ -922,12 +1356,102 @@ export class SecretsStore {
           }`
         );
       }
+      if (fs.existsSync(this.backupPath)) {
+        try {
+          return this.parseSecretsFileStrict(this.backupPath);
+        } catch {
+          // backup also corrupt
+        }
+      }
       return {};
     }
   }
 
   private writeMap(map: Record<string, StoredSecretEntry>): void {
+    // Maintain a verified .bak backup before replacing secrets.json (DESK-002)
+    if (fs.existsSync(this.filePath)) {
+      try {
+        this.parseSecretsFileStrict(this.filePath);
+        fs.copyFileSync(this.filePath, this.backupPath);
+        if (process.platform !== 'win32') {
+          try {
+            fs.chmodSync(this.backupPath, 0o600);
+          } catch {
+            // ignore chmod failure on unsupported filesystems
+          }
+        }
+      } catch {
+        // Never overwrite a good .bak with a corrupted secrets.json
+      }
+    }
     writeFileAtomicSync(this.filePath, JSON.stringify(map, null, 2), { mode: 0o600 });
+  }
+
+  /**
+   * Checks `secrets.json` health; if corrupt or missing while `.bak` exists,
+   * automatically restores from `.bak` or quarantines the broken file to
+   * `secrets.json.corrupt-<ts>` so future API key writes are never deadlocked (DESK-002).
+   */
+  repairIfCorrupt(): SecretsRepairResult {
+    const mainExists = fs.existsSync(this.filePath);
+    if (!mainExists) {
+      if (fs.existsSync(this.backupPath)) {
+        try {
+          const recovered = this.parseSecretsFileStrict(this.backupPath);
+          writeFileAtomicSync(this.filePath, JSON.stringify(recovered, null, 2), { mode: 0o600 });
+          this.cache.clear();
+          return {
+            status: 'recovered-from-backup',
+            message: '检测到本地密钥文件（secrets.json）缺失，已自动从最近备份恢复 API Key。'
+          };
+        } catch {
+          // ignore unreadable backup when main file does not exist
+        }
+      }
+      return { status: 'ok' };
+    }
+
+    try {
+      this.parseSecretsFileStrict(this.filePath);
+      return { status: 'ok' };
+    } catch {
+      const corruptPath = `${this.filePath}.corrupt-${Date.now()}`;
+      try {
+        fs.copyFileSync(this.filePath, corruptPath);
+        if (process.platform !== 'win32') {
+          try {
+            fs.chmodSync(corruptPath, 0o600);
+          } catch {
+            // ignore chmod failure
+          }
+        }
+      } catch {
+        // best-effort forensic backup
+      }
+
+      if (fs.existsSync(this.backupPath)) {
+        try {
+          const recovered = this.parseSecretsFileStrict(this.backupPath);
+          writeFileAtomicSync(this.filePath, JSON.stringify(recovered, null, 2), { mode: 0o600 });
+          this.cache.clear();
+          return {
+            status: 'recovered-from-backup',
+            backupPath: corruptPath,
+            message: `检测到本地密钥文件（secrets.json）损坏，已自动从最近备份恢复 API Key（损坏原件已备份为 ${path.basename(corruptPath)}）。`
+          };
+        } catch {
+          // backup is also invalid; fall through to quarantine reset
+        }
+      }
+
+      writeFileAtomicSync(this.filePath, JSON.stringify({}, null, 2), { mode: 0o600 });
+      this.cache.clear();
+      return {
+        status: 'quarantined-reset',
+        backupPath: corruptPath,
+        message: `检测到本地密钥文件（secrets.json）损坏且无可用备份，已将原文件备份为 ${path.basename(corruptPath)} 并重置密钥存储，请重新填写并保存 API Key。`
+      };
+    }
   }
 
   get(account: string): string {
@@ -956,22 +1480,42 @@ export class SecretsStore {
         }
       }
       const decoded = Buffer.from(entry.val, 'base64').toString('utf8');
+      // Transparently upgrade legacy/fallback plain Base64 entry when safeStorage becomes available (BUG-067)
+      const el = getElectronModule();
+      if (decoded && el?.safeStorage?.isEncryptionAvailable()) {
+        try {
+          const encrypted = el.safeStorage.encryptString(decoded).toString('base64');
+          map[account] = { enc: 'safeStorage', val: encrypted };
+          this.writeMap(map);
+        } catch {
+          // non-fatal upgrade failure
+        }
+      }
       this.cache.set(account, decoded);
       return decoded;
     }
 
-    // Read-only migration from macOS Keychain if user already saved keys in legacy Mac app
-    if (process.platform === 'darwin' && !process.env.DRAMACUT_DISABLE_KEYCHAIN_FALLBACK) {
+    // Read-only migration from macOS Keychain if user already saved keys in legacy Mac app.
+    // Cache negative results per-account (including exit 44 not-found) and persist marker so
+    // main thread is never stalled repeatedly (BUG-067).
+    if (
+      process.platform === 'darwin' &&
+      !this.keychainUnavailable &&
+      !process.env.DRAMACUT_DISABLE_KEYCHAIN_FALLBACK
+    ) {
       try {
         const out = execFileSync(
-          'security',
+          '/usr/bin/security',
           ['find-generic-password', '-s', SECRETS_SERVICE, '-a', account, '-w'],
-          { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 }
+          { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 400 }
         ).trim();
         this.cache.set(account, out);
         return out;
-      } catch {
-        // Not found in Keychain or timed out
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | undefined)?.code;
+        if (code === 'ENOENT' || code === 'ETIMEDOUT' || code === 'EACCES') {
+          this.keychainUnavailable = true;
+        }
       }
     }
 
@@ -1008,11 +1552,16 @@ export class SecretsStore {
         bailianRegions.push(r);
       }
     }
+    const map = this.readMap(false);
+    const usingPlaintextFallback = Object.values(map).some(
+      (entry) => entry && entry.enc === 'plain' && Boolean(entry.val)
+    );
     return {
       hasGroq: this.get('Groq').length > 0,
       hasOpenAI: this.get('OpenAI').length > 0,
       hasMagpie: this.get('Magpie').length > 0,
-      bailianRegions
+      bailianRegions,
+      usingPlaintextFallback
     };
   }
 }

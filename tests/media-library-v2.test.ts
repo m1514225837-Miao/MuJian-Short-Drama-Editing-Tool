@@ -23,8 +23,10 @@ import {
   toPinyinInitials
 } from '@shared/media-search';
 import { loadPreferences, savePreferences } from '@main/disk-and-secrets';
+import { loadPortableFontsMeta } from '@main/effects-fonts';
 import { runFFmpeg } from '@main/media-engine';
 import { PORTABLE_TAGS_FILENAME, savePortableEffectsPoolMeta } from '@main/media-library-fs';
+import { normalizeMediaLibraryRoot } from '@main/paths';
 import { StudioController } from '@main/studio-controller';
 
 function makeIsolatedController(baseTmpDir: string, name: string, sharedMediaLibDir?: string) {
@@ -457,4 +459,155 @@ describe('Media Library V2 Portable Tags Persistence, File Rename/Move & Real FF
       ctrl.dispose();
     }
   }, 30000);
+
+  it('locks media library import mode to copy (preserving originals) even with legacy move preference', () => {
+    const { ctrl, storageRoot } = makeIsolatedController(tmpDir, 'copy-lock');
+    try {
+      // Simulate legacy preferences.json that persisted "移动（省空间）"
+      const prefsFile = path.join(storageRoot, 'preferences.json');
+      const rawPrefs = JSON.parse(fs.readFileSync(prefsFile, 'utf8'));
+      rawPrefs.mediaImportOperation = '移动（省空间）';
+      fs.writeFileSync(prefsFile, JSON.stringify(rawPrefs, null, 2), 'utf8');
+
+      // loadPreferences normalizes back to copy
+      expect(loadPreferences(storageRoot).mediaImportOperation).toBe('复制（保留原件）');
+
+      // Calling setMediaImportOperation with move stays locked to copy
+      const snapAfterSet = ctrl.setMediaImportOperation('移动（省空间）');
+      expect(snapAfterSet.mediaImportOperation).toBe('复制（保留原件）');
+
+      // Ingesting external file ALWAYS copies and preserves source file on disk
+      const externalFile = path.join(tmpDir, 'keep_original_fx.png');
+      fs.copyFileSync(sampleAlphaPng, externalFile);
+      const res = ctrl.ingestPathsToMediaLibrary([externalFile], 'effects', '金币雨');
+      expect(res.importedCount).toBe(1);
+      expect(fs.existsSync(externalFile)).toBe(true);
+      expect(
+        res.snapshot.mediaLibrarySnapshot.effects.files.some(
+          (f) => f.fileName === 'keep_original_fx.png'
+        )
+      ).toBe(true);
+    } finally {
+      ctrl.dispose();
+    }
+  });
+
+  it('supports fonts as a first-class media library section with categories, copy-import, dedup, fontId remapping, and trash pruning', async () => {
+    const { ctrl, mediaLibDir } = makeIsolatedController(tmpDir, 'fonts-section');
+    try {
+      // 1. Selecting 字体 subfolder auto-normalizes up to media library root
+      const fontsDir = path.join(mediaLibDir, '字体');
+      expect(normalizeMediaLibraryRoot(fontsDir)).toBe(fs.realpathSync(mediaLibDir));
+
+      // 2. Create nested font category & copy-import a font file (preserving original + deduping repeat)
+      const createdCat = ctrl.createMediaCategory('fonts', '英文标题', '');
+      expect(createdCat.createdRelPath).toBe('英文标题');
+      expect(
+        createdCat.snapshot.mediaLibrarySnapshot.fonts.folders.some(
+          (f) => f.relativePath === '英文标题'
+        )
+      ).toBe(true);
+
+      const srcFontPath = path.join(tmpDir, 'Archivo_Condensed-Black.ttf');
+      fs.writeFileSync(
+        srcFontPath,
+        Buffer.concat([
+          Buffer.from([0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
+          Buffer.from('mock-ttf-binary-content-archivo', 'utf8')
+        ])
+      );
+
+      const ing1 = ctrl.ingestPathsToMediaLibrary([srcFontPath], 'fonts', '英文标题');
+      expect(ing1.importedCount).toBe(1);
+      expect(fs.existsSync(srcFontPath)).toBe(true);
+      expect(ing1.snapshot.mediaLibrarySnapshot.fonts.files).toHaveLength(1);
+      expect(ing1.snapshot.effectsFontsSnapshot.fonts).toHaveLength(1);
+      expect(ing1.snapshot.effectsFontsSnapshot.fonts[0].id).toBe(
+        '英文标题/Archivo_Condensed-Black.ttf'
+      );
+
+      // Re-importing identical file into same folder skips as duplicate
+      const ingDup = ctrl.ingestPathsToMediaLibrary([srcFontPath], 'fonts', '英文标题');
+      expect(ingDup.importedCount).toBe(0);
+      expect(ingDup.skippedCount).toBe(1);
+      expect(ingDup.snapshot.mediaLibrarySnapshot.fonts.files).toHaveLength(1);
+
+      // 3. Set custom display alias & bind fontId to a text layer + subtitle config
+      const initialFontId = '英文标题/Archivo_Condensed-Black.ttf';
+      ctrl.renameEffectsFont(initialFontId, '阿奇沃粗体');
+      ctrl.addEffectsBuiltinLayer('text', {
+        textVariant: 'title',
+        fontId: initialFontId,
+        fontLabel: '阿奇沃粗体'
+      });
+      ctrl.updateEffectsSubtitleConfig({ fontId: initialFontId, fontLabel: '阿奇沃粗体' });
+
+      // 4. Rename font category folder -> remaps .dramacut-fonts.json + text layer + subtitle fontId
+      const renamedCat = ctrl.renameMediaCategory('fonts', '英文标题', 'LatinBold');
+      expect(renamedCat.renamedRelPath).toBe('LatinBold');
+      const afterCatFontId = 'LatinBold/Archivo_Condensed-Black.ttf';
+      expect(loadPortableFontsMeta(mediaLibDir)[afterCatFontId]).toBe('阿奇沃粗体');
+      expect(loadPortableFontsMeta(mediaLibDir)[initialFontId]).toBeUndefined();
+      expect(ctrl.project.effects.layers.some((l) => l.fontId === afterCatFontId)).toBe(true);
+      expect(ctrl.project.effects.subtitleConfig?.fontId).toBe(afterCatFontId);
+
+      // 5. Move font file to fonts root -> remaps fontId & alias
+      const movedFontFile = renamedCat.snapshot.mediaLibrarySnapshot.fonts.files[0];
+      const movedSnap = ctrl.moveMediaLibraryFiles([movedFontFile.path], 'fonts', '');
+      const rootFontId = 'Archivo_Condensed-Black.ttf';
+      expect(movedSnap.effectsFontsSnapshot.fonts[0].id).toBe(rootFontId);
+      expect(loadPortableFontsMeta(mediaLibDir)[rootFontId]).toBe('阿奇沃粗体');
+      expect(ctrl.project.effects.layers.some((l) => l.fontId === rootFontId)).toBe(true);
+
+      // 6. Rename font file on disk -> preserves .ttf & remaps fontId + alias
+      const curPath = movedSnap.mediaLibrarySnapshot.fonts.files[0].path;
+      const renamedFile = ctrl.renameMediaLibraryFile(curPath, 'BrandHeadline');
+      const finalFontId = 'BrandHeadline.ttf';
+      expect(path.basename(renamedFile.newPath)).toBe(finalFontId);
+      expect(loadPortableFontsMeta(mediaLibDir)[finalFontId]).toBe('阿奇沃粗体');
+      expect(ctrl.project.effects.layers.some((l) => l.fontId === finalFontId)).toBe(true);
+      expect(ctrl.project.effects.subtitleConfig?.fontId).toBe(finalFontId);
+
+      // 7. Searchable font metadata matches displayName, pinyin, and format
+      const fontEntries = renamedFile.snapshot.mediaLibrarySnapshot.fonts.files.map((file) => {
+        const fontItem = renamedFile.snapshot.effectsFontsSnapshot.fonts.find(
+          (f) => f.path === file.path
+        );
+        return {
+          file,
+          tags: [],
+          displayName: fontItem?.displayName,
+          extraSearchTexts: fontItem ? [fontItem.displayName, fontItem.detectedName] : []
+        };
+      });
+      expect(
+        filterMediaEntries(fontEntries, {
+          query: '阿奇沃',
+          selectedFolder: '',
+          searchScope: 'section',
+          selectedTags: [],
+          tagMatchMode: 'all',
+          kindFilter: 'all'
+        })
+      ).toHaveLength(1);
+      expect(
+        filterMediaEntries(fontEntries, {
+          query: 'ttf',
+          selectedFolder: '',
+          searchScope: 'section',
+          selectedTags: [],
+          tagMatchMode: 'all',
+          kindFilter: 'all'
+        })
+      ).toHaveLength(1);
+
+      // 8. Trash font file -> syncs both snapshots & prunes .dramacut-fonts.json
+      const afterTrash = await ctrl.trashMediaLibraryFiles([renamedFile.newPath]);
+      expect(afterTrash.mediaLibrarySnapshot.fonts.files).toHaveLength(0);
+      expect(afterTrash.effectsFontsSnapshot.fonts).toHaveLength(0);
+      expect(loadPortableFontsMeta(mediaLibDir)[finalFontId]).toBeUndefined();
+    } finally {
+      ctrl.dispose();
+    }
+  });
 });

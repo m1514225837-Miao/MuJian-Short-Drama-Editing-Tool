@@ -54,7 +54,11 @@ export const StatusBar: React.FC = () => {
     if (activeModule === 'mediaLibrary') {
       const fxCount = snapshot?.mediaLibrarySnapshot.effects.files.length ?? 0;
       const drCount = snapshot?.mediaLibrarySnapshot.drama.files.length ?? 0;
-      return `特效素材 ${fxCount} 个 · 剧情素材 ${drCount} 个`;
+      const fontCount =
+        snapshot?.mediaLibrarySnapshot.fonts?.files.length ??
+        snapshot?.effectsFontsSnapshot?.fonts.length ??
+        0;
+      return `特效素材 ${fxCount} 个 · 剧情素材 ${drCount} 个 · 字体 ${fontCount} 款`;
     }
     return `共 ${snapshot?.library.projects.length ?? 0} 个项目`;
   })();
@@ -186,8 +190,8 @@ export const StatusBar: React.FC = () => {
                     const laneLabel = job.lane === 'ai' ? 'AI 通道' : job.lane === 'render' ? '导出通道' : null;
                     const laneColors =
                       job.lane === 'ai'
-                        ? { bg: 'rgba(56, 189, 248, 0.16)', color: '#38BDF8' }
-                        : { bg: 'rgba(56, 222, 194, 0.16)', color: 'var(--accent)' };
+                        ? { bg: 'color-mix(in srgb, var(--fx-sky) 16%, transparent)', color: 'var(--fx-sky)' }
+                        : { bg: 'color-mix(in srgb, var(--accent) 16%, transparent)', color: 'var(--accent)' };
                     return (
                     <div
                       key={job.id}
@@ -247,7 +251,13 @@ export const StatusBar: React.FC = () => {
           )}
         </div>
 
-        <span style={{ color: 'var(--text-tertiary)' }}>{summaryText}</span>
+        <span
+          className="truncate"
+          title={summaryText}
+          style={{ color: 'var(--text-tertiary)', maxWidth: 280 }}
+        >
+          {summaryText}
+        </span>
       </div>
     </footer>
   );

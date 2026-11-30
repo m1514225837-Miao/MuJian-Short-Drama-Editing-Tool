@@ -1,7 +1,26 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { DramaCutAPI } from '../shared/ipc';
 
+// Synchronously detect initial theme passed by main process to eliminate cold-start dark flash in light mode (BUG-078)
+const initialThemeArg = process.argv.find((a) => a.startsWith('--dramacut-initial-theme='));
+const initialTheme: 'dark' | 'light' =
+  initialThemeArg === '--dramacut-initial-theme=light' ? 'light' : 'dark';
+try {
+  const g = globalThis as unknown as {
+    document?: { documentElement?: { dataset?: Record<string, string> } };
+  };
+  if (g.document?.documentElement?.dataset) {
+    g.document.documentElement.dataset.theme = initialTheme;
+  }
+} catch {
+  // ignore in non-DOM test contexts
+}
+
 const api: DramaCutAPI = {
+  initialTheme,
+  execNativeEditCommand: (cmd) => ipcRenderer.send('studio:execNativeEditCommand', cmd),
+  updateEffectsPoolAssetMeta: (assetKey, patch) =>
+    ipcRenderer.invoke('studio:updateEffectsPoolAssetMeta', assetKey, patch),
   getState: () => ipcRenderer.invoke('studio:getState'),
   getThumbnailDataURL: (sourceID, second) =>
     ipcRenderer.invoke('studio:getThumbnailDataURL', sourceID, second),
@@ -41,7 +60,12 @@ const api: DramaCutAPI = {
   renameProject: (id, name, options) => ipcRenderer.invoke('studio:renameProject', id, name, options),
   deleteProject: (id) => ipcRenderer.invoke('studio:deleteProject', id),
   retryProject: (id) => ipcRenderer.invoke('studio:retryProject', id),
+  updateProjectMeta: (pid, patch) => ipcRenderer.invoke('studio:updateProjectMeta', pid, patch),
   removeExportRecord: (pid, eid) => ipcRenderer.invoke('studio:removeExportRecord', pid, eid),
+  removeExportRecords: (pid, eids) => ipcRenderer.invoke('studio:removeExportRecords', pid, eids),
+  setExportRecordsReviewStatus: (pid, eids, status) =>
+    ipcRenderer.invoke('studio:setExportRecordsReviewStatus', pid, eids, status),
+  cleanMissingExportRecords: (pid) => ipcRenderer.invoke('studio:cleanMissingExportRecords', pid),
 
   addSources: (paths) => ipcRenderer.invoke('studio:addSources', paths),
   resolveImportConflicts: (session) => ipcRenderer.invoke('studio:resolveImportConflicts', session),
@@ -64,7 +88,14 @@ const api: DramaCutAPI = {
   undoTimeline: () => ipcRenderer.invoke('studio:undoTimeline'),
   redoTimeline: () => ipcRenderer.invoke('studio:redoTimeline'),
 
-  estimateAnalysis: (ids, inc, keep) => ipcRenderer.invoke('studio:estimateAnalysis', ids, inc, keep),
+  estimateAnalysis: (ids, inc, keep, options) =>
+    ipcRenderer.invoke('studio:estimateAnalysis', ids, inc, keep, options),
+  saveAnalysisPromptPreset: (preset) =>
+    ipcRenderer.invoke('studio:saveAnalysisPromptPreset', preset),
+  deleteAnalysisPromptPreset: (presetID) =>
+    ipcRenderer.invoke('studio:deleteAnalysisPromptPreset', presetID),
+  polishAnalysisFocusPrompt: (params) =>
+    ipcRenderer.invoke('studio:polishAnalysisFocusPrompt', params),
   enqueueAnalyze: (params) => ipcRenderer.invoke('studio:enqueueAnalyze', params),
   reanalyzeSingle: (sid, keep) => ipcRenderer.invoke('studio:reanalyzeSingle', sid, keep),
   translateEpisode: (sid, code, label) =>
@@ -79,6 +110,10 @@ const api: DramaCutAPI = {
   sendMontageToEffects: () => ipcRenderer.invoke('studio:sendMontageToEffects'),
   sendExportRecordToEffects: (rec, pid) =>
     ipcRenderer.invoke('studio:sendExportRecordToEffects', rec, pid),
+  sendExportRecordsToEffects: (recs, pid) =>
+    ipcRenderer.invoke('studio:sendExportRecordsToEffects', recs, pid),
+  sendExportRecordsToStitch: (recs, pid, slotID) =>
+    ipcRenderer.invoke('studio:sendExportRecordsToStitch', recs, pid, slotID),
 
   applyStitchTemplate: (tpl, preserve) =>
     ipcRenderer.invoke('studio:applyStitchTemplate', tpl, preserve),
@@ -124,6 +159,8 @@ const api: DramaCutAPI = {
     ipcRenderer.invoke('studio:importPathsToSharedPool', paths, cat, note),
   insertSharedPoolItemToSlot: (pid, sid) =>
     ipcRenderer.invoke('studio:insertSharedPoolItemToSlot', pid, sid),
+  insertSharedPoolItemsToSlot: (pids, sid) =>
+    ipcRenderer.invoke('studio:insertSharedPoolItemsToSlot', pids, sid),
   removeSharedPoolItem: (pid) => ipcRenderer.invoke('studio:removeSharedPoolItem', pid),
   enqueueStitchBatchExport: (dir, batchName) =>
     ipcRenderer.invoke('studio:enqueueStitchBatchExport', dir, batchName),
@@ -188,6 +225,8 @@ const api: DramaCutAPI = {
     ipcRenderer.invoke('studio:resetEffectsVideoOverrides', iid),
   reorderEffectsLayerZ: (lid, dir) =>
     ipcRenderer.invoke('studio:reorderEffectsLayerZ', lid, dir),
+  moveEffectsLayersToTrackSlot: (lids, insertIndex, opts) =>
+    ipcRenderer.invoke('studio:moveEffectsLayersToTrackSlot', lids, insertIndex, opts),
   pasteEffectsLayer: (sourceLayer, opts) =>
     ipcRenderer.invoke('studio:pasteEffectsLayer', sourceLayer, opts),
   duplicateEffectsLayer: (lid, opts) =>
@@ -315,6 +354,8 @@ const api: DramaCutAPI = {
   removeWhisperModel: (m) => ipcRenderer.invoke('studio:removeWhisperModel', m),
   clearIssue: () => ipcRenderer.invoke('studio:clearIssue'),
   setStatusMessage: (msg) => ipcRenderer.invoke('studio:setStatusMessage', msg),
+  openStorageFolder: () => ipcRenderer.invoke('studio:openStorageFolder'),
+  resetCorruptLibrary: () => ipcRenderer.invoke('studio:resetCorruptLibrary'),
 
   getPathForDroppedFile: (file) => webUtils.getPathForFile(file),
   onStateUpdated: (listener) => {
@@ -334,6 +375,11 @@ const api: DramaCutAPI = {
       listener(cmd);
     ipcRenderer.on('menu:command', handler);
     return () => ipcRenderer.removeListener('menu:command', handler);
+  },
+  onNativeThemeUpdated: (listener) => {
+    const handler = (_: Electron.IpcRendererEvent, systemIsDark: boolean) => listener(systemIsDark);
+    ipcRenderer.on('nativeTheme:updated', handler);
+    return () => ipcRenderer.removeListener('nativeTheme:updated', handler);
   },
   onRenderEffectsLayerPNGRequest: (listener) => {
     const handler = (
@@ -356,6 +402,14 @@ const api: DramaCutAPI = {
   },
   sendRenderedEffectsSubtitlePNG: (requestId, pngBytes) => {
     ipcRenderer.send('effects:renderedSubtitlePNG', requestId, pngBytes);
+  },
+  onCancelOffscreenRender: (listener) => {
+    const handler = (_: Electron.IpcRendererEvent, requestId: string) => listener(requestId);
+    ipcRenderer.on('effects:cancelOffscreenRender', handler);
+    return () => ipcRenderer.removeListener('effects:cancelOffscreenRender', handler);
+  },
+  sendOffscreenRenderHeartbeat: (requestId) => {
+    ipcRenderer.send('effects:renderHeartbeat', requestId);
   },
   reportRendererError: (payload) => {
     ipcRenderer.send('app:reportRendererError', payload);

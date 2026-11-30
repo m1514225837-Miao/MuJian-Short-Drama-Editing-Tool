@@ -191,6 +191,208 @@ function boxBlur3x(alphaMap, w, h, radius) {
   return src;
 }
 
+function normalizeFramedTileSource(source) {
+  const { width, height, rgba } = source;
+  const isNearWhite = (r, g, b, a) => a >= 250 && r >= 246 && g >= 246 && b >= 246;
+
+  // 1. Check whether the outer 4px frame is predominantly solid near-white canvas padding
+  let borderTotal = 0;
+  let borderWhite = 0;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (x >= 4 && x < width - 4 && y >= 4 && y < height - 4) continue;
+      const p = (y * width + x) * 4;
+      borderTotal++;
+      if (isNearWhite(rgba[p], rgba[p + 1], rgba[p + 2], rgba[p + 3])) borderWhite++;
+    }
+  }
+  if (borderTotal === 0 || borderWhite / borderTotal < 0.98) {
+    return source;
+  }
+
+  // 2. Find tight bounding box of non-white artwork
+  let minX = width;
+  let maxX = -1;
+  let minY = height;
+  let maxY = -1;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const p = (y * width + x) * 4;
+      if (!isNearWhite(rgba[p], rgba[p + 1], rgba[p + 2], rgba[p + 3])) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+  if (maxX <= minX || maxY <= minY) return source;
+
+  const boxW = maxX - minX + 1;
+  const boxH = maxY - minY + 1;
+  const aspect = boxW / boxH;
+  const marginL = minX / width;
+  const marginR = (width - 1 - maxX) / width;
+  const marginT = minY / height;
+  const marginB = (height - 1 - maxY) / height;
+
+  // Only normalize when a nearly-square centered tile sits inside generous outer white margins
+  if (
+    marginL < 0.1 ||
+    marginR < 0.1 ||
+    marginT < 0.1 ||
+    marginB < 0.1 ||
+    aspect < 0.88 ||
+    aspect > 1.14
+  ) {
+    return source;
+  }
+
+  // 3. Verify the centered tile has a uniform non-white background near all 4 mid-edges
+  const inset = Math.max(8, Math.round(Math.min(boxW, boxH) * 0.045));
+  const midX = Math.round((minX + maxX) * 0.5);
+  const midY = Math.round((minY + maxY) * 0.5);
+  const sampleCoords = [
+    [midX, Math.min(maxY, minY + inset)],
+    [midX, Math.max(minY, maxY - inset)],
+    [Math.min(maxX, minX + inset), midY],
+    [Math.max(minX, maxX - inset), midY]
+  ];
+  const samples = sampleCoords.map(([sx, sy]) => {
+    const p = (sy * width + sx) * 4;
+    return [rgba[p], rgba[p + 1], rgba[p + 2]];
+  });
+  const bgR = Math.round(samples.reduce((s, c) => s + c[0], 0) / samples.length);
+  const bgG = Math.round(samples.reduce((s, c) => s + c[1], 0) / samples.length);
+  const bgB = Math.round(samples.reduce((s, c) => s + c[2], 0) / samples.length);
+
+  if (Math.hypot(255 - bgR, 255 - bgG, 255 - bgB) < 24) {
+    return source;
+  }
+  for (const [sr, sg, sb] of samples) {
+    if (Math.hypot(sr - bgR, sg - bgG, sb - bgB) > 14) {
+      return source;
+    }
+  }
+
+  // 4. Flood-fill exterior white canvas (including outer anti-aliased rounded-corner fringe)
+  const N = width * height;
+  const ext = new Uint8Array(N);
+  const queue = new Int32Array(N);
+  let head = 0;
+  let tail = 0;
+
+  const isExteriorCandidate = (idx) => {
+    const p = idx * 4;
+    const r = rgba[p];
+    const g = rgba[p + 1];
+    const b = rgba[p + 2];
+    const distBg = Math.hypot(r - bgR, g - bgG, b - bgB);
+    if (distBg <= 10) return false;
+    const distWhite = Math.hypot(255 - r, 255 - g, 255 - b);
+    return r >= bgR - 6 && g >= bgG - 6 && b >= bgB - 6 && distWhite < distBg + 28;
+  };
+
+  const enqueue = (x, y) => {
+    const idx = y * width + x;
+    if (ext[idx] || !isExteriorCandidate(idx)) return;
+    ext[idx] = 1;
+    queue[tail++] = idx;
+  };
+
+  for (let x = 0; x < width; x++) {
+    enqueue(x, 0);
+    enqueue(x, height - 1);
+  }
+  for (let y = 1; y < height - 1; y++) {
+    enqueue(0, y);
+    enqueue(width - 1, y);
+  }
+
+  while (head < tail) {
+    const idx = queue[head++];
+    const x = idx % width;
+    const y = (idx - x) / width;
+    if (x > 0) enqueue(x - 1, y);
+    if (x + 1 < width) enqueue(x + 1, y);
+    if (y > 0) enqueue(x, y - 1);
+    if (y + 1 < height) enqueue(x, y + 1);
+  }
+
+  // Dilate exterior mask slightly (3px) on light/background-like pixels to eliminate faint AA rings
+  let dilated = ext;
+  for (let step = 0; step < 3; step++) {
+    const next = new Uint8Array(dilated);
+    for (let y = 1; y < height - 1; y++) {
+      const row = y * width;
+      for (let x = 1; x < width - 1; x++) {
+        const idx = row + x;
+        if (dilated[idx]) continue;
+        if (
+          dilated[idx - 1] ||
+          dilated[idx + 1] ||
+          dilated[idx - width] ||
+          dilated[idx + width]
+        ) {
+          const p = idx * 4;
+          if (rgba[p] >= bgR - 10 && rgba[p + 1] >= bgG - 10 && rgba[p + 2] >= bgB - 10) {
+            next[idx] = 1;
+          }
+        }
+      }
+    }
+    dilated = next;
+  }
+
+  // 5. Center crop on inner foreground mark so visual weight is optically centered
+  let eMinX = width;
+  let eMaxX = -1;
+  let eMinY = height;
+  let eMaxY = -1;
+  for (let y = minY; y <= maxY; y++) {
+    for (let x = minX; x <= maxX; x++) {
+      const idx = y * width + x;
+      if (dilated[idx]) continue;
+      const p = idx * 4;
+      if (Math.hypot(rgba[p] - bgR, rgba[p + 1] - bgG, rgba[p + 2] - bgB) > 28) {
+        if (x < eMinX) eMinX = x;
+        if (x > eMaxX) eMaxX = x;
+        if (y < eMinY) eMinY = y;
+        if (y > eMaxY) eMaxY = y;
+      }
+    }
+  }
+
+  const cx = eMaxX > eMinX ? Math.round((eMinX + eMaxX) * 0.5) : midX;
+  const cy = eMaxY > eMinY ? Math.round((eMinY + eMaxY) * 0.5) : midY;
+  const side = Math.max(boxW, boxH);
+  const x0 = cx - Math.floor(side / 2);
+  const y0 = cy - Math.floor(side / 2);
+
+  const cropped = new Uint8Array(side * side * 4);
+  for (let y = 0; y < side; y++) {
+    const sy = y0 + y;
+    for (let x = 0; x < side; x++) {
+      const sx = x0 + x;
+      const di = (y * side + x) * 4;
+      if (sx < 0 || sx >= width || sy < 0 || sy >= height || dilated[sy * width + sx]) {
+        cropped[di] = bgR;
+        cropped[di + 1] = bgG;
+        cropped[di + 2] = bgB;
+        cropped[di + 3] = 255;
+      } else {
+        const si = (sy * width + sx) * 4;
+        cropped[di] = rgba[si];
+        cropped[di + 1] = rgba[si + 1];
+        cropped[di + 2] = rgba[si + 2];
+        cropped[di + 3] = 255;
+      }
+    }
+  }
+
+  return { width: side, height: side, rgba: cropped };
+}
+
 function renderSquircleFromSource(source, canvasSize, tileSize, withShadow) {
   const inset = Math.round((canvasSize - tileSize) / 2);
   const tileRadius = tileSize * TILE_RADIUS_RATIO;
@@ -366,7 +568,7 @@ export function generateAllIcons() {
   fs.mkdirSync(OUT_DIR, { recursive: true });
   fs.mkdirSync(path.dirname(RENDERER_BRAND_PNG), { recursive: true });
 
-  const source = decodePNG(SOURCE_PNG);
+  const source = normalizeFramedTileSource(decodePNG(SOURCE_PNG));
   const master = renderSquircleFromSource(source, SIZE, TILE_SIZE, true);
   const sizes = [16, 32, 48, 64, 128, 256, 512, 1024];
   const pngBySize = new Map();

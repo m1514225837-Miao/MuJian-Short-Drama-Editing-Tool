@@ -351,10 +351,16 @@ export function computeDedupTrimWindow(
   if (!recipe.enabled || duration < 0.7) {
     return { start, duration };
   }
-  const headSec = recipe.trimHeadFrames / fps;
-  const tailSec = recipe.trimTailFrames / fps;
+  const rawHeadSec = recipe.trimHeadFrames / fps;
+  const rawTailSec = recipe.trimTailFrames / fps;
+  const rawTotalTrim = rawHeadSec + rawTailSec;
+  // Cap subtle dedup frame trim to <= 3% of clip duration so short 2s clips don't lose >6% before speed scaling (BUG-024)
+  const maxSafeTrim = Math.max(0, duration * 0.03);
+  const scale = rawTotalTrim > maxSafeTrim && rawTotalTrim > 0 ? maxSafeTrim / rawTotalTrim : 1;
+  const headSec = rawHeadSec * scale;
+  const tailSec = rawTailSec * scale;
   const totalTrim = headSec + tailSec;
-  if (totalTrim <= 0 || duration - totalTrim < 0.45) {
+  if (totalTrim <= 0.001 || duration - totalTrim < 0.45) {
     return { start, duration };
   }
   return {

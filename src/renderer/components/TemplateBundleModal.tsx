@@ -148,10 +148,10 @@ export const TemplateBundleModal: React.FC<TemplateBundleModalProps> = ({
     setErrorMsg('');
     setExportResult(null);
     const cleanName = bundleName.trim() || defaultBundleName();
+    setBusy(true);
     try {
       const dest = await window.dramacut.pickSavePath(`${cleanName}.dramacut-tpl.zip`);
       if (!dest) return;
-      setBusy(true);
       const res = await window.dramacut.exportTemplateBundle({
         destinationPath: dest,
         bundleName: cleanName,
@@ -172,6 +172,7 @@ export const TemplateBundleModal: React.FC<TemplateBundleModalProps> = ({
     if (busy) return;
     setErrorMsg('');
     setImportResult(null);
+    setBusy(true);
     try {
       const picked = await window.dramacut.pickFilesOrFolders({
         title: '选择幕剪团队模板包 (.dramacut-tpl.zip)',
@@ -180,7 +181,6 @@ export const TemplateBundleModal: React.FC<TemplateBundleModalProps> = ({
       });
       const zipPath = picked[0];
       if (!zipPath) return;
-      setBusy(true);
       const report = await window.dramacut.inspectTemplateBundle(zipPath);
       setPickedZipPath(zipPath);
       setInspectReport(report);
@@ -212,7 +212,7 @@ export const TemplateBundleModal: React.FC<TemplateBundleModalProps> = ({
   };
 
   return (
-    <div className="dc-modal-backdrop" onClick={onClose}>
+    <div className="dc-modal-backdrop" onClick={() => { if (!busy) onClose(); }}>
       <div
         className="dc-modal"
         style={{ width: 640, maxWidth: '94vw', maxHeight: '86vh', display: 'flex', flexDirection: 'column' }}
@@ -223,7 +223,7 @@ export const TemplateBundleModal: React.FC<TemplateBundleModalProps> = ({
             <Package size={16} color="var(--accent)" />
             <strong style={{ fontSize: 14 }}>团队模板包（跨 Mac / Win 一键复用）</strong>
           </div>
-          <button onClick={onClose} style={{ color: 'var(--text-secondary)' }} title="关闭">
+          <button disabled={busy} onClick={onClose} style={{ color: 'var(--text-secondary)' }} title="关闭">
             <X size={16} />
           </button>
         </div>
@@ -239,6 +239,7 @@ export const TemplateBundleModal: React.FC<TemplateBundleModalProps> = ({
         >
           <button
             className="dc-btn dc-btn-sm"
+            disabled={busy}
             style={{
               borderRadius: '7px 7px 0 0',
               borderBottom: tab === 'export' ? '2px solid var(--accent)' : '2px solid transparent',
@@ -247,6 +248,7 @@ export const TemplateBundleModal: React.FC<TemplateBundleModalProps> = ({
               fontWeight: tab === 'export' ? 700 : 500
             }}
             onClick={() => {
+              if (busy) return;
               setTab('export');
               setErrorMsg('');
             }}
@@ -256,6 +258,7 @@ export const TemplateBundleModal: React.FC<TemplateBundleModalProps> = ({
           </button>
           <button
             className="dc-btn dc-btn-sm"
+            disabled={busy}
             style={{
               borderRadius: '7px 7px 0 0',
               borderBottom: tab === 'import' ? '2px solid var(--accent)' : '2px solid transparent',
@@ -264,6 +267,7 @@ export const TemplateBundleModal: React.FC<TemplateBundleModalProps> = ({
               fontWeight: tab === 'import' ? 700 : 500
             }}
             onClick={() => {
+              if (busy) return;
               setTab('import');
               setErrorMsg('');
             }}

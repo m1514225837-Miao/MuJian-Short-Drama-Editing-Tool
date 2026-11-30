@@ -207,3 +207,21 @@ export function resolveSettingsOpenState(
     settingsTab
   };
 }
+
+export function normalizeWheelDeltaY(
+  deltaY: number,
+  deltaMode: number,
+  viewportHeight: number
+): number {
+  if (!Number.isFinite(deltaY) || deltaY === 0) return 0;
+  if (deltaMode === 1) {
+    // DOM_DELTA_LINE (discrete mouse wheel on some OS/drivers)
+    return deltaY * 28;
+  }
+  if (deltaMode === 2) {
+    // DOM_DELTA_PAGE
+    const pagePx = Number.isFinite(viewportHeight) && viewportHeight > 0 ? viewportHeight * 0.85 : 360;
+    return deltaY * Math.max(120, pagePx);
+  }
+  return deltaY;
+}

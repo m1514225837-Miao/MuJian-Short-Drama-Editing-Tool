@@ -78,6 +78,7 @@ import {
   stitchItemRawDuration
 } from '@shared/stitch-combiner';
 import { formatIPCError, getCurrentProject, runStudioAction, useStudioStore } from '../store/useStudioStore';
+import { useVirtualList } from '../hooks/useVirtualWindow';
 import {
   StageEdgeHandle,
   VerticalSplitHandle,
@@ -162,17 +163,41 @@ export const StitchWorkbench: React.FC = () => {
   const [dragOverSlotID, setDragOverSlotID] = useState<string | null>(null);
   const [showTemplateBundleModal, setShowTemplateBundleModal] = useState(false);
   const [sendingToEffectsComboID, setSendingToEffectsComboID] = useState<string | null>(null);
+  const [batchExporting, setBatchExporting] = useState(false);
+  const stitchMountedRef = useRef(true);
+  useEffect(() => {
+    stitchMountedRef.current = true;
+    return () => {
+      stitchMountedRef.current = false;
+    };
+  }, []);
 
   const handleSendComboToEffects = async (comboID: string) => {
     if (sendingToEffectsComboID) return;
+    const originProjectID = project?.id ?? null;
     setSendingToEffectsComboID(comboID);
     try {
       const snap = await runStudioAction(() =>
         window.dramacut.importStitchComboToEffects(comboID)
       );
-      if (snap && !snap.issue && !snap.locked) setActiveModule('effects');
+      const liveStore = useStudioStore.getState();
+      const liveProj =
+        liveStore.snapshot?.library.projects[liveStore.snapshot.library.current]?.id ?? null;
+      // Only auto-switch to Effects if user stayed in Stitch on the same project (BUG-016)
+      if (
+        snap &&
+        !snap.issue &&
+        !snap.locked &&
+        stitchMountedRef.current &&
+        liveStore.activeModule === 'stitch' &&
+        (!originProjectID || liveProj === originProjectID)
+      ) {
+        setActiveModule('effects');
+      }
     } finally {
-      setSendingToEffectsComboID(null);
+      if (stitchMountedRef.current) {
+        setSendingToEffectsComboID(null);
+      }
     }
   };
 
@@ -387,6 +412,38 @@ export const StitchWorkbench: React.FC = () => {
 
     return { segments: segs, ranges, totalDuration: cursor, slices: allSlices };
   }, [activeCombo, project, palette]);
+
+  // Precompute combination duration & sanitized filename outside 60 FPS playback renders (BUG-049)
+  const includeProjInExport = Boolean(snapshot?.displaySettings.includeProjectNameInExport);
+  const comboMetaMap = useMemo(() => {
+    const map = new Map<string, { totalDur: number; filename: string }>();
+    if (!project || !stitch) return map;
+    for (const combo of stitch.combinations) {
+      const totalDur = combinationTotalDuration(combo);
+      const filename = StitchFilenameHelper.outputFileName(
+        combo,
+        project.name,
+        stitch.namingMode,
+        {
+          includeProjectName: includeProjInExport,
+          templateName: stitch.activeTemplateName,
+          durationSeconds: totalDur
+        }
+      );
+      map.set(combo.id, { totalDur, filename });
+    }
+    return map;
+  }, [
+    project,
+    stitch,
+    includeProjInExport
+  ]);
+
+  const comboVirtual = useVirtualList({
+    itemCount: stitch?.combinations.length ?? 0,
+    estimateItemHeight: 78,
+    overscan: 6
+  });
 
   if (!project || !snapshot || !stitch) return null;
 
@@ -1692,13 +1749,13 @@ export const StitchWorkbench: React.FC = () => {
           overflow: 'hidden'
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-          <span className="truncate" style={{ fontSize: 12, fontWeight: 600 }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', rowGap: 4, columnGap: 6 }}>
+          <span className="truncate" style={{ fontSize: 12, fontWeight: 600, minWidth: 80, flex: '1 1 110px' }}>
             {activeCombo
               ? `预览组合 #${String(activeCombo.index).padStart(2, '0')} · 共 ${activeCombo.segments.length} 段`
               : '请在两侧配置槽位素材并生成拼装组合'}
           </span>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0, flexWrap: 'wrap' }}>
             {activeCombo && (
               <button
                 className="dc-btn dc-btn-xs dc-btn-primary"
@@ -1707,7 +1764,7 @@ export const StitchWorkbench: React.FC = () => {
                 onClick={() => void handleSendComboToEffects(activeCombo.id)}
               >
                 {sendingToEffectsComboID === activeCombo.id ? (
-                  <Loader2 size={11} className="spin" />
+                  <Loader2 size={11} className="dc-spin" />
                 ) : (
                   <Wand2 size={11} />
                 )}
@@ -1914,6 +1971,10 @@ export const StitchWorkbench: React.FC = () => {
                 value={randomCountDraft}
                 onChange={(e) => setRandomCountDraft(e.target.value)}
                 onBlur={() => {
+                  if (randomCountDraft.trim() === '') {
+                    setRandomCountDraft(String(stitch.randomCount));
+                    return;
+                  }
                   const parsed = Math.round(Number(randomCountDraft));
                   const next = Number.isFinite(parsed)
                     ? Math.max(1, Math.min(300, parsed))
@@ -2132,20 +2193,20 @@ export const StitchWorkbench: React.FC = () => {
           )}
         </div>
 
-        <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
-          {stitch.combinations.map((combo) => {
+        <div
+          ref={comboVirtual.containerRef}
+          style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 8, display: 'flex', flexDirection: 'column', gap: 6 }}
+        >
+          {comboVirtual.topSpacerPx > 0 && (
+            <div style={{ height: comboVirtual.topSpacerPx, flexShrink: 0 }} />
+          )}
+          {stitch.combinations
+            .slice(comboVirtual.startIndex, comboVirtual.endIndex)
+            .map((combo) => {
             const isSel = activeCombo?.id === combo.id;
-            const totalDur = combinationTotalDuration(combo);
-            const filename = StitchFilenameHelper.outputFileName(
-              combo,
-              project.name,
-              stitch.namingMode,
-              {
-                includeProjectName: Boolean(snapshot.displaySettings.includeProjectNameInExport),
-                templateName: stitch.activeTemplateName,
-                durationSeconds: totalDur
-              }
-            );
+            const meta = comboMetaMap.get(combo.id);
+            const totalDur = meta?.totalDur ?? combinationTotalDuration(combo);
+            const filename = meta?.filename ?? combo.id;
 
             return (
               <div
@@ -2192,7 +2253,7 @@ export const StitchWorkbench: React.FC = () => {
                       style={{ color: 'var(--accent)' }}
                     >
                       {sendingToEffectsComboID === combo.id ? (
-                        <Loader2 size={11} className="spin" />
+                        <Loader2 size={11} className="dc-spin" />
                       ) : (
                         <Wand2 size={11} />
                       )}
@@ -2227,6 +2288,9 @@ export const StitchWorkbench: React.FC = () => {
               </div>
             );
           })}
+          {comboVirtual.bottomSpacerPx > 0 && (
+            <div style={{ height: comboVirtual.bottomSpacerPx, flexShrink: 0 }} />
+          )}
         </div>
 
         <div
@@ -2321,15 +2385,21 @@ export const StitchWorkbench: React.FC = () => {
           <button
             className="dc-btn dc-btn-primary"
             style={{ width: '100%' }}
-            disabled={selectedCombos.length === 0}
-            onClick={() =>
-              void runStudioAction(() =>
-                window.dramacut.enqueueStitchBatchExport(
-                  customExportParentDir.trim() || null,
-                  customBatchName.trim() || null
-                )
-              )
-            }
+            disabled={selectedCombos.length === 0 || batchExporting}
+            onClick={async () => {
+              if (batchExporting) return;
+              setBatchExporting(true);
+              try {
+                await runStudioAction(() =>
+                  window.dramacut.enqueueStitchBatchExport(
+                    customExportParentDir.trim() || null,
+                    customBatchName.trim() || null
+                  )
+                );
+              } finally {
+                setBatchExporting(false);
+              }
+            }}
           >
             <Download size={13} />
             批量导出选中组合 ({selectedCombos.length})
@@ -2485,20 +2555,43 @@ const StitchTrimModal: React.FC<{ slotID: string; itemID: string; onClose: () =>
       : project.sources.find((s) => s.id === payload.clips[0]?.source)?.path ??
         payload.sourceRefs[0]?.path;
 
+  const safeSeekTrimVideo = (t: number) => {
+    const v = videoRef.current;
+    if (!v || !Number.isFinite(t)) return;
+    try {
+      const clamped = Number.isFinite(v.duration) && v.duration > 0 ? Math.max(0, Math.min(v.duration, t)) : Math.max(0, t);
+      v.currentTime = clamped;
+    } catch {
+      // ignore unready media seek errors
+    }
+  };
+
   return (
-    <div className="dc-modal-backdrop" onClick={onClose}>
+    <div className="dc-modal-backdrop" onClick={() => { if (!submitting) onClose(); }}>
       <div className="dc-modal" onClick={(e) => e.stopPropagation()} style={{ width: 520, padding: 16, gap: 12 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <strong style={{ fontSize: 14 }}>槽位片段裁剪 · {item.name}</strong>
-          <button onClick={onClose}><X size={16} /></button>
+          <button disabled={submitting} onClick={onClose}><X size={16} /></button>
         </div>
 
-        {videoPath && item.payload.kind === 'videoFile' && (
+        {videoPath && (
           <div style={{ height: 260, background: '#05070B', borderRadius: 8, overflow: 'hidden' }}>
             <video
               ref={videoRef}
               src={toMediaURL(videoPath)}
               controls
+              onLoadedMetadata={() => {
+                // Seek to existing trimStart on open (BUG-042)
+                if (trimStart > 0.02) {
+                  safeSeekTrimVideo(
+                    payload.kind === 'montage' && payload.clips[0]
+                      ? payload.clips[0].pick.start + trimStart
+                      : trimStart
+                  );
+                } else if (payload.kind === 'montage' && payload.clips[0]) {
+                  safeSeekTrimVideo(payload.clips[0].pick.start);
+                }
+              }}
               style={{ width: '100%', height: '100%', objectFit: 'contain' }}
             />
           </div>
@@ -2519,7 +2612,9 @@ const StitchTrimModal: React.FC<{ slotID: string; itemID: string; onClose: () =>
                 const rawVal = Number(e.target.value);
                 const v = rawVal <= 0.02 ? 0 : rawVal;
                 setTrimStart(v);
-                if (videoRef.current) videoRef.current.currentTime = v;
+                safeSeekTrimVideo(
+                  payload.kind === 'montage' && payload.clips[0] ? payload.clips[0].pick.start + v : v
+                );
               }}
             />
           </label>
@@ -2537,7 +2632,9 @@ const StitchTrimModal: React.FC<{ slotID: string; itemID: string; onClose: () =>
                 const rawVal = Number(e.target.value);
                 const v = rawDur - rawVal <= 0.02 ? rawDur : rawVal;
                 setTrimEnd(v);
-                if (videoRef.current) videoRef.current.currentTime = v;
+                safeSeekTrimVideo(
+                  payload.kind === 'montage' && payload.clips[0] ? payload.clips[0].pick.start + v : v
+                );
               }}
             />
           </label>
@@ -2546,11 +2643,11 @@ const StitchTrimModal: React.FC<{ slotID: string; itemID: string; onClose: () =>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
           <button
             className="dc-btn"
-            disabled={!isDraftTrimmed}
+            disabled={!isDraftTrimmed || submitting}
             onClick={() => {
               setTrimStart(0);
               setTrimEnd(rawDur);
-              if (videoRef.current) videoRef.current.currentTime = 0;
+              safeSeekTrimVideo(payload.kind === 'montage' && payload.clips[0] ? payload.clips[0].pick.start : 0);
             }}
           >
             还原完整时长
@@ -2797,10 +2894,14 @@ const StitchAssetPickerModal: React.FC<{
   const [pickedLib, setPickedLib] = useState<Record<string, boolean>>({});
   const [submitting, setSubmitting] = useState(false);
 
+  // Only reset tab when switching slot or initialTab — NOT when initialCategory changes during batch import (BUG-042)
   useEffect(() => {
     setTab(initialTab);
+  }, [slotID, initialTab]);
+
+  useEffect(() => {
     setCategory(initialCategory || '全部');
-  }, [slotID, initialTab, initialCategory]);
+  }, [slotID, initialCategory]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -2838,7 +2939,7 @@ const StitchAssetPickerModal: React.FC<{
   const totalSelected = selectedPool.length + selectedFiles.length;
 
   return (
-    <div className="dc-modal-backdrop" onClick={onClose}>
+    <div className="dc-modal-backdrop" onClick={() => { if (!submitting) onClose(); }}>
       <div
         className="dc-modal"
         onClick={(e) => e.stopPropagation()}
@@ -2850,7 +2951,7 @@ const StitchAssetPickerModal: React.FC<{
               为「{slotName}」选取视频素材
             </strong>
           </div>
-          <button onClick={onClose} title="关闭">
+          <button disabled={submitting} onClick={onClose} title="关闭">
             <X size={16} />
           </button>
         </div>
@@ -3078,17 +3179,20 @@ const StitchAssetPickerModal: React.FC<{
                 setSubmitting(true);
                 try {
                   let allOk = true;
-                  for (const preset of selectedPool) {
+                  if (selectedPool.length > 0) {
                     const snap = await runStudioAction(() =>
-                      window.dramacut.insertSharedPoolItemToSlot(preset.id, slotID)
+                      window.dramacut.insertSharedPoolItemsToSlot(
+                        selectedPool.map((p) => p.id),
+                        slotID
+                      )
                     );
-                    if (!snap) allOk = false;
+                    if (!snap || snap.issue) allOk = false;
                   }
                   if (selectedFiles.length > 0) {
                     const snap = await runStudioAction(() =>
                       window.dramacut.importMediaFilesToStitchSlot(selectedFiles, slotID)
                     );
-                    if (!snap) allOk = false;
+                    if (!snap || snap.issue) allOk = false;
                   }
                   if (allOk) onClose();
                 } finally {

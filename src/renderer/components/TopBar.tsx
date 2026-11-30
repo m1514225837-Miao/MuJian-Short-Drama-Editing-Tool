@@ -11,7 +11,12 @@ import {
   Undo2
 } from 'lucide-react';
 import { modShortcutLabel } from '@shared/theme';
-import { getCurrentProject, runStudioAction, useStudioStore } from '../store/useStudioStore';
+import {
+  getCurrentProject,
+  requestConfirm,
+  runStudioAction,
+  useStudioStore
+} from '../store/useStudioStore';
 import { BrandIcon } from './BrandIcon';
 
 export const TopBar: React.FC = () => {
@@ -59,7 +64,16 @@ export const TopBar: React.FC = () => {
     return () => window.removeEventListener('mousedown', onDown);
   }, [menuOpen]);
 
+  const [importingClick, setImportingClick] = useState(false);
+  const busyProjectSwitch =
+    locked || Boolean(snapshot?.importPhase) || Boolean(snapshot?.pendingImportConflict);
+  const currentProjectHasTask = Boolean(
+    project && snapshot?.taskQueue.some((t) => t.projectID === project.id)
+  );
+
   const handleImportMedia = async () => {
+    if (importingClick || locked) return;
+    setImportingClick(true);
     try {
       const paths = await window.dramacut.pickFilesOrFolders({
         title: '选择视频文件或剧集文件夹',
@@ -68,10 +82,12 @@ export const TopBar: React.FC = () => {
       });
       if (paths.length > 0) {
         const snap = await runStudioAction(() => window.dramacut.addSources(paths));
-        if (snap) setActiveModule('montage');
+        if (snap && !snap.issue) setActiveModule('montage');
       }
     } catch {
       // ignore dialog errors
+    } finally {
+      setImportingClick(false);
     }
   };
 
@@ -179,6 +195,7 @@ export const TopBar: React.FC = () => {
                   <button
                     key={p.id}
                     className="dc-context-item"
+                    disabled={!isCurrent && busyProjectSwitch}
                     onClick={() => {
                       setMenuOpen(false);
                       void runStudioAction(() => window.dramacut.selectProject(idx));
@@ -188,7 +205,15 @@ export const TopBar: React.FC = () => {
                       color: isCurrent ? 'var(--accent)' : 'var(--text-primary)'
                     }}
                   >
-                    <span className="truncate">{p.name}</span>
+                    <span className="truncate" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                      {p.pinned && <span style={{ color: 'var(--accent)', fontSize: 10 }}>★</span>}
+                      <span className="truncate">{p.name}</span>
+                      {p.archived && (
+                        <span style={{ fontSize: 10, color: 'var(--text-tertiary)', flexShrink: 0 }}>
+                          (已归档)
+                        </span>
+                      )}
+                    </span>
                     <span style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
                       {p.sources.length}集 · {p.clips.length}段
                     </span>
@@ -200,6 +225,7 @@ export const TopBar: React.FC = () => {
 
               <button
                 className="dc-context-item"
+                disabled={busyProjectSwitch}
                 onClick={() => {
                   setMenuOpen(false);
                   setShowNewProjectModal(true);
@@ -214,6 +240,7 @@ export const TopBar: React.FC = () => {
               {project && (
                 <button
                   className="dc-context-item"
+                  disabled={locked || currentProjectHasTask}
                   onClick={() => {
                     setMenuOpen(false);
                     setRenameProjectTarget({ id: project.id, name: project.name });
@@ -229,10 +256,24 @@ export const TopBar: React.FC = () => {
               {project && projects.length > 1 && (
                 <button
                   className="dc-context-item danger"
-                  disabled={locked}
-                  onClick={() => {
+                  disabled={busyProjectSwitch || currentProjectHasTask}
+                  title={
+                    currentProjectHasTask
+                      ? '当前项目有后台任务运行或排队中，请先等待完成或取消任务'
+                      : undefined
+                  }
+                  onClick={async () => {
                     setMenuOpen(false);
-                    void runStudioAction(() => window.dramacut.deleteProject(project.id));
+                    const ok = await requestConfirm({
+                      title: '删除当前项目',
+                      message: `确定删除项目「${project.name}」吗？`,
+                      detail: '删除后项目剪辑与分析记录将不可恢复（已导出的磁盘成片文件会被保留）。',
+                      confirmLabel: '确认删除',
+                      danger: true
+                    });
+                    if (ok) {
+                      void runStudioAction(() => window.dramacut.deleteProject(project.id));
+                    }
                   }}
                 >
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>

@@ -16,27 +16,44 @@ import type {
 } from '../shared/types';
 import { DEFAULT_EFFECTS_CATEGORIES } from '../shared/types';
 import { normalizeEffectsPoolMeta } from '../shared/effects-v2';
-import { matchesFileHash } from './disk-and-secrets';
+import { matchesFileHash, renameFileWithRetrySync } from './disk-and-secrets';
 import { inspectEffectOverlay } from './media-engine';
 import { getDefaultMediaLibraryFolderPath, getElectronModule, resolveBundledPresetsRoot } from './paths';
+import {
+  isHiddenOrMetadataEntryName,
+  isPathUnderRoot,
+  isSymlinkPath,
+  readJsonFileStripBom,
+  validateAudioMagicBytes,
+  validateFontMagicBytes,
+  validateImageMagicBytes,
+  validateVideoMagicBytes
+} from './security-utils';
 
 const VIDEO_EXTS = new Set(['mp4', 'mov', 'm4v', 'webm']);
 const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'heic']);
 const AUDIO_EXTS = new Set(['mp3', 'wav', 'm4a', 'aac', 'flac']);
+const FONT_EXTS = new Set(['ttf', 'otf', 'woff', 'woff2']);
 
 export const EFFECTS_INITIALIZED_MARKER = '.dramacut_effects_initialized';
 export const PORTABLE_TAGS_FILENAME = '.dramacut-tags.json';
 
 export function sectionFolderName(section: MediaLibrarySection): string {
-  return section === 'effects' ? '特效素材' : '剧情素材';
+  if (section === 'effects') return '特效素材';
+  if (section === 'fonts') return '字体';
+  return '剧情素材';
 }
 
 export function sectionRootTitle(section: MediaLibrarySection): string {
-  return section === 'effects' ? '全部特效' : '全部剧集';
+  if (section === 'effects') return '全部特效';
+  if (section === 'fonts') return '全部字体';
+  return '全部剧集';
 }
 
 export function sectionAllowedKinds(section: MediaLibrarySection): Set<MediaAssetKind> {
-  return section === 'effects' ? new Set(['video', 'image', 'audio']) : new Set(['video']);
+  if (section === 'effects') return new Set(['video', 'image', 'audio']);
+  if (section === 'fonts') return new Set(['font']);
+  return new Set(['video']);
 }
 
 export function assetKindFromPath(filePath: string): MediaAssetKind | null {
@@ -44,6 +61,7 @@ export function assetKindFromPath(filePath: string): MediaAssetKind | null {
   if (VIDEO_EXTS.has(ext)) return 'video';
   if (IMAGE_EXTS.has(ext)) return 'image';
   if (AUDIO_EXTS.has(ext)) return 'audio';
+  if (FONT_EXTS.has(ext)) return 'font';
   return null;
 }
 
@@ -117,7 +135,8 @@ export function isSameInode(a: string, b: string): boolean {
   try {
     const sa = fs.statSync(a);
     const sb = fs.statSync(b);
-    return sa.dev === sb.dev && sa.ino === sb.ino;
+    // Reject ino === 0 (FAT32 / exFAT / SMB shares) so distinct files are never conflated (BUG-079)
+    return sa.ino !== 0 && sb.ino !== 0 && sa.dev === sb.dev && sa.ino === sb.ino;
   } catch {
     return false;
   }
@@ -125,17 +144,19 @@ export function isSameInode(a: string, b: string): boolean {
 
 export function renameWithCaseSupport(oldPath: string, newPath: string): void {
   if (oldPath === newPath) return;
-  if (fs.existsSync(newPath) && isSameInode(oldPath, newPath)) {
+  const isCaseOnlyRename =
+    path.resolve(oldPath).toLowerCase() === path.resolve(newPath).toLowerCase();
+  if (isCaseOnlyRename && fs.existsSync(newPath) && isSameInode(oldPath, newPath)) {
     const tempPath = path.join(
       path.dirname(oldPath),
       `.rename-${crypto.randomUUID()}.tmp`
     );
-    fs.renameSync(oldPath, tempPath);
+    renameFileWithRetrySync(oldPath, tempPath);
     try {
-      fs.renameSync(tempPath, newPath);
+      renameFileWithRetrySync(tempPath, newPath);
     } catch (err) {
       try {
-        fs.renameSync(tempPath, oldPath);
+        renameFileWithRetrySync(tempPath, oldPath);
       } catch {
         // ignore rollback error
       }
@@ -143,12 +164,12 @@ export function renameWithCaseSupport(oldPath: string, newPath: string): void {
     }
     return;
   }
-  fs.renameSync(oldPath, newPath);
+  renameFileWithRetrySync(oldPath, newPath);
 }
 
 function moveFileSafe(src: string, dst: string): void {
   try {
-    fs.renameSync(src, dst);
+    renameFileWithRetrySync(src, dst);
     return;
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
@@ -157,7 +178,7 @@ function moveFileSafe(src: string, dst: string): void {
   const tmp = path.join(path.dirname(dst), `.move-${crypto.randomUUID()}.tmp`);
   try {
     fs.copyFileSync(src, tmp);
-    fs.renameSync(tmp, dst);
+    renameFileWithRetrySync(tmp, dst);
     fs.unlinkSync(src);
   } catch (err) {
     try {
@@ -320,19 +341,351 @@ export function scanUnifiedMediaLibrary(rootPath: string): UnifiedMediaLibrarySn
     includeEmptyFolders: true,
     rootTitle: sectionRootTitle('drama')
   });
-  const allVideosForStitch = scanSectionMedia({
-    rootPath: stdRoot,
-    section: 'drama',
-    allowedKinds: new Set(['video']),
-    includeEmptyFolders: false,
-    rootTitle: '全部视频'
+  const fonts = scanSectionMedia({
+    rootPath: path.join(stdRoot, sectionFolderName('fonts')),
+    section: 'fonts',
+    allowedKinds: sectionAllowedKinds('fonts'),
+    includeEmptyFolders: true,
+    rootTitle: sectionRootTitle('fonts')
   });
-  return { rootPath: stdRoot, rootExists, effects, drama, allVideosForStitch };
+  // Derive allVideosForStitch from already-scanned sections in memory instead of re-walking the entire root tree (BUG-048)
+  const combinedVideos: LocalMediaFile[] = [];
+  const folderCounts = new Map<string, number>();
+  const addVideoEntry = (f: LocalMediaFile, sectionPrefix: string) => {
+    const relFolder = f.folderRelativePath
+      ? `${sectionPrefix}/${f.folderRelativePath}`
+      : sectionPrefix;
+    const folderLabel = f.folderRelativePath ? f.folderLabel : sectionPrefix;
+    combinedVideos.push({
+      ...f,
+      folderRelativePath: relFolder,
+      folderLabel
+    });
+    const parts = relFolder.split('/').filter(Boolean);
+    let acc = '';
+    for (const part of parts) {
+      acc = acc ? `${acc}/${part}` : part;
+      folderCounts.set(acc, (folderCounts.get(acc) ?? 0) + 1);
+    }
+  };
+  for (const f of drama.files) {
+    if (f.kind === 'video') addVideoEntry(f, sectionFolderName('drama'));
+  }
+  for (const f of effects.files) {
+    if (f.kind === 'video') addVideoEntry(f, sectionFolderName('effects'));
+  }
+  combinedVideos.sort((a, b) => {
+    const fc = naturalCompare(a.folderRelativePath, b.folderRelativePath);
+    if (fc !== 0) return fc;
+    return naturalCompare(a.fileName, b.fileName);
+  });
+  const sortedRelFolders = Array.from(folderCounts.keys()).sort((a, b) => {
+    const pa = a.split('/');
+    const pb = b.split('/');
+    const minLen = Math.min(pa.length, pb.length);
+    for (let i = 0; i < minLen; i++) {
+      const c = naturalCompare(pa[i], pb[i]);
+      if (c !== 0) return c;
+    }
+    return pa.length - pb.length;
+  });
+  const stitchFolders: LocalMediaFolder[] = [
+    {
+      id: 'drama::',
+      title: '全部视频',
+      relativePath: '',
+      depth: 0,
+      count: combinedVideos.length
+    },
+    ...sortedRelFolders.map((rel) => {
+      const parts = rel.split('/').filter(Boolean);
+      return {
+        id: `drama::${rel}`,
+        title: parts[parts.length - 1] ?? rel,
+        relativePath: rel,
+        depth: parts.length,
+        count: folderCounts.get(rel) ?? 0
+      };
+    })
+  ];
+  const allVideosForStitch: SectionMediaSnapshot = {
+    section: 'drama',
+    rootPath: stdRoot,
+    rootExists,
+    folders: stitchFolders,
+    files: combinedVideos
+  };
+  return { rootPath: stdRoot, rootExists, effects, drama, fonts, allVideosForStitch };
 }
 
-function copyPresetTree(srcDir: string, dstDir: string, allowedKinds: Set<MediaAssetKind>): void {
-  if (!fs.existsSync(srcDir) || !fs.statSync(srcDir).isDirectory()) return;
+/**
+ * Non-blocking async scanner for a single Media Library section using `fs.promises`
+ * with periodic event-loop yields so large 3,000–5,000 file libraries never freeze main (BUG-048).
+ */
+export async function scanSectionMediaAsync(params: {
+  rootPath: string;
+  section: MediaLibrarySection;
+  allowedKinds: Set<MediaAssetKind>;
+  includeEmptyFolders: boolean;
+  rootTitle: string;
+}): Promise<SectionMediaSnapshot> {
+  const { section, allowedKinds, includeEmptyFolders, rootTitle } = params;
+  let resolvedRoot = path.resolve(params.rootPath);
+  try {
+    resolvedRoot = await fs.promises.realpath(resolvedRoot);
+  } catch {
+    // keep resolved path
+  }
+  try {
+    const st = await fs.promises.stat(resolvedRoot);
+    if (!st.isDirectory()) throw new Error('not-dir');
+  } catch {
+    return {
+      section,
+      rootPath: resolvedRoot,
+      rootExists: false,
+      folders: [{ id: `${section}::`, title: rootTitle, relativePath: '', depth: 0, count: 0 }],
+      files: []
+    };
+  }
+
+  const collected: LocalMediaFile[] = [];
+  const folderCounts = new Map<string, number>();
+  const maxFiles = 5000;
+  let opsSinceYield = 0;
+  const maybeYield = async () => {
+    opsSinceYield += 1;
+    if (opsSinceYield >= 48) {
+      opsSinceYield = 0;
+      await new Promise<void>((r) => setImmediate(r));
+    }
+  };
+
+  async function walk(dirPath: string): Promise<void> {
+    if (collected.length >= maxFiles) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    await maybeYield();
+
+    for (const entry of entries) {
+      if (entry.name.startsWith('.')) continue;
+      const fullPath = path.join(dirPath, entry.name);
+      if (entry.isDirectory()) {
+        const rel = toPosixRelative(resolvedRoot, fullPath);
+        if (includeEmptyFolders && rel && !folderCounts.has(rel)) {
+          folderCounts.set(rel, 0);
+        }
+        await walk(fullPath);
+      } else if (entry.isFile()) {
+        if (collected.length >= maxFiles) return;
+        const kind = assetKindFromPath(fullPath);
+        if (!kind || !allowedKinds.has(kind)) continue;
+        let stdPath = path.resolve(fullPath);
+        try {
+          stdPath = await fs.promises.realpath(stdPath);
+        } catch {
+          // keep resolved
+        }
+        const relFile = toPosixRelative(resolvedRoot, stdPath);
+        const relFolder = path.posix.dirname(relFile) === '.' ? '' : path.posix.dirname(relFile);
+
+        let stat: fs.Stats;
+        try {
+          stat = await fs.promises.stat(stdPath);
+        } catch {
+          continue;
+        }
+        await maybeYield();
+
+        if (relFolder) {
+          const parts = relFolder.split('/').filter(Boolean);
+          let acc = '';
+          for (const part of parts) {
+            acc = acc ? `${acc}/${part}` : part;
+            folderCounts.set(acc, (folderCounts.get(acc) ?? 0) + 1);
+          }
+        }
+
+        const folderLabel = relFolder ? path.posix.basename(relFolder) : rootTitle;
+        collected.push({
+          id: stdPath,
+          path: stdPath,
+          fileName: entry.name,
+          fileExtension: path.extname(entry.name).slice(1).toLowerCase(),
+          kind,
+          folderRelativePath: relFolder,
+          folderLabel,
+          fileSizeBytes: stat.size,
+          modifiedAt: stat.mtimeMs
+        });
+      }
+    }
+  }
+
+  await walk(resolvedRoot);
+
+  collected.sort((a, b) => {
+    const fc = naturalCompare(a.folderRelativePath, b.folderRelativePath);
+    if (fc !== 0) return fc;
+    return naturalCompare(a.fileName, b.fileName);
+  });
+
+  const sortedRelFolders = Array.from(folderCounts.keys()).sort((a, b) => {
+    const pa = a.split('/');
+    const pb = b.split('/');
+    const minLen = Math.min(pa.length, pb.length);
+    for (let i = 0; i < minLen; i++) {
+      const c = naturalCompare(pa[i], pb[i]);
+      if (c !== 0) return c;
+    }
+    return pa.length - pb.length;
+  });
+
+  const folders: LocalMediaFolder[] = [
+    {
+      id: `${section}::`,
+      title: rootTitle,
+      relativePath: '',
+      depth: 0,
+      count: collected.length
+    },
+    ...sortedRelFolders.map((rel) => {
+      const parts = rel.split('/').filter(Boolean);
+      return {
+        id: `${section}::${rel}`,
+        title: parts[parts.length - 1] ?? rel,
+        relativePath: rel,
+        depth: parts.length,
+        count: folderCounts.get(rel) ?? 0
+      };
+    })
+  ];
+
+  return {
+    section,
+    rootPath: resolvedRoot,
+    rootExists: true,
+    folders,
+    files: collected
+  };
+}
+
+export async function scanUnifiedMediaLibraryAsync(
+  rootPath: string
+): Promise<UnifiedMediaLibrarySnapshot> {
+  let stdRoot = path.resolve(rootPath);
+  try {
+    stdRoot = await fs.promises.realpath(stdRoot);
+  } catch {
+    // keep resolved
+  }
+  let rootExists = false;
+  try {
+    rootExists = (await fs.promises.stat(stdRoot)).isDirectory();
+  } catch {
+    rootExists = false;
+  }
+  const [effects, drama, fonts] = await Promise.all([
+    scanSectionMediaAsync({
+      rootPath: path.join(stdRoot, sectionFolderName('effects')),
+      section: 'effects',
+      allowedKinds: sectionAllowedKinds('effects'),
+      includeEmptyFolders: true,
+      rootTitle: sectionRootTitle('effects')
+    }),
+    scanSectionMediaAsync({
+      rootPath: path.join(stdRoot, sectionFolderName('drama')),
+      section: 'drama',
+      allowedKinds: sectionAllowedKinds('drama'),
+      includeEmptyFolders: true,
+      rootTitle: sectionRootTitle('drama')
+    }),
+    scanSectionMediaAsync({
+      rootPath: path.join(stdRoot, sectionFolderName('fonts')),
+      section: 'fonts',
+      allowedKinds: sectionAllowedKinds('fonts'),
+      includeEmptyFolders: true,
+      rootTitle: sectionRootTitle('fonts')
+    })
+  ]);
+
+  const combinedVideos: LocalMediaFile[] = [];
+  const folderCounts = new Map<string, number>();
+  const addVideoEntry = (f: LocalMediaFile, sectionPrefix: string) => {
+    const relFolder = f.folderRelativePath
+      ? `${sectionPrefix}/${f.folderRelativePath}`
+      : sectionPrefix;
+    const folderLabel = f.folderRelativePath ? f.folderLabel : sectionPrefix;
+    combinedVideos.push({
+      ...f,
+      folderRelativePath: relFolder,
+      folderLabel
+    });
+    const parts = relFolder.split('/').filter(Boolean);
+    let acc = '';
+    for (const part of parts) {
+      acc = acc ? `${acc}/${part}` : part;
+      folderCounts.set(acc, (folderCounts.get(acc) ?? 0) + 1);
+    }
+  };
+  for (const f of drama.files) {
+    if (f.kind === 'video') addVideoEntry(f, sectionFolderName('drama'));
+  }
+  for (const f of effects.files) {
+    if (f.kind === 'video') addVideoEntry(f, sectionFolderName('effects'));
+  }
+  combinedVideos.sort((a, b) => {
+    const fc = naturalCompare(a.folderRelativePath, b.folderRelativePath);
+    if (fc !== 0) return fc;
+    return naturalCompare(a.fileName, b.fileName);
+  });
+  const sortedRelFolders = Array.from(folderCounts.keys()).sort((a, b) => {
+    const pa = a.split('/');
+    const pb = b.split('/');
+    const minLen = Math.min(pa.length, pb.length);
+    for (let i = 0; i < minLen; i++) {
+      const c = naturalCompare(pa[i], pb[i]);
+      if (c !== 0) return c;
+    }
+    return pa.length - pb.length;
+  });
+  const stitchFolders: LocalMediaFolder[] = [
+    {
+      id: 'drama::',
+      title: '全部视频',
+      relativePath: '',
+      depth: 0,
+      count: combinedVideos.length
+    },
+    ...sortedRelFolders.map((rel) => {
+      const parts = rel.split('/').filter(Boolean);
+      return {
+        id: `drama::${rel}`,
+        title: parts[parts.length - 1] ?? rel,
+        relativePath: rel,
+        depth: parts.length,
+        count: folderCounts.get(rel) ?? 0
+      };
+    })
+  ];
+  const allVideosForStitch: SectionMediaSnapshot = {
+    section: 'drama',
+    rootPath: stdRoot,
+    rootExists,
+    folders: stitchFolders,
+    files: combinedVideos
+  };
+  return { rootPath: stdRoot, rootExists, effects, drama, fonts, allVideosForStitch };
+}
+
+function copyPresetTree(srcDir: string, dstDir: string, allowedKinds: Set<MediaAssetKind>): number {
+  if (!fs.existsSync(srcDir) || !fs.statSync(srcDir).isDirectory()) return 0;
   fs.mkdirSync(dstDir, { recursive: true });
+  let failedCount = 0;
   for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
     if (entry.name.startsWith('.')) continue;
     const lower = entry.name.toLowerCase();
@@ -340,15 +693,16 @@ function copyPresetTree(srcDir: string, dstDir: string, allowedKinds: Set<MediaA
     const src = path.join(srcDir, entry.name);
     const dst = path.join(dstDir, entry.name);
     if (entry.isDirectory()) {
-      copyPresetTree(src, dst, allowedKinds);
+      failedCount += copyPresetTree(src, dst, allowedKinds);
     } else if (entry.isFile()) {
       const kind = assetKindFromPath(src);
       if (kind && allowedKinds.has(kind) && !fs.existsSync(dst)) {
         const tmp = path.join(dstDir, `.preset-${crypto.randomUUID()}.tmp`);
         try {
           fs.copyFileSync(src, tmp);
-          fs.renameSync(tmp, dst);
+          renameFileWithRetrySync(tmp, dst);
         } catch {
+          failedCount += 1;
           try {
             if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
           } catch {
@@ -358,6 +712,7 @@ function copyPresetTree(srcDir: string, dstDir: string, allowedKinds: Set<MediaA
       }
     }
   }
+  return failedCount;
 }
 
 export function ensureStandardMediaLibraryStructure(rootPath: string): void {
@@ -374,14 +729,40 @@ export function ensureStandardMediaLibraryStructure(rootPath: string): void {
     for (const cat of DEFAULT_EFFECTS_CATEGORIES) {
       fs.mkdirSync(path.join(effectsDir, cat), { recursive: true });
     }
+    let failedCopies = 0;
     const bundledRoot = resolveBundledPresetsRoot();
     if (bundledRoot) {
-      copyPresetTree(path.join(bundledRoot, '特效素材'), effectsDir, sectionAllowedKinds('effects'));
-      copyPresetTree(path.join(bundledRoot, '剧情素材'), dramaDir, sectionAllowedKinds('drama'));
+      failedCopies += copyPresetTree(
+        path.join(bundledRoot, '特效素材'),
+        effectsDir,
+        sectionAllowedKinds('effects')
+      );
+      failedCopies += copyPresetTree(
+        path.join(bundledRoot, '剧情素材'),
+        dramaDir,
+        sectionAllowedKinds('drama')
+      );
+      failedCopies += copyPresetTree(
+        path.join(bundledRoot, '字体'),
+        fontsDir,
+        sectionAllowedKinds('fonts')
+      );
     }
-    const tmp = path.join(effectsDir, `.marker.${crypto.randomUUID()}.tmp`);
-    fs.writeFileSync(tmp, 'initialized\n', 'utf8');
-    fs.renameSync(tmp, marker);
+    // Only write initialization marker when every bundled preset copied cleanly (BUG-079)
+    if (failedCopies === 0) {
+      const tmp = path.join(effectsDir, `.marker.${crypto.randomUUID()}.tmp`);
+      try {
+        fs.writeFileSync(tmp, 'initialized\n', 'utf8');
+        renameFileWithRetrySync(tmp, marker);
+      } catch (err) {
+        try {
+          if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+        } catch {
+          // ignore cleanup error
+        }
+        throw err;
+      }
+    }
   }
 }
 
@@ -399,6 +780,9 @@ export function validateFolderName(raw: string): string {
   }
   if (/[. ]$/.test(trimmed)) {
     throw new Error('分类名称不能以点号或空格结尾。');
+  }
+  if (Array.from(trimmed).length > 80 || Buffer.byteLength(trimmed, 'utf8') > 200) {
+    throw new Error('分类名称过长，请控制在 80 个字符（200 字节）以内。');
   }
   for (const bad of ['/', '\\', ':', '*', '?', '"', '<', '>', '|']) {
     if (trimmed.includes(bad)) {
@@ -425,7 +809,18 @@ export function createCategory(
   if (fs.existsSync(targetDir)) {
     throw new Error(`分类「${cleanName}」已存在。`);
   }
-  fs.mkdirSync(targetDir, { recursive: true });
+  try {
+    fs.mkdirSync(targetDir, { recursive: true });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENAMETOOLONG') {
+      throw new Error('分类路径过长，请缩短分类名称后重试。');
+    }
+    if (code === 'EACCES' || code === 'EPERM' || code === 'EROFS') {
+      throw new Error('素材库目录无写入权限，请检查文件夹权限设置。');
+    }
+    throw new Error(`创建分类「${cleanName}」失败，请检查目标目录状态。`);
+  }
   const normParent = toPosixRelative(safeRealpath(secRoot), safeRealpath(parentDir));
   return normParent ? `${normParent}/${cleanName}` : cleanName;
 }
@@ -444,7 +839,8 @@ export function renameCategory(
   if (oldDir === newDir) {
     return { renamedRelPath: toPosixRelative(secRoot, oldDir), move: [oldDir, newDir] };
   }
-  if (fs.existsSync(newDir) && !isSameInode(oldDir, newDir)) {
+  const isCaseOnlyRename = path.resolve(oldDir).toLowerCase() === path.resolve(newDir).toLowerCase();
+  if (fs.existsSync(newDir) && !(isCaseOnlyRename && isSameInode(oldDir, newDir))) {
     throw new Error(`同级目录下已存在「${cleanName}」。`);
   }
   renameWithCaseSupport(oldDir, newDir);
@@ -474,18 +870,45 @@ export function uniqueDestinationPath(dir: string, fileName: string): string {
   return candidate;
 }
 
+function sha256FileChunked(filePath: string): string {
+  const h = crypto.createHash('sha256');
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const chunk = Buffer.allocUnsafe(64 * 1024);
+    let n = 0;
+    while ((n = fs.readSync(fd, chunk, 0, chunk.length, null)) > 0) {
+      h.update(n === chunk.length ? chunk : chunk.subarray(0, n));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return h.digest('hex');
+}
+
 export function ingestExternalPaths(params: {
   sourcePaths: string[];
   rootPath: string;
   section: MediaLibrarySection;
   targetRelPath: string;
-  operation: MediaImportFileOperation;
+  operation?: MediaImportFileOperation;
 }): { importedCount: number; skippedCount: number; moves: Array<[string, string]> } {
-  const { sourcePaths, rootPath, section, targetRelPath, operation } = params;
+  const { sourcePaths, rootPath, section, targetRelPath } = params;
+  const operation: MediaImportFileOperation = params.operation ?? '复制（保留原件）';
   const secRoot = path.join(path.resolve(rootPath), sectionFolderName(section));
   fs.mkdirSync(secRoot, { recursive: true });
   const targetDir = resolveConfinedPath(secRoot, targetRelPath, { allowRoot: true });
-  fs.mkdirSync(targetDir, { recursive: true });
+  try {
+    fs.mkdirSync(targetDir, { recursive: true });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENAMETOOLONG') {
+      throw new Error('目标目录路径过长，请缩短目录名称后重试。');
+    }
+    if (code === 'EACCES' || code === 'EPERM' || code === 'EROFS') {
+      throw new Error('素材库目录无写入权限，请检查文件夹权限设置。');
+    }
+    throw new Error('无法准备素材库目标目录，请检查目录状态。');
+  }
 
   const allowed = sectionAllowedKinds(section);
   const moves: Array<[string, string]> = [];
@@ -504,7 +927,54 @@ export function ingestExternalPaths(params: {
       skippedCount += 1;
       return;
     }
-    const dest = uniqueDestinationPath(stdDestDir, path.basename(stdSrc));
+    // Reject 0-byte files and forged image/font binaries before ingesting into the media library (BUG-012)
+    let stSrc: fs.Stats;
+    try {
+      stSrc = fs.statSync(stdSrc);
+    } catch {
+      skippedCount += 1;
+      return;
+    }
+    if (stSrc.size <= 0) {
+      skippedCount += 1;
+      return;
+    }
+    if (kind === 'image' && !validateImageMagicBytes(stdSrc).valid) {
+      skippedCount += 1;
+      return;
+    }
+    if (kind === 'video' && !validateVideoMagicBytes(stdSrc).valid) {
+      skippedCount += 1;
+      return;
+    }
+    if (kind === 'audio' && !validateAudioMagicBytes(stdSrc).valid) {
+      skippedCount += 1;
+      return;
+    }
+    if (kind === 'font' && (stSrc.size > 100 * 1024 * 1024 || !validateFontMagicBytes(stdSrc).valid)) {
+      skippedCount += 1;
+      return;
+    }
+    const baseName = path.basename(stdSrc);
+    if (section === 'fonts') {
+      const sameNameDest = path.join(stdDestDir, baseName);
+      if (fs.existsSync(sameNameDest)) {
+        try {
+          const stDst = fs.statSync(sameNameDest);
+          if (stSrc.size === stDst.size) {
+            const hSrc = sha256FileChunked(stdSrc);
+            const hDst = sha256FileChunked(sameNameDest);
+            if (hSrc === hDst) {
+              skippedCount += 1;
+              return;
+            }
+          }
+        } catch {
+          // fall through to uniqueDestinationPath
+        }
+      }
+    }
+    const dest = uniqueDestinationPath(stdDestDir, baseName);
     if (operation === '移动（省空间）') {
       moveFileSafe(stdSrc, dest);
       moves.push([stdSrc, safeRealpath(dest)]);
@@ -512,7 +982,7 @@ export function ingestExternalPaths(params: {
       const tmp = path.join(stdDestDir, `.copy-${crypto.randomUUID()}.tmp`);
       try {
         fs.copyFileSync(stdSrc, tmp);
-        fs.renameSync(tmp, dest);
+        renameFileWithRetrySync(tmp, dest);
       } catch (err) {
         try {
           if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
@@ -565,6 +1035,34 @@ export function ingestExternalPaths(params: {
   return { importedCount, skippedCount, moves };
 }
 
+function assertManagedSectionMediaFile(rootPath: string, rawPath: string): string {
+  if (isSymlinkPath(rawPath)) {
+    throw new Error('出于安全限制，不允许操作符号链接文件。');
+  }
+  const stdRoot = safeRealpath(rootPath);
+  const stdSrc = resolveConfinedPath(stdRoot, rawPath, { allowRoot: false, mustExist: true });
+  const stat = fs.statSync(stdSrc);
+  if (!stat.isFile()) {
+    throw new Error('目标路径不是有效的媒体文件。');
+  }
+  if (isHiddenOrMetadataEntryName(path.basename(stdSrc))) {
+    throw new Error('出于安全限制，不允许移动或重命名应用内部元数据或隐藏文件。');
+  }
+  const sectionDirs = (['drama', 'effects', 'fonts'] as MediaLibrarySection[]).map((sec) =>
+    safeRealpath(path.join(stdRoot, sectionFolderName(sec)))
+  );
+  const inManagedSection = sectionDirs.some(
+    (secDir) => stdSrc !== secDir && isPathUnderRoot(stdSrc, secDir)
+  );
+  if (!inManagedSection) {
+    throw new Error('仅允许操作素材库分区（剧情素材 / 特效素材 / 字体）内的媒体文件。');
+  }
+  if (!assetKindFromPath(stdSrc)) {
+    throw new Error('仅允许操作受支持的媒体或字体文件。');
+  }
+  return stdSrc;
+}
+
 export function moveFilesInMediaLibrary(params: {
   filePaths: string[];
   rootPath: string;
@@ -580,7 +1078,7 @@ export function moveFilesInMediaLibrary(params: {
   const moves: Array<[string, string]> = [];
   for (const src of params.filePaths) {
     if (!fs.existsSync(src)) continue;
-    const stdSrc = resolveConfinedPath(stdRoot, src, { allowRoot: false, mustExist: true });
+    const stdSrc = assertManagedSectionMediaFile(stdRoot, src);
     if (safeRealpath(path.dirname(stdSrc)) === stdDestDir) continue;
     const dst = uniqueDestinationPath(stdDestDir, path.basename(stdSrc));
     moveFileSafe(stdSrc, dst);
@@ -598,8 +1096,20 @@ export function renameMediaLibraryFile(
     throw new Error('目标素材文件不存在。');
   }
   const stdSrc = mediaLibraryRoot
-    ? resolveConfinedPath(mediaLibraryRoot, filePath, { allowRoot: false, mustExist: true })
-    : safeRealpath(filePath);
+    ? assertManagedSectionMediaFile(mediaLibraryRoot, filePath)
+    : (() => {
+        if (isSymlinkPath(filePath)) {
+          throw new Error('出于安全限制，不允许重命名符号链接文件。');
+        }
+        const resolved = safeRealpath(filePath);
+        if (isHiddenOrMetadataEntryName(path.basename(resolved))) {
+          throw new Error('出于安全限制，不允许重命名应用内部元数据或隐藏文件。');
+        }
+        if (!assetKindFromPath(resolved)) {
+          throw new Error('仅允许重命名受支持的媒体或字体文件。');
+        }
+        return resolved;
+      })();
   const oldExt = path.extname(stdSrc);
   const trimmed = rawNewName.trim();
   if (!trimmed) throw new Error('文件名不能为空。');
@@ -610,6 +1120,9 @@ export function renameMediaLibraryFile(
   }
   if (/[. ]$/.test(trimmed)) {
     throw new Error('文件名不能以点号或空格结尾。');
+  }
+  if (Array.from(trimmed).length > 100) {
+    throw new Error('文件名过长，请控制在 100 个字符以内。');
   }
   for (const bad of ['/', '\\', ':', '*', '?', '"', '<', '>', '|']) {
     if (trimmed.includes(bad)) {
@@ -629,7 +1142,8 @@ export function renameMediaLibraryFile(
   if (dst === stdSrc) {
     return { move: [stdSrc, stdSrc], newPath: stdSrc, newFileName: path.basename(stdSrc) };
   }
-  if (fs.existsSync(dst) && !isSameInode(stdSrc, dst)) {
+  const isCaseOnlyRename = path.resolve(stdSrc).toLowerCase() === path.resolve(dst).toLowerCase();
+  if (fs.existsSync(dst) && !(isCaseOnlyRename && isSameInode(stdSrc, dst))) {
     throw new Error(`同目录下已存在同名文件「${finalFileName}」。`);
   }
   renameWithCaseSupport(stdSrc, dst);
@@ -654,6 +1168,23 @@ export function extractEffectsRelMoves(
   return relMoves;
 }
 
+export function extractFontsRelMoves(
+  rootPath: string,
+  moves: Array<[string, string]>
+): Array<[string, string]> {
+  const fontsRoot = safeRealpath(path.join(path.resolve(rootPath), sectionFolderName('fonts')));
+  const relMoves: Array<[string, string]> = [];
+  for (const [oldAbs, newAbs] of moves) {
+    const relOld = toPosixRelative(fontsRoot, oldAbs);
+    const relNew = toPosixRelative(fontsRoot, newAbs);
+    if (!relOld || relOld.startsWith('..') || !relNew || relNew.startsWith('..')) continue;
+    if (relOld !== relNew) {
+      relMoves.push([relOld, relNew]);
+    }
+  }
+  return relMoves;
+}
+
 // ============================================================================
 // Portable Effects Tag Metadata (.dramacut-tags.json in Media Library Root)
 // ============================================================================
@@ -666,33 +1197,53 @@ export function loadPortableEffectsPoolMeta(rootPath: string): EffectsPoolMeta |
   try {
     const target = portableTagsFilePath(rootPath);
     if (!fs.existsSync(target) || !fs.statSync(target).isFile()) return null;
-    const raw = JSON.parse(fs.readFileSync(target, 'utf8')) as Record<string, unknown>;
+    const raw = readJsonFileStripBom(target) as Record<string, unknown>;
     const payload = (raw.meta && typeof raw.meta === 'object'
       ? raw.meta
       : raw) as Partial<EffectsPoolMeta>;
-    return normalizeEffectsPoolMeta(payload);
+    const normalized = normalizeEffectsPoolMeta(payload);
+    if (
+      normalized.updatedAt == null &&
+      typeof raw.updatedAt === 'number' &&
+      Number.isFinite(raw.updatedAt)
+    ) {
+      normalized.updatedAt = raw.updatedAt;
+    }
+    return normalized;
   } catch {
     return null;
   }
 }
 
 export function savePortableEffectsPoolMeta(rootPath: string, meta: EffectsPoolMeta): boolean {
+  let tmp = '';
   try {
     const resolvedRoot = path.resolve(rootPath);
     if (!fs.existsSync(resolvedRoot) || !fs.statSync(resolvedRoot).isDirectory()) {
       return false;
     }
     const target = portableTagsFilePath(resolvedRoot);
-    const tmp = path.join(resolvedRoot, `.dramacut-tags.${crypto.randomUUID()}.tmp`);
+    tmp = path.join(resolvedRoot, `.dramacut-tags.${crypto.randomUUID()}.tmp`);
+    const updatedAt =
+      typeof meta.updatedAt === 'number' && Number.isFinite(meta.updatedAt)
+        ? meta.updatedAt
+        : Date.now();
     const envelope = {
       version: 1,
-      updatedAt: Date.now(),
-      meta: normalizeEffectsPoolMeta(meta)
+      updatedAt,
+      meta: normalizeEffectsPoolMeta({ ...meta, updatedAt })
     };
     fs.writeFileSync(tmp, JSON.stringify(envelope, null, 2), 'utf8');
-    fs.renameSync(tmp, target);
+    renameFileWithRetrySync(tmp, target);
     return true;
   } catch {
+    if (tmp) {
+      try {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      } catch {
+        // ignore cleanup error
+      }
+    }
     // Gracefully degrade on read-only / unwritable directories; library.json retains full backup
     return false;
   }
@@ -713,18 +1264,29 @@ function remapPath(
 ): string | null {
   if (!existingPath) return null;
   const clean = path.normalize(existingPath);
-  if (fs.existsSync(clean)) return null;
   const cmpClean = normalizeForPrefixCompare(clean);
   for (const [oldPrefixRaw, newPrefixRaw] of moves) {
     const oldPrefix = path.normalize(oldPrefixRaw).replace(/[/\\]+$/, '');
     const newPrefix = path.normalize(newPrefixRaw).replace(/[/\\]+$/, '');
+    if (oldPrefix === newPrefix) continue;
     const cmpOld = normalizeForPrefixCompare(oldPrefix);
+    const isCaseOnlyMove = cmpOld === normalizeForPrefixCompare(newPrefix);
     if (cmpClean === cmpOld) {
-      if (fs.existsSync(newPrefix)) return safeRealpath(newPrefix);
+      if (isCaseOnlyMove || !fs.existsSync(clean)) {
+        if (fs.existsSync(newPrefix)) {
+          const resolved = safeRealpath(newPrefix);
+          return resolved !== clean ? resolved : null;
+        }
+      }
     } else if (cmpClean.startsWith(cmpOld + path.sep)) {
-      const suffix = clean.slice(oldPrefix.length);
-      const cand = newPrefix + suffix;
-      if (fs.existsSync(cand)) return safeRealpath(cand);
+      if (isCaseOnlyMove || !fs.existsSync(clean)) {
+        const suffix = clean.slice(oldPrefix.length);
+        const cand = newPrefix + suffix;
+        if (fs.existsSync(cand)) {
+          const resolved = safeRealpath(cand);
+          return resolved !== clean ? resolved : null;
+        }
+      }
     }
   }
   return null;
@@ -855,6 +1417,30 @@ export function rewriteLibraryPaths(library: Library, moves: Array<[string, stri
     }
   }
 
+  for (const preset of library.sharedEffectsPresets ?? []) {
+    if (preset.config?.customIconPath) {
+      const next = check(preset.config.customIconPath);
+      if (next) {
+        preset.config.customIconPath = next;
+        updated = true;
+      }
+    }
+    if (preset.config?.customSFXPaths) {
+      for (const slotKey of Object.keys(preset.config.customSFXPaths) as Array<
+        keyof typeof preset.config.customSFXPaths
+      >) {
+        const sfxPath = preset.config.customSFXPaths[slotKey];
+        if (sfxPath) {
+          const next = check(sfxPath);
+          if (next) {
+            preset.config.customSFXPaths[slotKey] = next;
+            updated = true;
+          }
+        }
+      }
+    }
+  }
+
   for (const pool of library.sharedStitchPool) {
     const next = check(pool.path);
     if (next) {
@@ -901,8 +1487,17 @@ export function hasAnyOfflineAsset(library: Library): boolean {
       if (!fs.existsSync(ov.path)) return true;
     }
     for (const layer of proj.effects.layers ?? []) {
-      if (layer.mediaPath && !fs.existsSync(layer.mediaPath)) return true;
-      if (layer.audioPath && !fs.existsSync(layer.audioPath)) return true;
+      if (
+        layer.kind === 'media' &&
+        layer.mediaKind === 'video' &&
+        layer.mediaPath &&
+        layer.mediaWidth &&
+        layer.mediaHeight &&
+        layer.mediaDuration &&
+        !fs.existsSync(layer.mediaPath)
+      ) {
+        return true;
+      }
     }
   }
   for (const pool of library.sharedStitchPool) {
@@ -918,31 +1513,49 @@ interface CandidateDiskFile {
   size: number;
 }
 
-function collectSearchRootVideos(roots: string[]): CandidateDiskFile[] {
+async function collectSearchRootVideosAsync(
+  roots: string[],
+  signal?: AbortSignal
+): Promise<CandidateDiskFile[]> {
   const seen = new Set<string>();
   const out: CandidateDiskFile[] = [];
+  let ops = 0;
+  const maybeYield = async () => {
+    ops += 1;
+    if (ops >= 32) {
+      ops = 0;
+      await new Promise<void>((r) => setImmediate(r));
+    }
+  };
 
-  function walk(dir: string): void {
-    if (out.length >= 6000) return;
+  async function walk(dir: string): Promise<void> {
+    if (out.length >= 6000 || signal?.aborted) return;
     let entries: fs.Dirent[];
     try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
+      entries = await fs.promises.readdir(dir, { withFileTypes: true });
     } catch {
       return;
     }
+    await maybeYield();
     for (const e of entries) {
+      if (signal?.aborted) return;
       if (e.name.startsWith('.')) continue;
       const full = path.join(dir, e.name);
       if (e.isDirectory()) {
-        walk(full);
+        await walk(full);
       } else if (e.isFile()) {
         const ext = path.extname(e.name).slice(1).toLowerCase();
         if (!VIDEO_EXTS.has(ext)) continue;
-        const std = safeRealpath(full);
+        let std = path.resolve(full);
+        try {
+          std = await fs.promises.realpath(std);
+        } catch {
+          // keep resolved
+        }
         if (seen.has(std)) continue;
         seen.add(std);
         try {
-          const st = fs.statSync(std);
+          const st = await fs.promises.stat(std);
           out.push({
             path: std,
             fileNameLower: e.name.normalize('NFC').toLowerCase(),
@@ -952,13 +1565,19 @@ function collectSearchRootVideos(roots: string[]): CandidateDiskFile[] {
         } catch {
           // ignore
         }
+        await maybeYield();
       }
     }
   }
 
   for (const r of roots) {
-    if (r && fs.existsSync(r)) {
-      walk(safeRealpath(r));
+    if (signal?.aborted) break;
+    if (!r) continue;
+    try {
+      const realR = await fs.promises.realpath(r);
+      await walk(realR);
+    } catch {
+      // ignore missing root
     }
   }
   return out;
@@ -966,8 +1585,10 @@ function collectSearchRootVideos(roots: string[]): CandidateDiskFile[] {
 
 export async function reconnectOfflineAssets(
   library: Library,
-  roots: string[]
+  roots: string[],
+  signal?: AbortSignal
 ): Promise<boolean> {
+  if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
   if (!hasAnyOfflineAsset(library)) return false;
 
   const uniqueRoots = Array.from(
@@ -976,13 +1597,15 @@ export async function reconnectOfflineAssets(
       getDefaultMediaLibraryFolderPath()
     ])
   );
-  const candidates = collectSearchRootVideos(uniqueRoots);
+  const candidates = await collectSearchRootVideosAsync(uniqueRoots, signal);
+  if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
   if (candidates.length === 0) return false;
 
   const hashMatchCache = new Map<string, string | null>();
   const metadataCache = new Map<string, { width: number; height: number; duration: number }>();
 
   const findByHash = (oldPath: string, expectedHash: string): string | null => {
+    if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
     if (hashMatchCache.has(expectedHash)) {
       return hashMatchCache.get(expectedHash) ?? null;
     }
@@ -1008,6 +1631,7 @@ export async function reconnectOfflineAssets(
     });
 
     for (const cand of sorted) {
+      if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
       try {
         if (matchesFileHash(cand.path, expectedHash)) {
           hashMatchCache.set(expectedHash, cand.path);
@@ -1027,16 +1651,19 @@ export async function reconnectOfflineAssets(
     expH: number,
     expDur: number
   ): Promise<string | null> => {
+    if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
     const oldName = path.basename(oldPath).normalize('NFC').toLowerCase();
     const matches = candidates.filter((c) => c.fileNameLower === oldName);
     for (const cand of matches) {
+      if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
       let meta = metadataCache.get(cand.path);
       if (!meta) {
         try {
-          const info = await inspectEffectOverlay(cand.path);
+          const info = await inspectEffectOverlay(cand.path, signal);
           meta = { width: info.width, height: info.height, duration: info.duration };
           metadataCache.set(cand.path, meta);
-        } catch {
+        } catch (err) {
+          if ((err as Error)?.name === 'AbortError' || signal?.aborted) throw err;
           continue;
         }
       }
@@ -1164,6 +1791,7 @@ export async function reconnectOfflineAssets(
   }
 
   for (const pool of library.sharedStitchPool) {
+    if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
     if (!fs.existsSync(pool.path)) {
       const hit = await findUnhashed(pool.path, pool.width, pool.height, pool.rawDuration);
       if (hit) {
@@ -1183,17 +1811,36 @@ export async function reconnectOfflineAssets(
 export class MediaLibraryWatcher {
   private watcher: FSWatcher | null = null;
   private debounceTimer: NodeJS.Timeout | null = null;
+  private retryTimer: NodeJS.Timeout | null = null;
   private watchedRoot = '';
+  private lastCallback: (() => void) | null = null;
   private generation = 0;
+  private errorRetries = 0;
 
-  start(rootPath: string, onChanged: () => void): void {
-    const resolved = path.resolve(rootPath);
-    if (this.watchedRoot === resolved && this.watcher) return;
+  start(rootPath: string, onChanged: () => void, options?: { force?: boolean }): void {
+    const resolved = safeRealpath(rootPath);
+    if (!options?.force && this.watchedRoot === resolved && this.watcher) return;
     this.stop();
     if (!fs.existsSync(resolved)) return;
     this.watchedRoot = resolved;
-    const gen = ++this.generation;
+    this.lastCallback = onChanged;
+    this.errorRetries = 0;
+    this.spawnWatcher(resolved, onChanged);
+  }
 
+  /**
+   * Forces tearing down and recreating the underlying Chokidar handle (used after
+   * OS sleep/resume or screen unlock when FSEvents / ReadDirectoryChangesW handles can stall) (DESK-013).
+   */
+  restart(rootPath?: string, onChanged?: () => void): void {
+    const targetRoot = rootPath || this.watchedRoot;
+    const cb = onChanged || this.lastCallback;
+    if (!targetRoot || !cb) return;
+    this.start(targetRoot, cb, { force: true });
+  }
+
+  private spawnWatcher(resolved: string, onChanged: () => void): void {
+    const gen = ++this.generation;
     import('chokidar')
       .then(({ default: chokidar }) => {
         if (this.generation !== gen || this.watchedRoot !== resolved) return;
@@ -1201,7 +1848,8 @@ export class MediaLibraryWatcher {
           ignoreInitial: true,
           depth: 6,
           ignored: (filePath: string) => {
-            const rel = path.relative(resolved, filePath);
+            const candidate = safeRealpath(filePath);
+            const rel = path.relative(resolved, candidate);
             if (!rel || rel.startsWith('..')) return false;
             return rel.split(path.sep).some((seg) => seg.startsWith('.'));
           }
@@ -1214,13 +1862,41 @@ export class MediaLibraryWatcher {
             if (this.generation !== gen) return;
             onChanged();
           }, 300);
+          this.debounceTimer.unref?.();
         };
+        w.on('ready', () => {
+          if (this.generation === gen) {
+            this.errorRetries = 0;
+          }
+        });
         w.on('add', trigger);
+        w.on('change', trigger);
         w.on('unlink', trigger);
         w.on('addDir', trigger);
         w.on('unlinkDir', trigger);
         w.on('error', () => {
-          // prevent unhandled EventEmitter error crash on deleted/unmounted dirs
+          // Recover from transient watch handle failures (e.g. sleep/wake, volume remount) with bounded backoff (DESK-013)
+          if (this.generation !== gen) return;
+          try {
+            void w.close();
+          } catch {
+            // ignore close error
+          }
+          if (this.watcher === w) {
+            this.watcher = null;
+          }
+          if (this.errorRetries >= 4) return;
+          const delayMs = 2000 * Math.pow(2, this.errorRetries);
+          this.errorRetries += 1;
+          if (this.retryTimer) clearTimeout(this.retryTimer);
+          this.retryTimer = setTimeout(() => {
+            this.retryTimer = null;
+            if (this.generation !== gen || this.watchedRoot !== resolved) return;
+            if (fs.existsSync(resolved)) {
+              this.spawnWatcher(resolved, onChanged);
+            }
+          }, delayMs);
+          this.retryTimer.unref?.();
         });
       })
       .catch(() => {
@@ -1233,6 +1909,10 @@ export class MediaLibraryWatcher {
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
+    }
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
     }
     if (this.watcher) {
       void this.watcher.close();

@@ -28,6 +28,9 @@ import {
   CANDIDATE_SCOPE_MODES,
   CUT_STYLES,
   EXPORT_RESOLUTIONS,
+  MONTAGE_TARGET_MAX_SECONDS,
+  MONTAGE_TARGET_MIN_SECONDS,
+  MONTAGE_TARGET_PRESETS,
   NARRATIVE_ROLE_LABELS,
   type Clip,
   type ExportResolution,
@@ -46,13 +49,21 @@ import {
   SourceLanguageHelper,
   TranslationTarget
 } from '@shared/episode-parser';
-import { candidateDuration, clipLength, projectDuration } from '@shared/montage-engine';
+import {
+  candidateDuration,
+  clipLength,
+  parseCustomTargetSeconds,
+  projectDuration
+} from '@shared/montage-engine';
 import {
   getCheckedSourceIDs,
   getCurrentProject,
+  requestConfirm,
   runStudioAction,
   useStudioStore
 } from '../store/useStudioStore';
+import { useVirtualList } from '../hooks/useVirtualWindow';
+import { useClampedMenuPosition } from '../hooks/useClampedMenuPosition';
 import {
   HorizontalSplitHandle,
   StageEdgeHandle,
@@ -147,6 +158,7 @@ export const MontageWorkbench: React.FC = () => {
   const [rightW, setRightW] = useState(() => loadSplitNum('montageRightWidth', 350));
   const [leftUpperH, setLeftUpperH] = useState(() => loadSplitNum('montageLeftUpperHeight', 265));
   const [rightUpperH, setRightUpperH] = useState(() => loadSplitNum('montageRightUpperHeight', 330));
+  const [exportBusy, setExportBusy] = useState(false);
 
   const dragAnchorRef = useRef({ left: 280, right: 350, leftUpper: 265, rightUpper: 330 });
   const latestSplitRef = useRef({ left: leftW, right: rightW, leftUpper: leftUpperH, rightUpper: rightUpperH });
@@ -334,9 +346,7 @@ export const MontageWorkbench: React.FC = () => {
   const [customLangDraft, setCustomLangDraft] = useState('');
   const [highlightAllEpisodes, setHighlightAllEpisodes] = useState(false);
 
-  // Center Theater inline I/O mark bar ([ / ] / Enter / Esc)
-  const [markIn, setMarkIn] = useState<number | null>(null);
-  const [markOut, setMarkOut] = useState<number | null>(null);
+  // Center Theater seek state
   const [seekToken, setSeekToken] = useState(0);
   const [seekTarget, setSeekTarget] = useState(0);
 
@@ -349,6 +359,10 @@ export const MontageWorkbench: React.FC = () => {
   const [dragPreviewClips, setDragPreviewClips] = useState<Clip[] | null>(null);
   const didDropClipRef = useRef(false);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; source: Source } | null>(null);
+  const clampedContextMenu = useClampedMenuPosition(contextMenu, {
+    estWidth: 204,
+    estHeight: 220
+  });
   const [pendingRemoveSourceIDs, setPendingRemoveSourceIDs] = useState<string[] | null>(null);
   const [, setClipThumbRevision] = useState(0);
   const [clipThumbResetTick, setClipThumbResetTick] = useState(0);
@@ -366,12 +380,6 @@ export const MontageWorkbench: React.FC = () => {
     setCheckedDialogues({});
     setCustomLangOpen(false);
   }, [project?.id]);
-
-  // Reset source-bound marks when switching focus episode
-  useEffect(() => {
-    setMarkIn(null);
-    setMarkOut(null);
-  }, [focusSource?.id]);
 
   // Reset single-episode dialogue checkboxes when switching episode in single-episode mode
   useEffect(() => {
@@ -445,7 +453,7 @@ export const MontageWorkbench: React.FC = () => {
     return () => window.clearTimeout(timer);
   }, [aiDirectDoneNotice]);
 
-  // Keyboard shortcuts for Center Theater: Space, [, ], Enter, Esc
+  // Keyboard shortcuts for Center Theater: Space, Esc
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (pendingRemoveSourceIDs) {
@@ -482,58 +490,18 @@ export const MontageWorkbench: React.FC = () => {
         return;
       }
 
-      const sourcePlayhead =
-        st.montagePlayback.mode === 'pick'
-          ? st.montagePlayback.from + st.montagePlayback.playhead
-          : st.montagePlayback.playhead;
-
       if (e.code === 'Space') {
+        if (e.repeat) return;
         e.preventDefault();
         setMontagePlaying(!st.montagePlayback.isPlaying);
-      } else if (e.key === '[' && st.montagePlayback.mode !== 'timeline') {
-        e.preventDefault();
-        setMarkIn(Number(sourcePlayhead.toFixed(2)));
-      } else if (e.key === ']' && st.montagePlayback.mode !== 'timeline') {
-        e.preventDefault();
-        setMarkOut(Number(sourcePlayhead.toFixed(2)));
-      } else if (
-        e.code === 'Enter' &&
-        st.montagePlayback.mode !== 'timeline' &&
-        markIn != null &&
-        markOut != null &&
-        focusSource
-      ) {
-        e.preventDefault();
-        const a = Math.min(markIn, markOut);
-        const b = Math.max(markIn, markOut);
-        if (b - a >= 0.4) {
-          const clip: Clip = {
-            id: crypto.randomUUID().toUpperCase(),
-            source: focusSource.id,
-            audio: focusSource.audio ?? null,
-            pick: {
-              start: a,
-              end: b,
-              kind: '手动标记',
-              reason: '快捷键入出点截取',
-              score: 88,
-              role: 'climax'
-            }
-          };
-          void runStudioAction(() => window.dramacut.appendClipsToTimeline([clip], '快捷键截取入时间线'));
-          setMarkIn(null);
-          setMarkOut(null);
-        }
       } else if (e.code === 'Escape') {
-        setMarkIn(null);
-        setMarkOut(null);
         setContextMenu(null);
         setVersionsOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [focusSource, markIn, markOut, pendingRemoveSourceIDs, setMontagePlaying]);
+  }, [pendingRemoveSourceIDs, setMontagePlaying]);
 
   useEffect(() => {
     if (!contextMenu) return;
@@ -671,6 +639,73 @@ export const MontageWorkbench: React.FC = () => {
     [playerSegments]
   );
 
+  // Memoize large highlight & dialogue lists so 60 FPS playback never iterates 20k dialogues/frame (BUG-049)
+  const displayedHighlights = useMemo(() => {
+    const out: Array<{ source: Source; clip: Clip; index: number }> = [];
+    if (!project) return out;
+    const highlightSources = highlightAllEpisodes
+      ? project.sources
+      : focusSource
+        ? [focusSource]
+        : [];
+    for (const s of highlightSources) {
+      (s.highlights ?? []).forEach((c, idx) => {
+        out.push({ source: s, clip: c, index: idx });
+      });
+    }
+    return out;
+  }, [project, highlightAllEpisodes, focusSource]);
+
+  const filteredDialogues = useMemo(() => {
+    const out: Array<{ source: Source; seg: Source['segments'][number]; idx: number; key: string }> = [];
+    if (!project) return out;
+    const dialogueSources = dialogueAllEpisodes
+      ? [...project.sources].sort((a, b) => a.episode - b.episode)
+      : focusSource
+        ? [focusSource]
+        : [];
+    const dialogueQueryLower = dialogueSearch.trim().toLowerCase();
+    for (const src of dialogueSources) {
+      for (let idx = 0; idx < src.segments.length; idx++) {
+        const seg = src.segments[idx];
+        if (dialogueQueryLower) {
+          const trans = (seg.translations[project.translationTarget] ?? '').toLowerCase();
+          if (
+            !seg.text.toLowerCase().includes(dialogueQueryLower) &&
+            !trans.includes(dialogueQueryLower)
+          ) {
+            continue;
+          }
+        }
+        out.push({ source: src, seg, idx, key: `${src.id}:${idx}` });
+      }
+    }
+    return out;
+  }, [project, dialogueAllEpisodes, focusSource, dialogueSearch]);
+
+  const selectedDialogueEntries = useMemo(() => {
+    if (!project) return [];
+    const byId = new Map(project.sources.map((s) => [s.id, s]));
+    const out: Array<{ source: Source; idx: number }> = [];
+    for (const [k, checked] of Object.entries(checkedDialogues)) {
+      if (!checked) continue;
+      const sep = k.lastIndexOf(':');
+      if (sep <= 0) continue;
+      const sid = k.slice(0, sep);
+      const idx = Number(k.slice(sep + 1));
+      const src = byId.get(sid);
+      if (!src || !Number.isInteger(idx) || idx < 0 || idx >= src.segments.length) continue;
+      out.push({ source: src, idx });
+    }
+    return out;
+  }, [project, checkedDialogues]);
+
+  const dialogueVirtual = useVirtualList({
+    itemCount: filteredDialogues.length,
+    estimateItemHeight: 62,
+    overscan: 8
+  });
+
   if (!project || !snapshot) return null;
 
   const checkedIDs = getCheckedSourceIDs(project, checkedSourceMap);
@@ -689,8 +724,6 @@ export const MontageWorkbench: React.FC = () => {
     if (ids.length === 0) return;
     const idSet = new Set(ids);
     if (focusSource && idSet.has(focusSource.id)) {
-      setMarkIn(null);
-      setMarkOut(null);
       setCheckedDialogues({});
     }
     const next = await runStudioAction(() => window.dramacut.removeSources(ids));
@@ -722,56 +755,6 @@ export const MontageWorkbench: React.FC = () => {
     }
   };
 
-  // Highlights list (either focusSource or all checked/sources)
-  const displayedHighlights: Array<{ source: Source; clip: Clip; index: number }> = [];
-  const highlightSources = highlightAllEpisodes
-    ? project.sources
-    : focusSource
-      ? [focusSource]
-      : [];
-  for (const s of highlightSources) {
-    (s.highlights ?? []).forEach((c, idx) => {
-      displayedHighlights.push({ source: s, clip: c, index: idx });
-    });
-  }
-
-  // Filtered dialogues (supports both current episode and cross-episode full-drama search)
-  const dialogueSources = dialogueAllEpisodes
-    ? [...project.sources].sort((a, b) => a.episode - b.episode)
-    : focusSource
-      ? [focusSource]
-      : [];
-  const filteredDialogues: Array<{ source: Source; seg: Source['segments'][number]; idx: number; key: string }> = [];
-  const dialogueQueryLower = dialogueSearch.trim().toLowerCase();
-  for (const src of dialogueSources) {
-    for (let idx = 0; idx < src.segments.length; idx++) {
-      const seg = src.segments[idx];
-      if (dialogueQueryLower) {
-        const trans = (seg.translations[project.translationTarget] ?? '').toLowerCase();
-        if (
-          !seg.text.toLowerCase().includes(dialogueQueryLower) &&
-          !trans.includes(dialogueQueryLower)
-        ) {
-          continue;
-        }
-      }
-      filteredDialogues.push({ source: src, seg, idx, key: `${src.id}:${idx}` });
-    }
-  }
-
-  const selectedDialogueEntries = Object.entries(checkedDialogues)
-    .filter(([, checked]) => checked)
-    .map(([k]) => {
-      const sep = k.lastIndexOf(':');
-      if (sep <= 0) return null;
-      const sid = k.slice(0, sep);
-      const idx = Number(k.slice(sep + 1));
-      const src = project.sources.find((s) => s.id === sid);
-      if (!src || !Number.isInteger(idx) || idx < 0 || idx >= src.segments.length) return null;
-      return { source: src, idx };
-    })
-    .filter((x): x is { source: Source; idx: number } => Boolean(x));
-
   const handleAppendSelectedDialogues = async () => {
     if (selectedDialogueEntries.length === 0) return;
     const bySource = new Map<string, { source: Source; indices: number[] }>();
@@ -799,13 +782,17 @@ export const MontageWorkbench: React.FC = () => {
           runs.push([idx]);
         }
       }
-      const maxDur = Math.max(0.5, Number(source.duration) || 0);
+      const maxDur = Math.max(0.05, Number(source.duration) || 0);
+      const minRun = Math.min(0.1, maxDur);
       for (const run of runs) {
         const first = source.segments[run[0]];
         const last = source.segments[run[run.length - 1]];
-        const clampedStart = Math.max(0, Math.min(maxDur - 0.1, Number(first.start) || 0));
-        const clampedEnd = Math.min(maxDur, Math.max(clampedStart + 0.5, Number(last.end) || clampedStart + 0.5));
-        const finalStart = Math.max(0, Math.min(clampedStart, clampedEnd - 0.1));
+        const clampedStart = Math.max(0, Math.min(maxDur - minRun, Number(first.start) || 0));
+        const clampedEnd = Math.min(
+          maxDur,
+          Math.max(clampedStart + Math.min(0.5, maxDur), Number(last.end) || clampedStart + 0.5)
+        );
+        const finalStart = Math.max(0, Math.min(clampedStart, clampedEnd - minRun));
         const mergedText = run
           .map((i) => source.segments[i].text)
           .join(' ')
@@ -829,29 +816,6 @@ export const MontageWorkbench: React.FC = () => {
       window.dramacut.appendClipsToTimeline(clipsToAppend, '台词选段加入时间线')
     );
     setCheckedDialogues({});
-  };
-
-  const handleAppendInlineMark = async () => {
-    if (!focusSource || markIn == null || markOut == null) return;
-    const a = Math.min(markIn, markOut);
-    const b = Math.max(markIn, markOut);
-    if (b - a < 0.4) return;
-    const clip: Clip = {
-      id: crypto.randomUUID().toUpperCase(),
-      source: focusSource.id,
-      audio: focusSource.audio ?? null,
-      pick: {
-        start: Number(a.toFixed(2)),
-        end: Number(b.toFixed(2)),
-        kind: '手动标记',
-        reason: '监视器入出点截取',
-        score: 88,
-        role: 'climax'
-      }
-    };
-    await runStudioAction(() => window.dramacut.appendClipsToTimeline([clip], '加入截取区间'));
-    setMarkIn(null);
-    setMarkOut(null);
   };
 
   const handleDragStartClip = (idx: number) => {
@@ -886,7 +850,10 @@ export const MontageWorkbench: React.FC = () => {
       JSON.stringify(finalClips) !== JSON.stringify(initialClips)
     ) {
       void runStudioAction(() =>
-        window.dramacut.setTimelineClips(finalClips, '已调整片段顺序（可用 ⌘Z 撤销）。')
+        window.dramacut.setTimelineClips(
+          finalClips,
+          `已调整片段顺序（可用 ${modShortcutLabel(snapshot.platform)}Z 撤销）。`
+        )
       );
     }
   };
@@ -1354,7 +1321,7 @@ export const MontageWorkbench: React.FC = () => {
                       const curTarget =
                         project.translationTarget && project.translationTarget !== '__custom__'
                           ? project.translationTarget
-                          : 'en';
+                          : 'zh';
                       if (!presetCodes.has(curTarget)) cachedExtraCodes.add(curTarget);
                       const isPresetTarget = presetCodes.has(curTarget);
                       return (
@@ -1486,7 +1453,10 @@ export const MontageWorkbench: React.FC = () => {
                 )}
               </div>
 
-              <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 6, display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <div
+                ref={dialogueVirtual.containerRef}
+                style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 6, display: 'flex', flexDirection: 'column', gap: 4 }}
+              >
                 {filteredDialogues.length === 0 ? (
                   <div style={{ padding: '20px 10px', textAlign: 'center', color: 'var(--text-tertiary)', fontSize: 11.5 }}>
                     {dialogueSearch.trim()
@@ -1494,7 +1464,13 @@ export const MontageWorkbench: React.FC = () => {
                       : '当前暂无已转写台词，请先运行分析'}
                   </div>
                 ) : (
-                  filteredDialogues.map(({ source, seg, key }) => {
+                  <>
+                    {dialogueVirtual.topSpacerPx > 0 && (
+                      <div style={{ height: dialogueVirtual.topSpacerPx, flexShrink: 0 }} />
+                    )}
+                    {filteredDialogues
+                      .slice(dialogueVirtual.startIndex, dialogueVirtual.endIndex)
+                      .map(({ source, seg, key }) => {
                     const checked = Boolean(checkedDialogues[key]);
                     const trans = project.showTranslation ? seg.translations[project.translationTarget] : '';
                     return (
@@ -1557,7 +1533,11 @@ export const MontageWorkbench: React.FC = () => {
                         </div>
                       </div>
                     );
-                  })
+                  })}
+                    {dialogueVirtual.bottomSpacerPx > 0 && (
+                      <div style={{ height: dialogueVirtual.bottomSpacerPx, flexShrink: 0 }} />
+                    )}
+                  </>
                 )}
               </div>
 
@@ -1610,8 +1590,8 @@ export const MontageWorkbench: React.FC = () => {
           overflow: 'hidden'
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', rowGap: 4, columnGap: 6 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: '1 1 130px' }}>
             <span className="dc-badge" style={{ background: 'var(--card)', color: 'var(--accent)', flexShrink: 0 }}>
               {montagePlayback.mode === 'timeline'
                 ? `时间线连播 (${montagePlayback.clipIndex + 1}/${Math.max(1, project.clips.length)})`
@@ -1629,7 +1609,7 @@ export const MontageWorkbench: React.FC = () => {
             </span>
           </div>
 
-          <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+          <div style={{ display: 'flex', gap: 4, flexShrink: 0, flexWrap: 'wrap' }}>
             <button
               className="dc-btn dc-btn-xs"
               title={isTightVideoFit ? '恢复默认分栏比例' : '收窄播放区至紧贴视频宽度，消除两侧黑边'}
@@ -1656,8 +1636,8 @@ export const MontageWorkbench: React.FC = () => {
                     : montagePlayback.mode === 'timeline'
                       ? 0
                       : montagePlayback.playhead;
-                const a = markIn ?? Math.max(0, currentSrcTime - 2);
-                const b = markOut ?? Math.min(focusSource.duration, a + 6);
+                const a = Math.max(0, currentSrcTime - 2);
+                const b = Math.min(focusSource.duration, a + 6);
                 setTrimTarget({
                   kind: 'appendFromSource',
                   sourceID: focusSource.id,
@@ -1739,7 +1719,7 @@ export const MontageWorkbench: React.FC = () => {
           </div>
         </div>
 
-        {/* Transport & Mark In/Out Bar */}
+        {/* Transport Bar */}
         <div
           style={{
             padding: '8px 10px',
@@ -1780,56 +1760,6 @@ export const MontageWorkbench: React.FC = () => {
               }}
             />
           </div>
-
-          {focusSource && montagePlayback.mode !== 'timeline' && (
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 4, fontSize: 11 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
-                <button
-                  className="dc-btn dc-btn-xs"
-                  onClick={() => {
-                    const srcTime =
-                      montagePlayback.mode === 'pick'
-                        ? montagePlayback.from + montagePlayback.playhead
-                        : montagePlayback.playhead;
-                    setMarkIn(Number(srcTime.toFixed(2)));
-                  }}
-                >
-                  [ 设起点 {markIn != null ? clock(markIn) : ''}
-                </button>
-                <button
-                  className="dc-btn dc-btn-xs"
-                  onClick={() => {
-                    const srcTime =
-                      montagePlayback.mode === 'pick'
-                        ? montagePlayback.from + montagePlayback.playhead
-                        : montagePlayback.playhead;
-                    setMarkOut(Number(srcTime.toFixed(2)));
-                  }}
-                >
-                  ] 设终点 {markOut != null ? clock(markOut) : ''}
-                </button>
-                {(markIn != null || markOut != null) && (
-                  <button
-                    className="dc-btn dc-btn-xs"
-                    onClick={() => {
-                      setMarkIn(null);
-                      setMarkOut(null);
-                    }}
-                  >
-                    清空 (Esc)
-                  </button>
-                )}
-              </div>
-              {markIn != null && markOut != null && Math.abs(markOut - markIn) >= 0.4 && (
-                <button
-                  className="dc-btn dc-btn-primary dc-btn-xs"
-                  onClick={() => void handleAppendInlineMark()}
-                >
-                  Enter 加入时间线 ({Math.abs(markOut - markIn).toFixed(1)}s)
-                </button>
-              )}
-            </div>
-          )}
         </div>
       </div>
 
@@ -1911,10 +1841,11 @@ export const MontageWorkbench: React.FC = () => {
 
             {/* Target Duration + Scope + Cut Style */}
             <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
-              {[30, 45, 60, 90, 120].map((sec) => (
+              {MONTAGE_TARGET_PRESETS.map((sec) => (
                 <button
                   key={sec}
-                  className={`dc-btn dc-btn-xs ${Math.round(project.target) === sec ? 'dc-btn-primary' : ''}`}
+                  className={`dc-btn dc-btn-xs ${Math.abs(project.target - sec) < 0.05 ? 'dc-btn-primary' : ''}`}
+                  style={{ padding: '3px 6px' }}
                   onClick={() =>
                     void runStudioAction(() =>
                       window.dramacut.refreshLocalCandidates({
@@ -1930,21 +1861,36 @@ export const MontageWorkbench: React.FC = () => {
               ))}
               <input
                 className="dc-input mono"
-                style={{ width: 52, padding: '2px 5px', fontSize: 11 }}
-                placeholder={`${Math.round(project.target)}s`}
+                style={{ width: 48, padding: '2px 5px', fontSize: 11 }}
+                title={`自定义目标时长（${MONTAGE_TARGET_MIN_SECONDS}–${MONTAGE_TARGET_MAX_SECONDS} 秒，回车生效）`}
+                placeholder={`${Number.isInteger(project.target) ? project.target : Number(project.target.toFixed(1))}s`}
                 value={customTargetInput}
                 onChange={(e) => setCustomTargetInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    const v = Number(customTargetInput);
-                    if (Number.isFinite(v) && v >= 10 && v <= 600) {
+                onKeyDown={async (e) => {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                    const v = parseCustomTargetSeconds(customTargetInput);
+                    if (v == null) {
                       void runStudioAction(() =>
-                        window.dramacut.refreshLocalCandidates({
-                          checkedIDs,
-                          incrementSeed: false,
-                          newTarget: v
-                        })
+                        window.dramacut.setStatusMessage(
+                          `请输入 ${MONTAGE_TARGET_MIN_SECONDS}–${MONTAGE_TARGET_MAX_SECONDS} 秒之间的有效目标时长。`
+                        )
                       );
+                      return;
+                    }
+                    if (isProjectAnalyzing) {
+                      void runStudioAction(() =>
+                        window.dramacut.setStatusMessage('AI 分析运行中，待完成后再调整目标时长。')
+                      );
+                      return;
+                    }
+                    const snap = await runStudioAction(() =>
+                      window.dramacut.refreshLocalCandidates({
+                        checkedIDs,
+                        incrementSeed: false,
+                        newTarget: v
+                      })
+                    );
+                    if (snap && !snap.issue) {
                       setCustomTargetInput('');
                     }
                   }
@@ -2271,7 +2217,7 @@ export const MontageWorkbench: React.FC = () => {
                     overflowY: 'auto'
                   }}
                 >
-                  {project.versions.map((ver, i) => (
+                  {[...project.versions].reverse().map((ver, i) => (
                     <button
                       key={ver.id}
                       className="dc-context-item"
@@ -2371,7 +2317,14 @@ export const MontageWorkbench: React.FC = () => {
                         </span>
                         <span
                           className="dc-badge"
-                          style={{ background: roleColor(clip.pick.role, palette), color: '#fff', fontSize: 9.5 }}
+                          style={{
+                            background: roleColor(clip.pick.role, palette),
+                            color:
+                              palette.isDark && (clip.pick.role === 'resolution' || clip.pick.role === 'conflict')
+                                ? '#071316'
+                                : '#FFFFFF',
+                            fontSize: 9.5
+                          }}
                         >
                           {NARRATIVE_ROLE_LABELS[clip.pick.role]}
                         </span>
@@ -2435,16 +2388,26 @@ export const MontageWorkbench: React.FC = () => {
               <button
                 className="dc-btn dc-btn-primary"
                 style={{ flex: 1 }}
-                disabled={project.clips.length === 0}
-                onClick={() => void runStudioAction(() => window.dramacut.exportSingle())}
+                disabled={project.clips.length === 0 || exportBusy}
+                onClick={async () => {
+                  if (exportBusy) return;
+                  setExportBusy(true);
+                  try {
+                    await runStudioAction(() => window.dramacut.exportSingle());
+                  } finally {
+                    setExportBusy(false);
+                  }
+                }}
               >
                 <Download size={13} />
                 导出成品
               </button>
               <button
                 className="dc-btn"
-                disabled={project.clips.length === 0}
+                disabled={project.clips.length === 0 || exportBusy}
                 onClick={async () => {
+                  if (exportBusy) return;
+                  setExportBusy(true);
                   const activeCand = project.montageCandidates.find(
                     (c) => c.id === project.activeCandidateID
                   );
@@ -2469,6 +2432,8 @@ export const MontageWorkbench: React.FC = () => {
                     }
                   } catch {
                     // ignore dialog errors
+                  } finally {
+                    setExportBusy(false);
                   }
                 }}
               >
@@ -2503,11 +2468,17 @@ export const MontageWorkbench: React.FC = () => {
             </button>
             <button
               className="dc-btn"
-              disabled={project.clips.length === 0}
+              disabled={project.clips.length === 0 || exportBusy}
               title="保存混剪成片至 01_高光混剪 并送入特效台（同内容未改动时 0 秒复用）"
               onClick={async () => {
-                const snap = await runStudioAction(() => window.dramacut.sendMontageToEffects());
-                if (snap) setActiveModule('effects');
+                if (exportBusy) return;
+                setExportBusy(true);
+                try {
+                  const snap = await runStudioAction(() => window.dramacut.sendMontageToEffects());
+                  if (snap && !snap.issue && !snap.locked) setActiveModule('effects');
+                } finally {
+                  setExportBusy(false);
+                }
               }}
             >
               <Wand2 size={13} />
@@ -2602,10 +2573,12 @@ export const MontageWorkbench: React.FC = () => {
       {/* Source Context Menu */}
       {contextMenu && (
         <div
+          ref={clampedContextMenu.ref}
           className="dc-context-menu"
           style={{
-            left: Math.max(8, Math.min(contextMenu.x, window.innerWidth - 200)),
-            top: Math.max(8, Math.min(contextMenu.y, window.innerHeight - 210))
+            left: clampedContextMenu.left,
+            top: clampedContextMenu.top,
+            maxHeight: clampedContextMenu.maxHeight
           }}
           onMouseDown={(e) => e.stopPropagation()}
         >
@@ -2712,6 +2685,7 @@ const BatchExportModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
   );
   const [customParentDir, setCustomParentDir] = useState('');
   const [customBatchName, setCustomBatchName] = useState('');
+  const [submitting, setSubmitting] = useState(false);
 
   if (!project || !snapshot) return null;
   const chosenCands = project.montageCandidates.filter((c) => selectedIDs[c.id]);
@@ -2746,11 +2720,11 @@ const BatchExportModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
       : '';
 
   return (
-    <div className="dc-modal-backdrop" onClick={onClose}>
+    <div className="dc-modal-backdrop" onClick={() => { if (!submitting) onClose(); }}>
       <div className="dc-modal" onClick={(e) => e.stopPropagation()} style={{ width: 520, padding: 16, gap: 12 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <strong style={{ fontSize: 14 }}>批量导出候选成片</strong>
-          <button onClick={onClose}><X size={16} /></button>
+          <button disabled={submitting} onClick={onClose}><X size={16} /></button>
         </div>
 
         <div style={{ maxHeight: 220, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -2864,18 +2838,24 @@ const BatchExportModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
         </div>
 
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-          <button className="dc-btn" onClick={onClose}>取消</button>
+          <button className="dc-btn" disabled={submitting} onClick={onClose}>取消</button>
           <button
             className="dc-btn dc-btn-primary"
-            disabled={chosen.length === 0}
+            disabled={chosen.length === 0 || submitting}
             onClick={async () => {
-              const snap = await runStudioAction(() =>
-                window.dramacut.enqueueBatchExport(chosen, resolution, {
-                  customParentDir: customParentDir.trim() || null,
-                  batchName: customBatchName.trim() || null
-                })
-              );
-              if (snap) onClose();
+              if (submitting) return;
+              setSubmitting(true);
+              try {
+                const snap = await runStudioAction(() =>
+                  window.dramacut.enqueueBatchExport(chosen, resolution, {
+                    customParentDir: customParentDir.trim() || null,
+                    batchName: customBatchName.trim() || null
+                  })
+                );
+                if (snap && !snap.issue) onClose();
+              } finally {
+                setSubmitting(false);
+              }
             }}
           >
             加入导出队列 ({chosen.length})
@@ -2894,15 +2874,16 @@ const EditEpisodeModal: React.FC<{ sourceID: string; onClose: () => void }> = ({
   const [episode, setEpisode] = useState(String(source?.episode ?? 1));
   const [audio, setAudio] = useState<string>(source?.audio != null ? String(source.audio) : 'none');
   const [forcedLanguage, setForcedLanguage] = useState(source?.forcedLanguage ?? '');
+  const [submitting, setSubmitting] = useState(false);
 
   if (!source) return null;
 
   return (
-    <div className="dc-modal-backdrop" onClick={onClose}>
+    <div className="dc-modal-backdrop" onClick={() => { if (!submitting) onClose(); }}>
       <div className="dc-modal" onClick={(e) => e.stopPropagation()} style={{ width: 420, padding: 16, gap: 12 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <strong style={{ fontSize: 14 }}>编辑素材信息</strong>
-          <button onClick={onClose}><X size={16} /></button>
+          <button disabled={submitting} onClick={onClose}><X size={16} /></button>
         </div>
 
         <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }} className="truncate">
@@ -2914,6 +2895,7 @@ const EditEpisodeModal: React.FC<{ sourceID: string; onClose: () => void }> = ({
           <input
             type="number"
             min={1}
+            max={99999}
             className="dc-input"
             value={episode}
             onChange={(e) => setEpisode(e.target.value)}
@@ -2955,22 +2937,46 @@ const EditEpisodeModal: React.FC<{ sourceID: string; onClose: () => void }> = ({
         )}
 
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-          <button className="dc-btn" onClick={onClose}>取消</button>
+          <button className="dc-btn" disabled={submitting} onClick={onClose}>取消</button>
           <button
             className="dc-btn dc-btn-primary"
+            disabled={submitting}
             onClick={async () => {
-              const ep = Math.max(1, Number.parseInt(episode, 10) || 1);
-              const audioIdx = audio === 'none' ? null : Number.parseInt(audio, 10);
-              const changedAudioOrLang =
-                audioIdx !== (source.audio ?? null) || forcedLanguage !== source.forcedLanguage;
-              const snap = await runStudioAction(() =>
-                window.dramacut.updateSource(
-                  source.id,
-                  { episode: ep, audio: Number.isFinite(audioIdx as number) ? audioIdx : null, forcedLanguage },
-                  changedAudioOrLang
-                )
-              );
-              if (snap) onClose();
+              if (submitting) return;
+              const ep = Math.max(1, Math.min(99999, Number.parseInt(episode, 10) || 1));
+              const rawAudioIdx = audio === 'none' ? null : Number.parseInt(audio, 10);
+              const audioIdx =
+                rawAudioIdx !== null && Number.isFinite(rawAudioIdx) ? rawAudioIdx : null;
+              const changedAudio = audioIdx !== (source.audio ?? null);
+              const changedLang = forcedLanguage !== source.forcedLanguage;
+              const changedAudioOrLang = changedAudio || changedLang;
+              if (
+                changedAudioOrLang &&
+                (source.through > 0 || source.visualThrough > 0)
+              ) {
+                const ok = await requestConfirm({
+                  title: '确认修改音轨或识别语言',
+                  message: '修改音轨或识别语言将清空该集已完成的语音转录与高光结果（不可撤销），确认继续吗？',
+                  confirmLabel: '确认修改并清空',
+                  danger: true
+                });
+                if (!ok) return;
+              }
+              // Send diff-only patch so episode-only edits succeed during active AI analysis (BUG-031)
+              const patch: Partial<Pick<Source, 'episode' | 'audio' | 'forcedLanguage'>> = {
+                episode: ep
+              };
+              if (changedAudio) patch.audio = audioIdx;
+              if (changedLang) patch.forcedLanguage = forcedLanguage;
+              setSubmitting(true);
+              try {
+                const snap = await runStudioAction(() =>
+                  window.dramacut.updateSource(source.id, patch, changedAudioOrLang)
+                );
+                if (snap && !snap.issue) onClose();
+              } finally {
+                setSubmitting(false);
+              }
             }}
           >
             保存设置

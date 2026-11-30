@@ -18,6 +18,9 @@ function useImeDraft(
   const isFocusedRef = useRef(false);
   const committedQueueRef = useRef<string[]>([]);
   const lastCommittedRef = useRef<string>(value);
+  const lastCommitAtRef = useRef<number>(0);
+  const preComposeDraftRef = useRef<string>(value);
+  const pendingExternalValueRef = useRef<string | null>(null);
   const prevResetKeyRef = useRef(resetKey);
 
   draftRef.current = draft;
@@ -28,15 +31,20 @@ function useImeDraft(
       prevResetKeyRef.current = resetKey;
       isComposingRef.current = false;
       committedQueueRef.current = [];
+      pendingExternalValueRef.current = null;
       lastCommittedRef.current = value;
       draftRef.current = value;
       setDraft(value);
     }
   }, [resetKey, value]);
 
-  // Sync external state updates (Undo/Redo, Reset button, AI transcribe) without interrupting IME or fast typing
+  // Sync external state updates (Undo/Redo, Reset button, AI transcribe) without interrupting IME, fast typing (>24 chars), or blur races (BUG-022)
   useEffect(() => {
-    if (isComposingRef.current) return;
+    if (isComposingRef.current) {
+      // Remember external update arriving mid-composition so cancelling IME (Esc) applies it instead of staying stale
+      pendingExternalValueRef.current = value;
+      return;
+    }
     if (value === draftRef.current) {
       const idx = committedQueueRef.current.indexOf(value);
       if (idx >= 0) {
@@ -45,17 +53,22 @@ function useImeDraft(
         committedQueueRef.current = [];
       }
       lastCommittedRef.current = value;
+      pendingExternalValueRef.current = null;
       return;
     }
-    if (isFocusedRef.current) {
+    // Filter stale async IPC echoes BOTH while focused AND shortly after blur while queued commits are still in-flight!
+    const hasPendingQueue =
+      committedQueueRef.current.length > 0 &&
+      (isFocusedRef.current || Date.now() - lastCommitAtRef.current < 2500);
+    if (hasPendingQueue) {
       const echoIdx = committedQueueRef.current.indexOf(value);
       if (echoIdx >= 0) {
-        // Stale async IPC echo from an earlier keystroke while user kept typing: ignore it!
         committedQueueRef.current = committedQueueRef.current.slice(echoIdx + 1);
         return;
       }
     }
     committedQueueRef.current = [];
+    pendingExternalValueRef.current = null;
     lastCommittedRef.current = value;
     draftRef.current = value;
     setDraft(value);
@@ -64,8 +77,10 @@ function useImeDraft(
   const emitCommit = (nextVal: string) => {
     if (nextVal === lastCommittedRef.current && nextVal === value) return;
     lastCommittedRef.current = nextVal;
+    lastCommitAtRef.current = Date.now();
     committedQueueRef.current.push(nextVal);
-    if (committedQueueRef.current.length > 24) {
+    // High ceiling (512) prevents fast typing under IPC load from dropping early echoes and snapping back (BUG-022)
+    if (committedQueueRef.current.length > 512) {
       committedQueueRef.current.shift();
     }
     onCommit(nextVal);
@@ -81,15 +96,38 @@ function useImeDraft(
     const latest = draftRef.current;
     if (latest !== lastCommittedRef.current && latest !== value) {
       emitCommit(latest);
+    } else if (pendingExternalValueRef.current !== null && pendingExternalValueRef.current !== latest) {
+      const ext = pendingExternalValueRef.current;
+      pendingExternalValueRef.current = null;
+      lastCommittedRef.current = ext;
+      draftRef.current = ext;
+      setDraft(ext);
     }
   };
 
   const handleCompositionStart = () => {
     isComposingRef.current = true;
+    preComposeDraftRef.current = draftRef.current;
+    pendingExternalValueRef.current = null;
   };
 
   const handleCompositionEnd = (finalVal: string) => {
     isComposingRef.current = false;
+    // If user cancelled composition (e.g. Esc restored pre-compose text) and an external prop update arrived during composition, apply it now
+    if (
+      finalVal === preComposeDraftRef.current &&
+      pendingExternalValueRef.current !== null &&
+      pendingExternalValueRef.current !== finalVal
+    ) {
+      const ext = pendingExternalValueRef.current;
+      pendingExternalValueRef.current = null;
+      committedQueueRef.current = [];
+      lastCommittedRef.current = ext;
+      draftRef.current = ext;
+      setDraft(ext);
+      return;
+    }
+    pendingExternalValueRef.current = null;
     draftRef.current = finalVal;
     setDraft(finalVal);
     if (finalVal !== lastCommittedRef.current) {

@@ -9,7 +9,8 @@ import { clipThumbCache } from '../utils/clipThumbCache';
 // Shared Renderer Thumbnail & Metadata Cache (MediaLibrary + EffectsWorkbench)
 // ============================================================================
 
-const MAX_THUMB_CACHE = 2000;
+const MAX_THUMB_CACHE = 6000;
+const MAX_FAILED_THUMB_KEYS = 2000;
 const MAX_PROXY_CACHE = 500;
 const thumbCache = new Map<string, MediaAssetThumbMeta>();
 const thumbFailedKeys = new Set<string>();
@@ -20,13 +21,55 @@ const cacheResetListeners = new Set<() => void>();
 let cacheGeneration = 0;
 let notifyTimer: number | null = null;
 
+function markThumbFailedKey(key: string): void {
+  if (thumbFailedKeys.has(key)) return;
+  if (thumbFailedKeys.size >= MAX_FAILED_THUMB_KEYS) {
+    const oldest = thumbFailedKeys.values().next().value;
+    if (oldest !== undefined) thumbFailedKeys.delete(oldest);
+  }
+  thumbFailedKeys.add(key);
+}
+
 function setThumbCacheEntry(key: string, meta: MediaAssetThumbMeta): void {
-  if (thumbCache.size >= MAX_THUMB_CACHE && !thumbCache.has(key)) {
+  if (thumbCache.has(key)) {
+    thumbCache.delete(key);
+  } else if (thumbCache.size >= MAX_THUMB_CACHE) {
     const oldest = thumbCache.keys().next().value;
     if (oldest !== undefined) thumbCache.delete(oldest);
   }
   thumbFailedKeys.delete(key);
   thumbCache.set(key, meta);
+}
+
+// Single shared IntersectionObserver across all MediaCover cards (avoids mounting 5,000 observers - BUG-049)
+let sharedCoverObserver: IntersectionObserver | null = null;
+const sharedCoverCallbacks = new WeakMap<Element, () => void>();
+
+function observeCoverVisibility(el: Element, onVisible: () => void): () => void {
+  if (typeof IntersectionObserver === 'undefined') {
+    onVisible();
+    return () => {};
+  }
+  if (!sharedCoverObserver) {
+    sharedCoverObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const cb = sharedCoverCallbacks.get(entry.target);
+          sharedCoverObserver?.unobserve(entry.target);
+          sharedCoverCallbacks.delete(entry.target);
+          cb?.();
+        }
+      },
+      { rootMargin: '240px' }
+    );
+  }
+  sharedCoverCallbacks.set(el, onVisible);
+  sharedCoverObserver.observe(el);
+  return () => {
+    sharedCoverCallbacks.delete(el);
+    sharedCoverObserver?.unobserve(el);
+  };
 }
 
 function setProxyCacheEntry(key: string, proxyPath: string): void {
@@ -86,7 +129,7 @@ function notifyThumbCache(): void {
   notifyTimer = window.setTimeout(() => {
     notifyTimer = null;
     notifyThumbCacheImmediate();
-  }, 100);
+  }, 250);
 }
 
 export async function loadMediaThumbMeta(
@@ -109,12 +152,12 @@ export async function loadMediaThumbMeta(
         setThumbCacheEntry(key, meta);
         notifyThumbCache();
       } else {
-        thumbFailedKeys.add(key);
+        markThumbFailedKey(key);
       }
       return meta;
     })
     .catch(() => {
-      if (gen === cacheGeneration) thumbFailedKeys.add(key);
+      if (gen === cacheGeneration) markThumbFailedKey(key);
       return null;
     })
     .finally(() => {
@@ -125,7 +168,11 @@ export async function loadMediaThumbMeta(
   return await promise;
 }
 
-export async function preloadMediaThumbMetaBatch(files: LocalMediaFile[]): Promise<void> {
+export async function preloadMediaThumbMetaBatch(
+  files: LocalMediaFile[],
+  signal?: AbortSignal
+): Promise<void> {
+  if (signal?.aborted) return;
   const missing = files.filter((f) => {
     const k = mediaThumbCacheKey(f);
     return !thumbCache.has(k) && !thumbFailedKeys.has(k);
@@ -135,11 +182,11 @@ export async function preloadMediaThumbMetaBatch(files: LocalMediaFile[]): Promi
   const gen = cacheGeneration;
   const chunkSize = 18;
   for (let i = 0; i < missing.length; i += chunkSize) {
-    if (gen !== cacheGeneration) return;
+    if (gen !== cacheGeneration || signal?.aborted) return;
     const slice = missing.slice(i, i + chunkSize);
     try {
       const batch = await window.dramacut.getMediaAssetThumbMetaBatch(slice.map((f) => f.path));
-      if (gen !== cacheGeneration) return;
+      if (gen !== cacheGeneration || signal?.aborted) return;
       let updated = false;
       for (const file of slice) {
         const meta = batch[file.path];
@@ -272,10 +319,12 @@ function formatCompactDuration(sec: number): string {
 
 export interface MediaCoverProps {
   file: LocalMediaFile;
-  aspectRatio: '4 / 3' | '3 / 4' | '16 / 10';
+  aspectRatio: '4 / 3' | '3 / 4' | '16 / 10' | '9 / 14' | '9 / 16';
   fit: 'contain' | 'cover';
   enableHoverPlay?: boolean;
   compact?: boolean;
+  showDurationBadge?: boolean;
+  hideFallbackLabel?: boolean;
   statusBadge?: { label: string; tone: 'success' | 'warning' } | null;
   topLeftSlot?: React.ReactNode;
   topRightSlot?: React.ReactNode;
@@ -288,6 +337,8 @@ export const MediaCover: React.FC<MediaCoverProps> = ({
   fit,
   enableHoverPlay = true,
   compact = false,
+  showDurationBadge = true,
+  hideFallbackLabel = false,
   statusBadge = null,
   topLeftSlot,
   topRightSlot,
@@ -310,25 +361,15 @@ export const MediaCover: React.FC<MediaCoverProps> = ({
   const [scrubTime, setScrubTime] = useState<number | null>(null);
   const [isAudioPlaying, setIsAudioPlaying] = useState(() => sharedAuditionPath === file.path);
 
-  // Lazy load thumbnail only when near viewport
+  // Lazy load thumbnail only when near viewport via single shared IntersectionObserver (BUG-049)
   useEffect(() => {
     if (inView) return;
     const el = containerRef.current;
-    if (!el || typeof IntersectionObserver === 'undefined') {
+    if (!el) {
       setInView(true);
       return;
     }
-    const obs = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((e) => e.isIntersecting)) {
-          setInView(true);
-          obs.disconnect();
-        }
-      },
-      { rootMargin: '240px' }
-    );
-    obs.observe(el);
-    return () => obs.disconnect();
+    return observeCoverVisibility(el, () => setInView(true));
   }, [inView]);
 
   // Sync audio audition indicator across cards and stop orphan playback on last unmount
@@ -575,10 +616,12 @@ export const MediaCover: React.FC<MediaCoverProps> = ({
                 color: 'var(--text-tertiary)'
               }}
             >
-              {file.kind === 'video' ? <Film size={compact ? 18 : 24} /> : <ImageIcon size={compact ? 18 : 24} />}
-              <span style={{ fontSize: 10 }}>
-                {inView && !metaFailed && !imgFailed ? '生成封面中…' : file.fileExtension.toUpperCase()}
-              </span>
+              {file.kind === 'video' ? <Film size={hideFallbackLabel ? 14 : compact ? 18 : 24} /> : <ImageIcon size={hideFallbackLabel ? 14 : compact ? 18 : 24} />}
+              {!hideFallbackLabel && (
+                <span style={{ fontSize: 10 }}>
+                  {inView && !metaFailed && !imgFailed ? '生成封面中…' : file.fileExtension.toUpperCase()}
+                </span>
+              )}
             </div>
           )}
 
@@ -661,7 +704,7 @@ export const MediaCover: React.FC<MediaCoverProps> = ({
       </div>
 
       {/* BOTTOM-RIGHT DURATION / RESOLUTION BADGE */}
-      {durationLabel && (
+      {showDurationBadge && durationLabel && (
         <div
           className="mono"
           style={{

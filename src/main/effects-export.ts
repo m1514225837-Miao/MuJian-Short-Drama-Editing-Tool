@@ -1,6 +1,5 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import type {
   EffectsSFXSlot,
@@ -14,7 +13,7 @@ import {
 } from '../shared/effects-audio-synth';
 import { StitchFilenameHelper } from '../shared/stitch-combiner';
 import { pathBasename } from '../shared/theme';
-import { computeFastHash } from './disk-and-secrets';
+import { computeFastHash, renameFileWithRetrySync } from './disk-and-secrets';
 import {
   getPreferredHardwareVideoArgs,
   inspectEffectOverlay,
@@ -23,6 +22,18 @@ import {
   softwareVideoArgs
 } from './media-engine';
 import { getStorageRoot } from './paths';
+import { isNVENCConcurrencyError } from './render-pool';
+import {
+  getSecureOsTempFallbackDir,
+  isSensitiveAppMetadataFile,
+  isSymlinkPath,
+  isUncPath,
+  validateAudioMagicBytes,
+  validateImageMagicBytes
+} from './security-utils';
+
+const ALLOWED_CUSTOM_ICON_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp']);
+const ALLOWED_CUSTOM_SFX_EXTS = new Set(['mp3', 'wav', 'm4a', 'aac', 'flac', 'ogg']);
 
 // ============================================================================
 // Directory Helpers
@@ -34,9 +45,7 @@ function writableDir(preferred: string, fallbackName: string): string {
     fs.accessSync(preferred, fs.constants.W_OK);
     return preferred;
   } catch {
-    const fb = path.join(os.tmpdir(), fallbackName);
-    fs.mkdirSync(fb, { recursive: true });
-    return fb;
+    return getSecureOsTempFallbackDir(fallbackName);
   }
 }
 
@@ -71,7 +80,7 @@ export function ensureBuiltinSFXFile(
     const tmp = `${filePath}.${crypto.randomUUID()}.tmp`;
     try {
       fs.writeFileSync(tmp, wav);
-      fs.renameSync(tmp, filePath);
+      renameFileWithRetrySync(tmp, filePath);
     } catch (err) {
       try {
         if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
@@ -101,17 +110,45 @@ export function copyCustomAssetToCache(
   subdirectory: 'Icons' | 'SFX',
   storageRoot = getStorageRoot()
 ): string {
+  const raw = String(sourcePath ?? '').trim();
+  if (!raw || raw.includes('\0') || isUncPath(raw) || isSymlinkPath(raw)) {
+    throw new Error('自定义资源路径无效或不受安全策略允许。');
+  }
+  const realSrc = fs.realpathSync(path.resolve(raw));
+  if (isSensitiveAppMetadataFile(realSrc)) {
+    throw new Error('出于安全限制，不允许读取应用内部数据文件。');
+  }
+  const ext = path.extname(realSrc).slice(1).toLowerCase();
+  const allowedExts =
+    subdirectory === 'Icons' ? ALLOWED_CUSTOM_ICON_EXTS : ALLOWED_CUSTOM_SFX_EXTS;
+  if (!ext || !allowedExts.has(ext)) {
+    throw new Error(
+      subdirectory === 'Icons'
+        ? '自定义图标仅支持 PNG / JPG / WebP / GIF / BMP 格式。'
+        : '自定义音效仅支持 MP3 / WAV / M4A / AAC / FLAC / OGG 格式。'
+    );
+  }
+  if (subdirectory === 'Icons') {
+    const magic = validateImageMagicBytes(realSrc);
+    if (!magic.valid) {
+      throw new Error(`自定义图标文件校验失败：${magic.reason}`);
+    }
+  } else {
+    const magic = validateAudioMagicBytes(realSrc);
+    if (!magic.valid) {
+      throw new Error(`自定义音效文件校验失败：${magic.reason}`);
+    }
+  }
   const rootAssets = writableDir(getEffectsAssetsFolder(storageRoot), 'DramaCutEffectsAssets');
   const dir = path.join(rootAssets, subdirectory);
   fs.mkdirSync(dir, { recursive: true });
-  const ext = path.extname(sourcePath).slice(1).toLowerCase() || 'dat';
   const stem = StitchFilenameHelper.sanitize(
-    path.basename(sourcePath, path.extname(sourcePath)),
+    path.basename(realSrc, path.extname(realSrc)),
     24,
     'asset'
   );
   const dest = path.join(dir, `${stem}-${crypto.randomUUID().slice(0, 8)}.${ext}`);
-  fs.copyFileSync(sourcePath, dest);
+  fs.copyFileSync(realSrc, dest);
   return dest;
 }
 
@@ -185,6 +222,36 @@ export async function detectActiveSoundSpans(
 // ============================================================================
 
 const inFlightProxyTasks = new Map<string, Promise<string>>();
+const MAX_CONCURRENT_PROXY_TRANSCODES = 2;
+let activeProxyTranscodes = 0;
+const proxyWaitQueue: Array<() => void> = [];
+
+async function withProxyTranscodeSlot<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
+  if (activeProxyTranscodes >= MAX_CONCURRENT_PROXY_TRANSCODES) {
+    await new Promise<void>((resolve, reject) => {
+      const onAcquire = () => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      };
+      const onAbort = () => {
+        const idx = proxyWaitQueue.indexOf(onAcquire);
+        if (idx >= 0) proxyWaitQueue.splice(idx, 1);
+        reject(new DOMException('已取消', 'AbortError'));
+      };
+      proxyWaitQueue.push(onAcquire);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+  activeProxyTranscodes += 1;
+  try {
+    return await fn();
+  } finally {
+    activeProxyTranscodes = Math.max(0, activeProxyTranscodes - 1);
+    const next = proxyWaitQueue.shift();
+    if (next) next();
+  }
+}
 
 export async function resolvePlayableOverlayProxy(
   sourcePath: string,
@@ -216,13 +283,26 @@ export async function resolvePlayableOverlayProxy(
   const proxyExt = hasAlpha ? 'webm' : 'mp4';
   const proxyPath = path.join(dir, `proxy_${hash}_v1.${proxyExt}`);
   if (fs.existsSync(proxyPath)) {
+    // Touch mtime on hit (throttled) so TTL/LRU pruning reflects real recency (BUG-055)
+    try {
+      const st = fs.statSync(proxyPath);
+      if (Date.now() - st.mtimeMs > 12 * 3600 * 1000) {
+        const now = new Date();
+        void fs.promises.utimes(proxyPath, now, now).catch(() => undefined);
+      }
+    } catch {
+      // ignore touch error
+    }
     return proxyPath;
   }
 
   const existing = inFlightProxyTasks.get(proxyPath);
   if (existing) return existing;
 
-  const task = (async () => {
+  const task = withProxyTranscodeSlot(async () => {
+    if (fs.existsSync(proxyPath)) {
+      return proxyPath;
+    }
     const tmpOut = path.join(dir, `.${crypto.randomUUID()}.tmp.${proxyExt}`);
     try {
       if (hasAlpha) {
@@ -230,9 +310,14 @@ export async function resolvePlayableOverlayProxy(
           info.audioTrackOrdinal != null
             ? ['-map', `0:a:${info.audioTrackOrdinal}`, '-c:a', 'libopus', '-b:a', '128k', '-ac', '2', '-ar', '48000']
             : ['-an'];
+        const alphaDecoderArgs =
+          codec === 'vp8' || codec === 'vp9'
+            ? ['-c:v', codec === 'vp8' ? 'libvpx' : 'libvpx-vp9']
+            : [];
         await runFFmpeg(
           [
             '-y',
+            ...alphaDecoderArgs,
             '-i',
             resolved,
             '-map',
@@ -289,21 +374,31 @@ export async function resolvePlayableOverlayProxy(
         } catch (err) {
           if ((err as Error)?.name === 'AbortError' || signal?.aborted) throw err;
           if (hwArgs) {
-            fs.rmSync(tmpOut, { force: true });
+            try {
+              fs.rmSync(tmpOut, { force: true });
+            } catch {
+              // ignore locked temp file
+            }
             await runMP4(false);
-            invalidateHardwareEncoderCache();
+            if (!isNVENCConcurrencyError(err)) {
+              invalidateHardwareEncoderCache();
+            }
           } else {
             throw err;
           }
         }
       }
-      fs.renameSync(tmpOut, proxyPath);
+      renameFileWithRetrySync(tmpOut, proxyPath);
       return proxyPath;
     } catch (err) {
-      fs.rmSync(tmpOut, { force: true });
+      try {
+        fs.rmSync(tmpOut, { force: true });
+      } catch {
+        // ignore cleanup error
+      }
       throw err;
     }
-  })();
+  }, signal);
 
   inFlightProxyTasks.set(proxyPath, task);
   try {

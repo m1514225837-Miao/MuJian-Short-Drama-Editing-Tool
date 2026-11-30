@@ -789,7 +789,8 @@ describe('Unified Media Library & Offline Asset Reconnection', () => {
     expect(renamedRelPath).toBe('新金币雨');
 
     const fakeVideo = path.join(tempWorkRoot, 'raw_ep01.mp4');
-    fs.writeFileSync(fakeVideo, Buffer.alloc(64 * 1024, 9));
+    const mp4Header = Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]);
+    fs.writeFileSync(fakeVideo, Buffer.concat([mp4Header, Buffer.alloc(64 * 1024 - mp4Header.length, 9)]));
     const expectedHash = computeFastHash(fakeVideo);
 
     const ing = ingestExternalPaths({

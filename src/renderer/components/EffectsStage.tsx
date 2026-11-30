@@ -13,6 +13,7 @@ import { toMediaURL } from '@shared/theme';
 import {
   EFFECTS_DRAG_MIME,
   type EffectsDragPayload,
+  computeLayerStageDragPosition,
   drawDynamicBannerOnCanvas,
   drawSubtitleCueOnCanvas,
   drawTextLayerOnCanvas,
@@ -25,6 +26,7 @@ import {
   measureTextLayerLayout,
   normalizeEffectsSubtitleConfig,
   normalizePlaybackRate,
+  resolveLayerContentPixelRect,
   resolveLayerFadeAlpha,
   resolveLayerPixelRect,
   resolveLayerTimeRange,
@@ -56,7 +58,6 @@ export interface EffectsStageProps {
   playbackSpeed?: number;
   compareOriginal: boolean;
   showSafeZone: boolean;
-  drawMaskMode: boolean;
   draggingEffect: EffectsDragPayload | null;
   seekSignal: number;
   onPlayheadUpdate: (t: number) => void;
@@ -66,7 +67,6 @@ export interface EffectsStageProps {
   onCommitLayerPatch: (layerID: string, patch: EffectsLayerOverride) => void;
   onUpdateSubtitleConfig?: (patch: Partial<EffectsSubtitleConfig>) => void;
   onUpdateSubtitleCue?: (cueID: string, patch: Partial<SubtitleCue>) => void;
-  onCreateMaskBox: (box: { x: number; y: number; width: number; height: number }) => void;
   onDropEffectOnStage: (payload: EffectsDragPayload, coords: { x: number; y: number }) => void;
 }
 
@@ -142,7 +142,6 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
   playbackSpeed = 1,
   compareOriginal,
   showSafeZone,
-  drawMaskMode,
   draggingEffect,
   seekSignal,
   onPlayheadUpdate,
@@ -152,7 +151,6 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
   onCommitLayerPatch,
   onUpdateSubtitleConfig,
   onUpdateSubtitleCue,
-  onCreateMaskBox,
   onDropEffectOnStage
 }) => {
   const stageBoxRef = useRef<HTMLDivElement>(null);
@@ -226,15 +224,16 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
     []
   );
 
-  // Close inline text edit when switching videos
+  // Close inline text edit & abort any active canvas drag when switching videos (BUG-043)
   useEffect(() => {
+    activeDragCleanupRef.current?.();
     setEditingTextLayerID(null);
   }, [baseItem?.id]);
 
-  // Close inline text edit if layer disappears or enters play/compare/mask mode
+  // Close inline text edit if layer disappears or enters play/compare mode
   useEffect(() => {
     if (!editingTextLayerID) return;
-    if (isPlaying || compareOriginal || drawMaskMode) {
+    if (isPlaying || compareOriginal) {
       setEditingTextLayerID(null);
       return;
     }
@@ -242,7 +241,7 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
     if (!stillExists) {
       setEditingTextLayerID(null);
     }
-  }, [editingTextLayerID, isPlaying, compareOriginal, drawMaskMode, layers]);
+  }, [editingTextLayerID, isPlaying, compareOriginal, layers]);
 
   useEffect(() => {
     if (editingTextLayerID) {
@@ -261,12 +260,16 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
     width: number;
     height: number;
     snappedCenterX: boolean;
+    snappedCenterY?: boolean;
+    snappedLeft?: boolean;
+    snappedRight?: boolean;
+    snappedTop?: boolean;
+    snappedBottom?: boolean;
   } | null>(null);
   const [liveCoverBox, setLiveCoverBox] = useState<
     (SubtitleCoverBox & { snappedCenterX: boolean }) | null
   >(null);
   const [liveSubY, setLiveSubY] = useState<number | null>(null);
-  const [drawBox, setDrawBox] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
   const [stageDropHover, setStageDropHover] = useState<{
     x: number;
     y: number;
@@ -331,15 +334,28 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
     }
   }, [baseItem?.id]);
 
-  // Resolve playable proxies for all media video layers
+  // Resolve playable proxies for visible media video layers (LRU-capped to 60 entries - BUG-052/BUG-057)
   const videoLayerSignature = visualLayersSorted
-    .filter((l) => l.kind === 'media' && l.mediaKind === 'video' && l.mediaPath)
+    .filter((l) => l.visible && l.kind === 'media' && l.mediaKind === 'video' && l.mediaPath)
     .map((l) => `${l.id}:${l.mediaPath}:${l.mediaHasAlpha ? '1' : '0'}`)
     .join('|');
 
   useEffect(() => {
+    const MAX_STAGE_PROXY_MAP = 60;
+    const putProxy = (prev: Record<string, string>, pathKey: string, url: string): Record<string, string> => {
+      if (prev[pathKey] === url) return prev;
+      const keys = Object.keys(prev);
+      const next: Record<string, string> = {};
+      const startIdx = keys.length >= MAX_STAGE_PROXY_MAP ? keys.length - MAX_STAGE_PROXY_MAP + 1 : 0;
+      for (let i = startIdx; i < keys.length; i += 1) {
+        const k = keys[i];
+        if (k !== pathKey) next[k] = prev[k];
+      }
+      next[pathKey] = url;
+      return next;
+    };
     const videoLayers = visualLayersSorted.filter(
-      (l) => l.kind === 'media' && l.mediaKind === 'video' && l.mediaPath
+      (l) => l.visible && l.kind === 'media' && l.mediaKind === 'video' && l.mediaPath
     );
     const deduped = new Map<string, boolean>();
     for (const l of videoLayers) {
@@ -356,12 +372,12 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
         .resolvePlayableOverlayProxy(p, hasAlpha)
         .then((resolved) => {
           if (mountedRef.current) {
-            setProxyMap((prev) => ({ ...prev, [p]: resolved }));
+            setProxyMap((prev) => putProxy(prev, p, resolved));
           }
         })
         .catch(() => {
           if (mountedRef.current) {
-            setProxyMap((prev) => ({ ...prev, [p]: toMediaURL(p) }));
+            setProxyMap((prev) => putProxy(prev, p, toMediaURL(p)));
           }
         })
         .finally(() => {
@@ -1046,15 +1062,22 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
                 ovV.pause();
               }
 
-              const rect = resolveLayerPixelRect(drawLayer, CANVAS_W, CANVAS_H);
-              const mw = Math.max(2, layer.mediaWidth || ovV.videoWidth || rect.width);
-              const mh = Math.max(2, layer.mediaHeight || ovV.videoHeight || rect.height);
-              const mRatio = mw / mh;
-              const rRatio = rect.width / Math.max(1, rect.height);
-              const drawW = mRatio > rRatio ? rect.width : rect.height * mRatio;
-              const drawH = mRatio > rRatio ? rect.width / mRatio : rect.height;
-              const dx = rect.x + (rect.width - drawW) / 2;
-              const dy = rect.y + (rect.height - drawH) / 2;
+              const videoSize =
+                layer.mediaWidth && layer.mediaHeight
+                  ? { width: layer.mediaWidth, height: layer.mediaHeight }
+                  : ovV.videoWidth > 0 && ovV.videoHeight > 0
+                    ? { width: ovV.videoWidth, height: ovV.videoHeight }
+                    : null;
+              const contentRect = resolveLayerContentPixelRect(
+                drawLayer,
+                CANVAS_W,
+                CANVAS_H,
+                videoSize
+              );
+              const drawW = contentRect.width;
+              const drawH = contentRect.height;
+              const dx = contentRect.x;
+              const dy = contentRect.y;
 
               ctx.save();
               ctx.globalAlpha = Math.max(0, Math.min(1, drawLayer.opacity ?? 1));
@@ -1150,16 +1173,19 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
             if (layer.kind === 'media' && layer.mediaKind === 'image' && layer.mediaPath) {
               const img = imageCacheRef.current.get(layer.mediaPath);
               if (img && img.complete && img.naturalWidth > 0) {
-                const rect = resolveLayerPixelRect(drawLayer, CANVAS_W, CANVAS_H);
-                const mRatio = img.naturalWidth / img.naturalHeight;
-                const rRatio = rect.width / Math.max(1, rect.height);
-                const drawW = mRatio > rRatio ? rect.width : rect.height * mRatio;
-                const drawH = mRatio > rRatio ? rect.width / mRatio : rect.height;
-                const dx = rect.x + (rect.width - drawW) / 2;
-                const dy = rect.y + (rect.height - drawH) / 2;
+                const contentRect = resolveLayerContentPixelRect(drawLayer, CANVAS_W, CANVAS_H, {
+                  width: img.naturalWidth,
+                  height: img.naturalHeight
+                });
                 ctx.save();
                 ctx.globalAlpha = Math.max(0, Math.min(1, drawLayer.opacity ?? 1));
-                ctx.drawImage(img, dx, dy, drawW, drawH);
+                ctx.drawImage(
+                  img,
+                  contentRect.x,
+                  contentRect.y,
+                  contentRect.width,
+                  contentRect.height
+                );
                 ctx.restore();
               }
               continue;
@@ -1334,6 +1360,21 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
 
   const resolveVisualLayerRect = useCallback(
     (l: EffectsLayer): { x: number; y: number; width: number; height: number } => {
+      if (l.kind === 'media') {
+        let overrideSize: { width: number; height: number } | null = null;
+        if (l.mediaKind === 'image' && l.mediaPath) {
+          const img = imageCacheRef.current.get(l.mediaPath);
+          if (img && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
+            overrideSize = { width: img.naturalWidth, height: img.naturalHeight };
+          }
+        } else if (l.mediaKind === 'video') {
+          const ovV = videoElementsRef.current.get(l.id);
+          if (!(l.mediaWidth && l.mediaHeight) && ovV && ovV.videoWidth > 0 && ovV.videoHeight > 0) {
+            overrideSize = { width: ovV.videoWidth, height: ovV.videoHeight };
+          }
+        }
+        return resolveLayerContentPixelRect(l, CANVAS_W, CANVAS_H, overrideSize);
+      }
       const baseRect = resolveLayerPixelRect(l, CANVAS_W, CANVAS_H);
       if (l.kind !== 'text') return baseRect;
       const ctx = canvasRef.current?.getContext('2d');
@@ -1390,7 +1431,7 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
   };
 
   const handleStageDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!baseItem || compareOriginal || drawMaskMode) return;
+    if (!baseItem || compareOriginal) return;
     const hit = hitTestVisualLayerAtClientPoint(e.clientX, e.clientY);
     if (!hit || hit.kind !== 'text' || hit.locked) return;
     e.preventDefault();
@@ -1406,56 +1447,6 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
     const stageEl = stageBoxRef.current;
     if (!stageEl || !baseItem || compareOriginal) return;
     const rect = stageEl.getBoundingClientRect();
-
-    if (drawMaskMode) {
-      e.preventDefault();
-      activeDragCleanupRef.current?.();
-      const startX = Math.max(0, Math.min(100, ((e.clientX - rect.left) / Math.max(1, rect.width)) * 100));
-      const startY = Math.max(0, Math.min(100, ((e.clientY - rect.top) / Math.max(1, rect.height)) * 100));
-      let endX = startX;
-      let endY = startY;
-
-      const onMove = (ev: MouseEvent) => {
-        endX = Math.max(0, Math.min(100, ((ev.clientX - rect.left) / Math.max(1, rect.width)) * 100));
-        endY = Math.max(0, Math.min(100, ((ev.clientY - rect.top) / Math.max(1, rect.height)) * 100));
-        setDrawBox({
-          left: Math.min(startX, endX),
-          top: Math.min(startY, endY),
-          width: Math.max(3, Math.abs(endX - startX)),
-          height: Math.max(2, Math.abs(endY - startY))
-        });
-      };
-
-      const cleanup = () => {
-        window.removeEventListener('mousemove', onMove);
-        window.removeEventListener('mouseup', onUp);
-        window.removeEventListener('blur', onUp);
-        if (activeDragCleanupRef.current === cleanup) activeDragCleanupRef.current = null;
-        setDrawBox(null);
-      };
-
-      const onUp = () => {
-        cleanup();
-        const w = Math.min(96, Math.max(12, Math.abs(endX - startX)));
-        const h = Math.min(80, Math.max(5, Math.abs(endY - startY)));
-        const rawCx = Math.min(startX, endX) + Math.abs(endX - startX) / 2;
-        const rawCy = Math.min(startY, endY) + Math.abs(endY - startY) / 2;
-        const cx = Math.max(Math.max(4, w / 2), Math.min(Math.min(96, 100 - w / 2), rawCx));
-        const cy = Math.max(Math.max(4, h / 2), Math.min(Math.min(96, 100 - h / 2), rawCy));
-        onCreateMaskBox({
-          x: Number(cx.toFixed(1)),
-          y: Number(cy.toFixed(1)),
-          width: Number(w.toFixed(1)),
-          height: Number(h.toFixed(1))
-        });
-      };
-
-      activeDragCleanupRef.current = cleanup;
-      window.addEventListener('mousemove', onMove);
-      window.addEventListener('mouseup', onUp);
-      window.addEventListener('blur', onUp);
-      return;
-    }
 
     const hit = hitTestVisualLayerAtClientPoint(e.clientX, e.clientY);
 
@@ -1480,21 +1471,26 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
     const origY = evalStart.y;
     const origW = evalStart.width;
     const origH = evalStart.height;
-    let latest = { x: origX, y: origY, width: origW, height: origH, snapped: false };
+    const startVisRect = resolveVisualLayerRect({ ...hit, ...evalStart });
+    const startVisWPct = (startVisRect.width / CANVAS_W) * 100;
+    const startVisHPct = (startVisRect.height / CANVAS_H) * 100;
+    let latest = { x: origX, y: origY, width: origW, height: origH };
 
     const onMove = (ev: MouseEvent) => {
       const dxPct = ((ev.clientX - startClientX) / Math.max(1, rect.width)) * 100;
       const dyPct = ((ev.clientY - startClientY) / Math.max(1, rect.height)) * 100;
-      let nx = Math.max(4, Math.min(96, origX + dxPct));
-      const ny = Math.max(4, Math.min(96, origY + dyPct));
-      const snapped = Math.abs(nx - 50) < 2.2;
-      if (snapped) nx = 50;
+      const snapped = computeLayerStageDragPosition({
+        rawX: origX + dxPct,
+        rawY: origY + dyPct,
+        visualWidthPct: startVisWPct,
+        visualHeightPct: startVisHPct,
+        disableSnap: ev.altKey
+      });
       latest = {
-        x: Number(nx.toFixed(1)),
-        y: Number(ny.toFixed(1)),
+        x: snapped.x,
+        y: snapped.y,
         width: origW,
-        height: origH,
-        snapped
+        height: origH
       };
       setLivePatch({
         layerID: hit!.id,
@@ -1502,7 +1498,12 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
         y: latest.y,
         width: latest.width,
         height: latest.height,
-        snappedCenterX: snapped
+        snappedCenterX: snapped.snappedCenterX,
+        snappedCenterY: snapped.snappedCenterY,
+        snappedLeft: snapped.snappedLeft,
+        snappedRight: snapped.snappedRight,
+        snappedTop: snapped.snappedTop,
+        snappedBottom: snapped.snappedBottom
       });
     };
 
@@ -1516,7 +1517,7 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
 
     const onUp = () => {
       cleanup();
-      if (Math.abs(latest.x - origX) > 0.2 || Math.abs(latest.y - origY) > 0.2) {
+      if (Math.abs(latest.x - origX) > 0.04 || Math.abs(latest.y - origY) > 0.04) {
         if (hasKfs) {
           const localT = Math.max(0, playhead - hitRng.start);
           const nextKfs = upsertLayerKeyframe(hit!.keyframes, {
@@ -1578,6 +1579,10 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
         };
     const origW = evalStart.width;
     const origH = evalStart.height;
+    const effScale = Math.max(0.1, Math.min(2.5, Number(evalStart.scale) || 1));
+    const startVisRect = resolveVisualLayerRect({ ...baseLayer, ...evalStart });
+    const visBaseW = Math.max(4, Math.min(100, (startVisRect.width / effScale / CANVAS_W) * 100));
+    const visBaseH = Math.max(2, Math.min(100, (startVisRect.height / effScale / CANVAS_H) * 100));
     let latestW = origW;
     let latestH = origH;
 
@@ -1586,8 +1591,19 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
       const dy = ((ev.clientY - startY) / Math.max(1, rect.height)) * 100;
       const sx = corner === 'ne' || corner === 'se' ? 1 : -1;
       const sy = corner === 'sw' || corner === 'se' ? 1 : -1;
-      latestW = Number(Math.max(8, Math.min(100, origW + dx * sx * 2)).toFixed(1));
-      latestH = Number(Math.max(4, Math.min(100, origH + dy * sy * 2)).toFixed(1));
+      if (baseLayer.kind === 'media') {
+        const relX = (dx * sx * 2) / Math.max(1, visBaseW);
+        const relY = (dy * sy * 2) / Math.max(1, visBaseH);
+        const rel = Math.abs(relX) >= Math.abs(relY) ? relX : relY;
+        const maxFactor = Math.min(100 / visBaseW, 100 / visBaseH);
+        const minFactor = Math.min(maxFactor, Math.max(4 / visBaseW, 2 / visBaseH));
+        const factor = Math.max(minFactor, Math.min(maxFactor, 1 + rel));
+        latestW = Number(Math.max(4, Math.min(100, visBaseW * factor)).toFixed(1));
+        latestH = Number(Math.max(2, Math.min(100, visBaseH * factor)).toFixed(1));
+      } else {
+        latestW = Number(Math.max(8, Math.min(100, origW + dx * sx * 2)).toFixed(1));
+        latestH = Number(Math.max(2, Math.min(100, origH + dy * sy * 2)).toFixed(1));
+      }
       setLivePatch({
         layerID: baseLayer.id,
         x: evalStart.x,
@@ -1656,7 +1672,7 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
       widthPct: (pxRect.width / CANVAS_W) * 100,
       heightPct: (pxRect.height / CANVAS_H) * 100
     };
-  }, [baseItem, selectedLayerID, compareOriginal, visualLayersSorted, playhead, livePatch, resolveVisualLayerRect, fontTick]);
+  }, [baseItem, selectedLayerID, compareOriginal, visualLayersSorted, playhead, livePatch, resolveVisualLayerRect, fontTick, mediaTick]);
 
   const activeSlotLabel = useMemo(() => {
     if (!baseItem?.slotSpans || baseItem.slotSpans.length === 0) return null;
@@ -1664,9 +1680,46 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
     return hit?.name ?? null;
   }, [baseItem, playhead]);
 
-  const videoLayersToMount = visualLayersSorted.filter(
-    (l) => l.kind === 'media' && l.mediaKind === 'video' && l.mediaPath && proxyMap[l.mediaPath]
-  );
+  // Windowed decoder mounting: never mount hidden layers or far-off layers, cap at 8 concurrent hardware decoders (BUG-052)
+  const decoderWindowBucket = Math.floor(playhead * 2) / 2;
+  const videoLayersToMount = useMemo(() => {
+    const WINDOW_BEFORE = 3.5;
+    const WINDOW_AFTER = 2.0;
+    const MAX_CONCURRENT_VIDEO_DECODERS = 8;
+    const candidates = visualLayersSorted.filter((l) => {
+      if (!l.visible) return false;
+      if (l.kind !== 'media' || l.mediaKind !== 'video' || !l.mediaPath || !proxyMap[l.mediaPath]) {
+        return false;
+      }
+      if (!baseItem) return true;
+      const rng = resolveLayerTimeRange(l, baseItem);
+      if (rng.outOfBounds) return false;
+      return decoderWindowBucket >= rng.start - WINDOW_BEFORE && decoderWindowBucket <= rng.end + WINDOW_AFTER;
+    });
+    if (candidates.length <= MAX_CONCURRENT_VIDEO_DECODERS) return candidates;
+    return candidates
+      .slice()
+      .sort((a, b) => {
+        if (!baseItem) return b.zIndex - a.zIndex;
+        const ra = resolveLayerTimeRange(a, baseItem);
+        const rb = resolveLayerTimeRange(b, baseItem);
+        const da =
+          decoderWindowBucket < ra.start
+            ? ra.start - decoderWindowBucket
+            : decoderWindowBucket > ra.end
+              ? decoderWindowBucket - ra.end
+              : 0;
+        const db =
+          decoderWindowBucket < rb.start
+            ? rb.start - decoderWindowBucket
+            : decoderWindowBucket > rb.end
+              ? decoderWindowBucket - rb.end
+              : 0;
+        if (da !== db) return da - db;
+        return b.zIndex - a.zIndex;
+      })
+      .slice(0, MAX_CONCURRENT_VIDEO_DECODERS);
+  }, [visualLayersSorted, proxyMap, baseItem, decoderWindowBucket]);
 
   const registerOverlayVideo = useCallback((layerID: string, el: HTMLVideoElement | null) => {
     if (el) {
@@ -1702,8 +1755,8 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
     const stageEl = stageBoxRef.current;
     if (!stageEl) return;
     const rect = stageEl.getBoundingClientRect();
-    let x = Math.max(4, Math.min(96, ((e.clientX - rect.left) / Math.max(1, rect.width)) * 100));
-    const y = Math.max(4, Math.min(96, ((e.clientY - rect.top) / Math.max(1, rect.height)) * 100));
+    let x = Math.max(0, Math.min(100, ((e.clientX - rect.left) / Math.max(1, rect.width)) * 100));
+    const y = Math.max(0, Math.min(100, ((e.clientY - rect.top) / Math.max(1, rect.height)) * 100));
     const snappedCenterX = Math.abs(x - 50) < 2.8;
     if (snappedCenterX) x = 50;
     setStageDropHover({
@@ -1728,8 +1781,8 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
     let y = 50;
     if (stageEl) {
       const rect = stageEl.getBoundingClientRect();
-      x = Math.max(4, Math.min(96, ((e.clientX - rect.left) / Math.max(1, rect.width)) * 100));
-      y = Math.max(4, Math.min(96, ((e.clientY - rect.top) / Math.max(1, rect.height)) * 100));
+      x = Math.max(0, Math.min(100, ((e.clientX - rect.left) / Math.max(1, rect.width)) * 100));
+      y = Math.max(0, Math.min(100, ((e.clientY - rect.top) / Math.max(1, rect.height)) * 100));
       if (Math.abs(x - 50) < 2.8) x = 50;
     }
     setStageDropHover(null);
@@ -1784,7 +1837,7 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
           : draggingEffect
             ? '1.5px dashed color-mix(in srgb, var(--accent) 55%, transparent)'
             : '1px solid var(--border)',
-        cursor: drawMaskMode ? 'crosshair' : 'default',
+        cursor: 'default',
         userSelect: 'none'
       }}
     >
@@ -1913,7 +1966,7 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
         >
           <div>从左侧「视频」导入 1 条或多条视频、从混剪台发送，或拖入本地 MP4</div>
           <div style={{ fontSize: 11, opacity: 0.75 }}>
-            支持单条/多条统一套用特效模板、拖拽定位、拉框打码与底部多轨轻剪辑
+            支持单条/多条统一套用特效模板、拖拽定位、隐私打码与底部多轨轻剪辑
           </div>
         </div>
       )}
@@ -2008,7 +2061,7 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
         </div>
       )}
 
-      {/* Center Snap Guide Line */}
+      {/* Center & Edge Snap Guide Lines */}
       {(livePatch?.snappedCenterX || liveCoverBox?.snappedCenterX) && (
         <div
           style={{
@@ -2023,10 +2076,80 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
           }}
         />
       )}
+      {livePatch?.snappedCenterY && (
+        <div
+          style={{
+            position: 'absolute',
+            top: '50%',
+            left: 0,
+            right: 0,
+            height: 1,
+            background: 'var(--accent)',
+            zIndex: 6,
+            pointerEvents: 'none'
+          }}
+        />
+      )}
+      {livePatch?.snappedTop && (
+        <div
+          style={{
+            position: 'absolute',
+            top: 0,
+            left: 0,
+            right: 0,
+            height: 2,
+            background: 'var(--accent)',
+            zIndex: 6,
+            pointerEvents: 'none'
+          }}
+        />
+      )}
+      {livePatch?.snappedBottom && (
+        <div
+          style={{
+            position: 'absolute',
+            bottom: 0,
+            left: 0,
+            right: 0,
+            height: 2,
+            background: 'var(--accent)',
+            zIndex: 6,
+            pointerEvents: 'none'
+          }}
+        />
+      )}
+      {livePatch?.snappedLeft && (
+        <div
+          style={{
+            position: 'absolute',
+            left: 0,
+            top: 0,
+            bottom: 0,
+            width: 2,
+            background: 'var(--accent)',
+            zIndex: 6,
+            pointerEvents: 'none'
+          }}
+        />
+      )}
+      {livePatch?.snappedRight && (
+        <div
+          style={{
+            position: 'absolute',
+            right: 0,
+            top: 0,
+            bottom: 0,
+            width: 2,
+            background: 'var(--accent)',
+            zIndex: 6,
+            pointerEvents: 'none'
+          }}
+        />
+      )}
 
       {/* Interactive Subtitle Original Cover Mask Box (Drag & 4-Corner Resize on Canvas!) */}
       {(() => {
-        if (compareOriginal || drawMaskMode || editingTextOverlay || !baseItem || !subtitleConfig?.enabled) {
+        if (compareOriginal || editingTextOverlay || !baseItem || !subtitleConfig?.enabled) {
           return null;
         }
         const activeCue = getActiveSubtitleCueAtTime(baseItem.subtitleCues, subtitleConfig, playhead);
@@ -2185,7 +2308,7 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
 
       {/* Draggable Subtitle Vertical Position Pill (when subtitle cue is active & selected) */}
       {(() => {
-        if (compareOriginal || drawMaskMode || editingTextOverlay || !baseItem || !subtitleConfig?.enabled) {
+        if (compareOriginal || editingTextOverlay || !baseItem || !subtitleConfig?.enabled) {
           return null;
         }
         const activeCue = getActiveSubtitleCueAtTime(baseItem.subtitleCues, subtitleConfig, playhead);
@@ -2274,7 +2397,7 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
       })()}
 
       {/* Selected Layer Interactive Selection Box & Corner Resize Handles */}
-      {selectedLayerOverlay && !drawMaskMode && !editingTextOverlay && (
+      {selectedLayerOverlay && !editingTextOverlay && (
         <div
           style={{
             position: 'absolute',
@@ -2282,6 +2405,7 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
             top: `${selectedLayerOverlay.topPct}%`,
             width: `${selectedLayerOverlay.widthPct}%`,
             height: `${selectedLayerOverlay.heightPct}%`,
+            boxSizing: 'border-box',
             border: '1.5px solid var(--accent)',
             borderRadius: 4,
             boxShadow: '0 0 0 1px rgba(0,0,0,0.45)',
@@ -2292,7 +2416,11 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
           <div
             style={{
               position: 'absolute',
-              top: -19,
+              ...(selectedLayerOverlay.topPct < 5
+                ? selectedLayerOverlay.topPct + selectedLayerOverlay.heightPct < 93
+                  ? { top: 'calc(100% + 4px)' }
+                  : { top: 2 }
+                : { top: -19 }),
               left: 0,
               background: 'var(--accent)',
               color: 'var(--accent-contrast)',
@@ -2303,8 +2431,8 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
               whiteSpace: 'nowrap'
             }}
           >
-            {selectedLayerOverlay.layer.name} ({Math.round(selectedLayerOverlay.layer.x)}%,{' '}
-            {Math.round(selectedLayerOverlay.layer.y)}%)
+            {selectedLayerOverlay.layer.name} ({Number(selectedLayerOverlay.layer.x.toFixed(1))}%,{' '}
+            {Number(selectedLayerOverlay.layer.y.toFixed(1))}%)
             {selectedLayerOverlay.layer.kind === 'text' && !selectedLayerOverlay.layer.locked
               ? ' · 双击改字'
               : ''}
@@ -2402,23 +2530,6 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
         </div>
       )}
 
-      {/* Draw-to-Mask live box */}
-      {drawBox && (
-        <div
-          style={{
-            position: 'absolute',
-            left: `${drawBox.left}%`,
-            top: `${drawBox.top}%`,
-            width: `${drawBox.width}%`,
-            height: `${drawBox.height}%`,
-            border: '2px dashed #A855F7',
-            background: 'rgba(168, 85, 247, 0.25)',
-            zIndex: 7,
-            pointerEvents: 'none'
-          }}
-        />
-      )}
-
       {/* Active Stitch Slot Badge */}
       {activeSlotLabel && (
         <div
@@ -2438,27 +2549,6 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
           }}
         >
           {activeSlotLabel}
-        </div>
-      )}
-
-      {drawMaskMode && (
-        <div
-          style={{
-            position: 'absolute',
-            top: 10,
-            left: '50%',
-            transform: 'translateX(-50%)',
-            zIndex: 8,
-            background: 'rgba(147, 51, 234, 0.92)',
-            color: '#fff',
-            fontSize: 11,
-            fontWeight: 600,
-            padding: '3px 10px',
-            borderRadius: 999,
-            pointerEvents: 'none'
-          }}
-        >
-          在画面上拖拽拉框打码（按 Esc 退出）
         </div>
       )}
 

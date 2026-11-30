@@ -1,26 +1,20 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowDown,
-  ArrowUp,
   ClipboardPaste,
   Copy,
   CopyPlus,
   Eye,
   EyeOff,
+  Film,
   Flag,
   Layers,
   Link2,
   Lock,
   Magnet,
-  Music,
   Redo2,
   RotateCcw,
   Scissors,
-  ShieldAlert,
-  Sparkles,
-  Subtitles,
   Trash2,
-  Type,
   Undo2,
   Unlock,
   Volume2,
@@ -34,15 +28,19 @@ import type {
   SubtitleCue
 } from '@shared/types';
 import { clock } from '@shared/theme';
+import { isComposingEvent, isEditableKeyboardTarget } from '@shared/shortcuts';
+import { useClampedMenuPosition } from '../hooks/useClampedMenuPosition';
 import {
   EFFECTS_DRAG_MIME,
   MAIN_SEGMENT_SPEED_PRESETS,
   type EffectsDragPayload,
   type TrackTimeInterval,
+  type VisualTrackRect,
   clampDragStartOnTrack,
   computeEdgeAutoScrollDelta,
   computePlayheadScrubTime,
   computeTimelineRulerTicks,
+  computeVerticalDropInsertIndex,
   formatPlaybackRate,
   getEffectiveLayerForVideo,
   getEffectiveVideoDuration,
@@ -69,6 +67,9 @@ import { useStudioStore } from '../store/useStudioStore';
 const TRACK_HEADER_WIDTH = 210;
 const TIMELINE_MIN_ZOOM = 1;
 const TIMELINE_MAX_ZOOM = 16;
+const MAIN_TRACK_HEIGHT = 46;
+const MAIN_CLIP_PAD_TOP = 4;
+const MAIN_CLIP_PAD_BOTTOM = 3;
 
 const WaveformStrip: React.FC<{
   peaks: number[];
@@ -134,8 +135,6 @@ export interface EffectsTimelineProps {
   onSelectSubtitleCue?: (cueID: string | null, seekToCue?: boolean) => void;
   onCommitSubtitleCueTiming?: (cueID: string, patch: { start: number; end: number }) => void;
   onToggleSubtitleEnabled?: (enabled: boolean) => void;
-  onQuickAddSubtitle?: () => void;
-  onQuickAddPatchSubtitle?: () => void;
   onCopyLayer: (layerID: string) => void;
   onPasteLayer: () => void;
   onDuplicateLayer: (layerID: string) => void;
@@ -148,7 +147,11 @@ export interface EffectsTimelineProps {
   onToggleTrackVisible?: (trackID: string, nextVisible: boolean) => void;
   onToggleTrackLocked?: (trackID: string, nextLocked: boolean) => void;
   onDeleteTrack?: (trackID: string) => void;
-  onReorderLayerZ: (layerID: string, dir: 'up' | 'down') => void;
+  onMoveLayersToTrackSlot?: (
+    layerIDs: string[],
+    insertIndex: number,
+    timingUpdates?: Array<{ layerID: string; patch: EffectsLayerOverride }>
+  ) => void;
   onDeleteLayer: (layerID: string) => void;
   onSplitMain: () => void;
   onDeleteMainSegment: () => void;
@@ -156,10 +159,6 @@ export interface EffectsTimelineProps {
   onSetMainSegmentSpeed: (segIndex: number, playbackRate: number) => void;
   onTrimMainSegment: (segIndex: number, newStart: number, newEnd: number) => void;
   onResetMainCuts: () => void;
-  onQuickAddMask: () => void;
-  onQuickAddText: () => void;
-  onQuickAddBanner: () => void;
-  onQuickAddAudio: () => void;
   onDropEffectOnTimeline: (payload: EffectsDragPayload, dropTime: number) => void;
   rippleSync?: boolean;
   onToggleRippleSync?: () => void;
@@ -218,8 +217,6 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
   onSelectSubtitleCue,
   onCommitSubtitleCueTiming,
   onToggleSubtitleEnabled,
-  onQuickAddSubtitle,
-  onQuickAddPatchSubtitle,
   onCopyLayer,
   onPasteLayer,
   onDuplicateLayer,
@@ -232,7 +229,7 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
   onToggleTrackVisible,
   onToggleTrackLocked,
   onDeleteTrack,
-  onReorderLayerZ,
+  onMoveLayersToTrackSlot,
   onDeleteLayer,
   onSplitMain,
   onDeleteMainSegment,
@@ -240,10 +237,6 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
   onSetMainSegmentSpeed,
   onTrimMainSegment,
   onResetMainCuts,
-  onQuickAddMask,
-  onQuickAddText,
-  onQuickAddBanner,
-  onQuickAddAudio,
   onDropEffectOnTimeline,
   rippleSync = false,
   onToggleRippleSync,
@@ -262,7 +255,9 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
   const lastScrubClientXRef = useRef(0);
   const lastScrubAltKeyRef = useRef(false);
   const pendingZoomScrollRef = useRef<{ anchorRatio: number; pointerOffsetPx: number } | null>(null);
+  const lastScrollSyncRef = useRef(0);
   const [viewportWidth, setViewportWidth] = useState(860);
+  const [viewportScrollLeft, setViewportScrollLeft] = useState(0);
   const [snapEnabled, setSnapEnabled] = useState(true);
   const [zoom, setZoom] = useState(1);
   const [isScrubbing, setIsScrubbing] = useState(false);
@@ -289,10 +284,19 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
     y: number;
     layerID: string;
   } | null>(null);
-  const [baseWaveform, setBaseWaveform] = useState<number[]>([]);
+  const clampedLayerMenu = useClampedMenuPosition(layerContextMenu, {
+    estWidth: 204,
+    estHeight: 280
+  });
   const [audioWaveforms, setAudioWaveforms] = useState<Record<string, number[]>>({});
   const [multiSelectedIDs, setMultiSelectedIDs] = useState<string[]>([]);
   const [multiDragPreview, setMultiDragPreview] = useState<Record<string, EffectsLayerOverride> | null>(null);
+  const [verticalDragState, setVerticalDragState] = useState<{
+    draggedIDs: string[];
+    insertIndex: number | null;
+    deltaY: number;
+    label: string;
+  } | null>(null);
   const [marqueeBox, setMarqueeBox] = useState<{
     left: number;
     top: number;
@@ -308,7 +312,7 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
     markerID: string;
     time: number;
   } | null>(null);
-  const filmstrip = useVideoFilmstrip(baseItem?.path, 16);
+  const filmstrip = useVideoFilmstrip(baseItem?.path, 36);
 
   // Clear ephemeral selection/popovers when switching active video item
   useEffect(() => {
@@ -351,14 +355,33 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
       const next = Math.max(360, vp.clientWidth);
       setViewportWidth((prev) => (Math.abs(prev - next) >= 1 ? next : prev));
     };
+    const onScroll = () => {
+      const sl = vp.scrollLeft;
+      const maxScroll = Math.max(0, vp.scrollWidth - vp.clientWidth);
+      if (
+        Math.abs(sl - lastScrollSyncRef.current) >= 120 ||
+        sl <= 1 ||
+        sl >= Math.max(0, maxScroll - 1)
+      ) {
+        lastScrollSyncRef.current = sl;
+        setViewportScrollLeft(sl);
+      }
+    };
     syncWidth();
+    vp.addEventListener('scroll', onScroll, { passive: true });
     if (typeof ResizeObserver !== 'undefined') {
       const ro = new ResizeObserver(syncWidth);
       ro.observe(vp);
-      return () => ro.disconnect();
+      return () => {
+        vp.removeEventListener('scroll', onScroll);
+        ro.disconnect();
+      };
     }
     window.addEventListener('resize', syncWidth);
-    return () => window.removeEventListener('resize', syncWidth);
+    return () => {
+      vp.removeEventListener('scroll', onScroll);
+      window.removeEventListener('resize', syncWidth);
+    };
   }, []);
 
   useEffect(() => {
@@ -367,27 +390,6 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
       activeDragCleanupRef.current = null;
     };
   }, []);
-
-  // Load main video audio waveform peaks asynchronously (disk cached)
-  useEffect(() => {
-    let cancelled = false;
-    const fp = baseItem?.path;
-    setBaseWaveform([]);
-    if (!fp) {
-      return;
-    }
-    void window.dramacut
-      .getTimelineWaveform(fp, 120)
-      .then((peaks) => {
-        if (!cancelled) setBaseWaveform(Array.isArray(peaks) ? peaks : []);
-      })
-      .catch(() => {
-        if (!cancelled) setBaseWaveform([]);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [baseItem?.path]);
 
   // Load waveform peaks for independent audio / SFX clips
   const audioWaveformKey = layers
@@ -419,9 +421,28 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
             );
           }
           if (!targetPath) return;
+          if (targetPath.startsWith('dramacut-media://')) {
+            try {
+              targetPath = new URL(targetPath).searchParams.get('path') || '';
+            } catch {
+              targetPath = '';
+            }
+          }
+          if (!targetPath) return;
           const peaks = await window.dramacut.getTimelineWaveform(targetPath, 40);
           if (!cancelled && Array.isArray(peaks) && peaks.length > 0) {
-            setAudioWaveforms((prev) => ({ ...prev, [cacheKey]: peaks }));
+            setAudioWaveforms((prev) => {
+              const MAX_WAVEFORMS = 24;
+              const keys = Object.keys(prev);
+              const next: Record<string, number[]> = {};
+              const startIdx = keys.length >= MAX_WAVEFORMS ? keys.length - MAX_WAVEFORMS + 1 : 0;
+              for (let i = startIdx; i < keys.length; i += 1) {
+                const k = keys[i];
+                if (k !== cacheKey) next[k] = prev[k];
+              }
+              next[cacheKey] = peaks;
+              return next;
+            });
           }
         } catch {
           // ignore waveform preview error
@@ -496,9 +517,13 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
   useEffect(() => {
     if (effectiveMultiSelectedIDs.length < 2) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isComposingEvent(e)) return;
       if (modalOpen || editingMarker) return;
       const st = useStudioStore.getState();
+      const issueVisible =
+        Boolean(st.snapshot?.issue) && !(st.snapshot?.locked && st.lockedModalDismissed);
       if (
+        st.confirmDialog ||
         st.showSettingsModal ||
         st.showNewProjectModal ||
         st.renameProjectTarget ||
@@ -507,23 +532,19 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
         st.trimTarget ||
         st.exportPlayerRecord ||
         st.snapshot?.pendingImportConflict ||
-        st.snapshot?.issue
+        issueVisible
       ) {
         return;
       }
-      const el = e.target as HTMLElement | null;
-      if (
-        el &&
-        (el.isContentEditable ||
-          el.tagName === 'TEXTAREA' ||
-          el.tagName === 'SELECT' ||
-          (el.tagName === 'INPUT' && (el as HTMLInputElement).type !== 'checkbox'))
-      ) {
+      if (isEditableKeyboardTarget(e.target)) {
         return;
       }
-      if (e.key === 'Escape') {
+      if (e.code === 'Escape' || e.key === 'Escape') {
         setMultiSelectedIDs([]);
-      } else if ((e.key === 'Delete' || e.key === 'Backspace') && onBatchDeleteLayers) {
+      } else if (
+        (e.code === 'Delete' || e.code === 'Backspace' || e.key === 'Delete' || e.key === 'Backspace') &&
+        onBatchDeleteLayers
+      ) {
         e.preventDefault();
         onBatchDeleteLayers(effectiveMultiSelectedIDs);
         setMultiSelectedIDs([]);
@@ -570,7 +591,10 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
     pendingZoomScrollRef.current = null;
     const actualLanesW = lanesRef.current?.getBoundingClientRect().width || lanesWidthPx;
     const targetScroll = pending.anchorRatio * actualLanesW - pending.pointerOffsetPx;
-    vp.scrollLeft = Math.max(0, Math.min(Math.max(0, vp.scrollWidth - vp.clientWidth), targetScroll));
+    const nextScroll = Math.max(0, Math.min(Math.max(0, vp.scrollWidth - vp.clientWidth), targetScroll));
+    vp.scrollLeft = nextScroll;
+    lastScrollSyncRef.current = nextScroll;
+    setViewportScrollLeft(nextScroll);
   }, [zoom, lanesWidthPx]);
 
   // Ctrl/Cmd + wheel (or trackpad pinch) zooms timeline around pointer; Shift + wheel scrolls horizontally
@@ -609,13 +633,13 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
     return () => vp.removeEventListener('wheel', onWheel);
   }, []);
 
-  // Auto-follow playhead during playback when zoomed in (CapCut-style page follow)
+  // Auto-follow playhead during playback when zoomed in (avoid per-frame getBoundingClientRect reflow - BUG-049)
   useEffect(() => {
     if (!isPlaying || isScrubbingRef.current || !isZoomed) return;
     const vp = scrollViewportRef.current;
     if (!vp || vp.scrollWidth <= vp.clientWidth + 1) return;
-    const actualLanesW = lanesRef.current?.getBoundingClientRect().width || lanesWidthPx;
-    const visibleW = Math.max(120, vp.clientWidth - TRACK_HEADER_WIDTH);
+    const actualLanesW = Math.max(1, lanesWidthPx);
+    const visibleW = Math.max(120, viewportWidth - TRACK_HEADER_WIDTH);
     const needleX = (playhead / Math.max(0.1, totalDuration)) * actualLanesW;
     if (needleX > vp.scrollLeft + visibleW - 24 || needleX < vp.scrollLeft) {
       vp.scrollLeft = Math.max(
@@ -623,7 +647,59 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
         Math.min(vp.scrollWidth - vp.clientWidth, needleX - visibleW * 0.2)
       );
     }
-  }, [playhead, isPlaying, isZoomed, totalDuration, lanesWidthPx]);
+  }, [playhead, isPlaying, isZoomed, totalDuration, lanesWidthPx, viewportWidth]);
+
+  // Horizontally virtualize/thin subtitle cues on the timeline so 1,000+ cues never mount 1,000 DOM nodes (BUG-049)
+  const visibleSubtitleCues = useMemo(() => {
+    if (subtitleCues.length <= 150) return subtitleCues;
+    const dur = Math.max(0.1, totalDuration);
+    const laneW = Math.max(120, lanesWidthPx);
+    const visibleW = Math.max(120, viewportWidth - TRACK_HEADER_WIDTH);
+    const visStart = Math.max(0, ((viewportScrollLeft - 120) / laneW) * dur);
+    const visEnd = Math.min(dur, ((viewportScrollLeft + visibleW + 120) / laneW) * dur);
+    const pinnedId = cueDragPreview?.cueID ?? null;
+    const inView: SubtitleCue[] = [];
+    for (let i = 0; i < subtitleCues.length; i += 1) {
+      const cue = subtitleCues[i];
+      if (
+        cue.id === selectedSubtitleCueID ||
+        cue.id === pinnedId ||
+        (cue.end >= visStart && cue.start <= visEnd)
+      ) {
+        inView.push(cue);
+      }
+    }
+    if (inView.length <= 240) return inView;
+    // Zoomed all the way out with hundreds of overlapping micro-blocks: sample 1 cue per ~4px bucket while preserving pinned/patched cues
+    const out: SubtitleCue[] = [];
+    const seenBuckets = new Set<number>();
+    const pxPerSec = laneW / dur;
+    for (let i = 0; i < inView.length; i += 1) {
+      const cue = inView[i];
+      const mustKeep =
+        cue.id === selectedSubtitleCueID ||
+        cue.id === pinnedId ||
+        (cue.enabled && cue.coverOriginal);
+      if (mustKeep) {
+        out.push(cue);
+        continue;
+      }
+      const bucket = Math.floor((cue.start * pxPerSec) / 4);
+      if (!seenBuckets.has(bucket)) {
+        seenBuckets.add(bucket);
+        out.push(cue);
+      }
+    }
+    return out;
+  }, [
+    subtitleCues,
+    totalDuration,
+    lanesWidthPx,
+    viewportWidth,
+    viewportScrollLeft,
+    selectedSubtitleCueID,
+    cueDragPreview?.cueID
+  ]);
 
   // Collect snap anchors for playhead scrubbing (excludes playhead itself)
   const playheadSnapAnchors = useMemo(() => {
@@ -1049,6 +1125,7 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
       window.removeEventListener('blur', onUp);
       if (activeDragCleanupRef.current === cleanup) activeDragCleanupRef.current = null;
       setMarkerDragPreview(null);
+      onScrubEnd?.();
     };
 
     const onUp = () => {
@@ -1114,14 +1191,31 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
       mode === 'move' &&
       effectiveMultiSelectedIDs.length >= 2 &&
       multiSelectedSet.has(layer.id) &&
-      Boolean(onBatchCommitLayerTiming);
+      (Boolean(onBatchCommitLayerTiming) || Boolean(onMoveLayersToTrackSlot));
 
     if (!isGroupMove && effectiveMultiSelectedIDs.length > 0) {
       setMultiSelectedIDs([]);
     }
     onSelectLayer(layer.id);
     if (layer.locked || !baseItem) return;
-    if (mode === 'move' && layer.timingMode === 'fullDuration') return;
+
+    const sourceTrackIdx =
+      layer.kind === 'audio'
+        ? -1
+        : visualTracksDesc.findIndex((t) => t.trackID === getLayerTrackID(layer));
+    const sourceTrack = sourceTrackIdx >= 0 ? visualTracksDesc[sourceTrackIdx] : null;
+    const sourceTrackHasLockedClip = Boolean(
+      sourceTrack && sourceTrack.clips.some((c) => c.locked)
+    );
+    const sourceTrackClipIDs = sourceTrack ? sourceTrack.clips.map((c) => c.id) : [layer.id];
+
+    const canDragHorizontal = mode !== 'move' || layer.timingMode !== 'fullDuration';
+    const canDragVertical =
+      mode === 'move' &&
+      layer.kind !== 'audio' &&
+      !sourceTrackHasLockedClip &&
+      Boolean(onMoveLayersToTrackSlot);
+    if (!canDragHorizontal && !canDragVertical) return;
 
     const el = lanesRef.current;
     if (!el) return;
@@ -1129,16 +1223,86 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
     activeDragCleanupRef.current?.();
     const rect = el.getBoundingClientRect();
     const startX = e.clientX;
+    const startY = e.clientY;
+    const startScrollTop = scrollViewportRef.current?.scrollTop ?? 0;
     const origStart = layer.startOffset;
     const origDur = layer.duration;
     const origRng = resolveLayerTimeRange(layer, baseItem);
 
-    // Group horizontal drag when multiple layers are selected
-    if (isGroupMove && onBatchCommitLayerTiming) {
-      const groupMembers = visibleOnThisVideo
-        .filter(
-          (l) => multiSelectedSet.has(l.id) && !l.locked && l.timingMode !== 'fullDuration'
-        )
+    const readVisualTrackRects = (): VisualTrackRect[] => {
+      const nodes = el.querySelectorAll<HTMLElement>('[data-visual-track-index]');
+      const rects: VisualTrackRect[] = [];
+      nodes.forEach((node) => {
+        const idxAttr = Number(node.dataset.visualTrackIndex);
+        const tid = node.dataset.visualTrackId ?? '';
+        if (!Number.isFinite(idxAttr)) return;
+        const nr = node.getBoundingClientRect();
+        rects[idxAttr] = { trackID: tid, top: nr.top, bottom: nr.bottom };
+      });
+      return rects.filter(Boolean);
+    };
+
+    const buildVerticalDropLabel = (insertIdx: number, clipCount: number): string => {
+      const prefix = clipCount > 1 ? `整轨 (${clipCount} 段) · ` : '';
+      if (insertIdx <= 0) return `${prefix}移至最顶层`;
+      if (insertIdx >= visualTracksDesc.length) return `${prefix}移至最底层`;
+      const aboveTrack = visualTracksDesc[insertIdx - 1];
+      return aboveTrack ? `${prefix}置于「${aboveTrack.displayName}」下方` : `${prefix}调整层级`;
+    };
+
+    const nudgeVerticalAutoScroll = (clientY: number) => {
+      const vp = scrollViewportRef.current;
+      if (!vp || vp.scrollHeight <= vp.clientHeight + 2) return;
+      const vpRect = vp.getBoundingClientRect();
+      const scrollStep = computeEdgeAutoScrollDelta({
+        clientX: clientY,
+        viewportLeft: vpRect.top + 26,
+        viewportRight: vpRect.bottom,
+        edgeZonePx: 26,
+        maxSpeedPx: 10
+      });
+      if (scrollStep !== 0) {
+        vp.scrollTop = Math.max(
+          0,
+          Math.min(vp.scrollHeight - vp.clientHeight, vp.scrollTop + scrollStep)
+        );
+      }
+    };
+
+    const sourceTrackTopPx =
+      sourceTrackIdx >= 0
+        ? visualTracksDesc.slice(0, sourceTrackIdx).reduce((sum, t) => sum + t.subRowCount * 30, 0)
+        : 0;
+    const sourceSubRow = sourceTrack?.clipSubRows.get(layer.id) ?? 0;
+    const clipBaseTopPx = sourceTrackTopPx + sourceSubRow * 30 + 3;
+    const totalVisualH = visualTracksDesc.reduce((sum, t) => sum + t.subRowCount * 30, 0);
+    const clampClipDeltaY = (rawDy: number) =>
+      Math.max(-clipBaseTopPx - 4, Math.min(Math.max(0, totalVisualH - clipBaseTopPx - 20), rawDy));
+
+    // Group drag when multiple layers are selected (horizontal timing + whole-track vertical reorder)
+    if (isGroupMove) {
+      const unlockedSelected = visibleOnThisVideo.filter(
+        (l) => multiSelectedSet.has(l.id) && !l.locked
+      );
+      const groupVisualMembers = unlockedSelected.filter((l) => l.kind !== 'audio');
+      const selectedVisualIDSet = new Set(groupVisualMembers.map((l) => l.id));
+      const touchedTracks = visualTracksDesc.filter((t) =>
+        t.clips.some((c) => selectedVisualIDSet.has(c.id))
+      );
+      const touchedTracksUnlocked = touchedTracks.every((t) => t.clips.every((c) => !c.locked));
+      const movedGroupTrackClipIDs = touchedTracks.flatMap((t) => t.clips.map((c) => c.id));
+      const touchedTrackIndices = visualTracksDesc
+        .map((t, i) => (t.clips.some((c) => selectedVisualIDSet.has(c.id)) ? i : -1))
+        .filter((i) => i >= 0);
+      const canGroupVertical =
+        canDragVertical &&
+        sourceTrackIdx >= 0 &&
+        groupVisualMembers.length >= 2 &&
+        groupVisualMembers.length === unlockedSelected.length &&
+        touchedTracksUnlocked;
+
+      const groupMembers = unlockedSelected
+        .filter((l) => l.timingMode !== 'fullDuration')
         .map((l) => {
           const mRng = resolveLayerTimeRange(l, baseItem);
           const { scopeStart, scopeEnd } = resolveLayerScopeBounds(l);
@@ -1162,28 +1326,73 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
           ? Math.min(...groupMembers.map((m) => m.maxAllowedDt))
           : totalDuration - origRng.start;
       let latestUpdates: Array<{ layerID: string; patch: EffectsLayerOverride }> = [];
+      let latestGroupInsertIndex: number | null = null;
 
       const onGroupMove = (ev: MouseEvent) => {
-        const rawDt = ((ev.clientX - startX) / Math.max(1, rect.width)) * totalDuration;
-        const snappedAnchorStart = snapTime(origRng.start + rawDt);
-        const rawAppliedDt = snappedAnchorStart - origRng.start;
-        const appliedDt =
-          sharedMinDt <= sharedMaxDt
-            ? Math.max(sharedMinDt, Math.min(sharedMaxDt, rawAppliedDt))
-            : rawAppliedDt;
-        const previewMap: Record<string, EffectsLayerOverride> = {};
-        const updates: Array<{ layerID: string; patch: EffectsLayerOverride }> = [];
-        for (const m of groupMembers) {
-          const patch = computeLayerStartOffsetPatch(m.layer, m.origRng.start + appliedDt);
-          if (patch) {
-            previewMap[m.layer.id] = patch;
-            if (Math.abs((patch.startOffset ?? m.layer.startOffset) - m.layer.startOffset) > 0.01) {
-              updates.push({ layerID: m.layer.id, patch });
+        const curScrollTop = scrollViewportRef.current?.scrollTop ?? startScrollTop;
+        const rawDy = ev.clientY - startY + (curScrollTop - startScrollTop);
+        let nextInsertIndex: number | null = null;
+
+        if (canGroupVertical && Math.abs(rawDy) >= 6) {
+          nudgeVerticalAutoScroll(ev.clientY);
+          const trackRects = readVisualTrackRects();
+          nextInsertIndex = computeVerticalDropInsertIndex({
+            pointerY: ev.clientY,
+            trackRects,
+            sourceTrackIndex: sourceTrackIdx,
+            isSoleClipOnSourceTrack: true,
+            fullyMovedTrackIndices: touchedTrackIndices
+          });
+          const srcRect = trackRects[sourceTrackIdx];
+          const exitedSourceRow = Boolean(
+            srcRect && (ev.clientY < srcRect.top || ev.clientY > srcRect.bottom)
+          );
+          if (nextInsertIndex != null || exitedSourceRow) {
+            setVerticalDragState({
+              draggedIDs: movedGroupTrackClipIDs,
+              insertIndex: nextInsertIndex,
+              deltaY: clampClipDeltaY(rawDy),
+              label:
+                nextInsertIndex != null
+                  ? buildVerticalDropLabel(nextInsertIndex, movedGroupTrackClipIDs.length)
+                  : ''
+            });
+          } else {
+            setVerticalDragState(null);
+          }
+        } else {
+          setVerticalDragState(null);
+        }
+        latestGroupInsertIndex = nextInsertIndex;
+
+        if (groupMembers.length > 0) {
+          const lockXForStraightVertical =
+            nextInsertIndex != null && Math.abs(ev.clientX - startX) <= 10;
+          const rawDt = lockXForStraightVertical
+            ? 0
+            : ((ev.clientX - startX) / Math.max(1, rect.width)) * totalDuration;
+          const snappedAnchorStart = lockXForStraightVertical
+            ? origRng.start
+            : snapTime(origRng.start + rawDt, nextInsertIndex != null ? [origRng.start] : undefined);
+          const rawAppliedDt = snappedAnchorStart - origRng.start;
+          const appliedDt =
+            sharedMinDt <= sharedMaxDt
+              ? Math.max(sharedMinDt, Math.min(sharedMaxDt, rawAppliedDt))
+              : rawAppliedDt;
+          const previewMap: Record<string, EffectsLayerOverride> = {};
+          const updates: Array<{ layerID: string; patch: EffectsLayerOverride }> = [];
+          for (const m of groupMembers) {
+            const patch = computeLayerStartOffsetPatch(m.layer, m.origRng.start + appliedDt);
+            if (patch) {
+              previewMap[m.layer.id] = patch;
+              if (Math.abs((patch.startOffset ?? m.layer.startOffset) - m.layer.startOffset) > 0.01) {
+                updates.push({ layerID: m.layer.id, patch });
+              }
             }
           }
+          latestUpdates = updates;
+          setMultiDragPreview(updates.length > 0 ? previewMap : null);
         }
-        latestUpdates = updates;
-        setMultiDragPreview(previewMap);
       };
 
       const cleanupGroup = () => {
@@ -1192,11 +1401,18 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
         window.removeEventListener('blur', onGroupUp);
         if (activeDragCleanupRef.current === cleanupGroup) activeDragCleanupRef.current = null;
         setMultiDragPreview(null);
+        setVerticalDragState(null);
       };
 
       const onGroupUp = () => {
         cleanupGroup();
-        if (latestUpdates.length > 0) {
+        if (latestGroupInsertIndex != null && onMoveLayersToTrackSlot) {
+          onMoveLayersToTrackSlot(
+            movedGroupTrackClipIDs,
+            latestGroupInsertIndex,
+            latestUpdates.length > 0 ? latestUpdates : undefined
+          );
+        } else if (latestUpdates.length > 0 && onBatchCommitLayerTiming) {
           onBatchCommitLayerTiming(latestUpdates, `批量平移 ${latestUpdates.length} 个图层`);
         }
       };
@@ -1207,6 +1423,7 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
       window.addEventListener('blur', onGroupUp);
       return;
     }
+
     const { scopeStart, scopeEnd } = resolveLayerScopeBounds(layer);
     const scopeLen = Math.max(0.1, scopeEnd - scopeStart);
     const sameTrackSiblings: TrackTimeInterval[] =
@@ -1230,16 +1447,69 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
       scopeEnd
     );
     let latestPatch: EffectsLayerOverride | null = null;
+    let latestInsertIndex: number | null = null;
 
     const onMove = (ev: MouseEvent) => {
       const dt = ((ev.clientX - startX) / Math.max(1, rect.width)) * totalDuration;
       if (mode === 'move') {
+        const curScrollTop = scrollViewportRef.current?.scrollTop ?? startScrollTop;
+        const rawDy = ev.clientY - startY + (curScrollTop - startScrollTop);
+        let nextInsertIndex: number | null = null;
+
+        if (canDragVertical && sourceTrackIdx >= 0 && Math.abs(rawDy) >= 6) {
+          nudgeVerticalAutoScroll(ev.clientY);
+          const trackRects = readVisualTrackRects();
+          // Entire track (including all ×N clips sharing the same trackID) moves together vertically
+          nextInsertIndex = computeVerticalDropInsertIndex({
+            pointerY: ev.clientY,
+            trackRects,
+            sourceTrackIndex: sourceTrackIdx,
+            isSoleClipOnSourceTrack: true
+          });
+          const srcRect = trackRects[sourceTrackIdx];
+          const exitedSourceRow = Boolean(
+            srcRect && (ev.clientY < srcRect.top || ev.clientY > srcRect.bottom)
+          );
+          if (nextInsertIndex != null || exitedSourceRow || !canDragHorizontal) {
+            setVerticalDragState({
+              draggedIDs: sourceTrackClipIDs,
+              insertIndex: nextInsertIndex,
+              deltaY: clampClipDeltaY(rawDy),
+              label:
+                nextInsertIndex != null
+                  ? buildVerticalDropLabel(nextInsertIndex, sourceTrackClipIDs.length)
+                  : ''
+            });
+          } else {
+            setVerticalDragState(null);
+          }
+        } else {
+          setVerticalDragState(null);
+        }
+        latestInsertIndex = nextInsertIndex;
+
+        if (!canDragHorizontal) {
+          latestPatch = null;
+          setDragPreview(null);
+          return;
+        }
+
+        // When dragging straight up/down into a new track slot, keep original start time locked
+        // within a small horizontal tolerance to avoid accidental timestamp drift.
+        const lockXForStraightVertical =
+          nextInsertIndex != null && Math.abs(ev.clientX - startX) <= 10;
         let latestStart = origStart;
-        if (sameTrackSiblings.length > 0) {
+        if (lockXForStraightVertical) {
+          latestStart = origStart;
+        } else if (sameTrackSiblings.length > 0) {
+          const snapExtras =
+            nextInsertIndex != null
+              ? [...siblingEdges, layer.timingMode === 'fromEnd' ? origRng.end : origRng.start]
+              : siblingEdges;
           const rawStart =
             layer.timingMode === 'fromEnd'
-              ? snapTime(origRng.end + dt, siblingEdges) - origRng.duration
-              : snapTime(origRng.start + dt, siblingEdges);
+              ? snapTime(origRng.end + dt, snapExtras) - origRng.duration
+              : snapTime(origRng.start + dt, snapExtras);
           const clampedStart = clampDragStartOnTrack({
             siblings: sameTrackSiblings,
             candidateStart: rawStart,
@@ -1264,14 +1534,22 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
           const dpct = (dt / scopeLen) * 100;
           latestStart = Number(Math.max(0, Math.min(98, origStart + dpct)).toFixed(1));
         } else if (layer.timingMode === 'fromEnd') {
-          const snappedEnd = snapTime(origRng.end + dt);
+          const snappedEnd = snapTime(
+            origRng.end + dt,
+            nextInsertIndex != null ? [origRng.end] : undefined
+          );
           const clampedEnd = Math.max(
             Math.min(scopeEnd, scopeStart + 0.2),
             Math.min(scopeEnd, snappedEnd)
           );
-          latestStart = Number(Math.max(0, Math.min(Math.max(0, scopeLen - 0.2), scopeEnd - clampedEnd)).toFixed(2));
+          latestStart = Number(
+            Math.max(0, Math.min(Math.max(0, scopeLen - 0.2), scopeEnd - clampedEnd)).toFixed(2)
+          );
         } else {
-          const snappedStart = snapTime(origRng.start + dt);
+          const snappedStart = snapTime(
+            origRng.start + dt,
+            nextInsertIndex != null ? [origRng.start] : undefined
+          );
           const clampedStart = Math.max(
             scopeStart,
             Math.min(Math.max(scopeStart, scopeEnd - 0.2), snappedStart)
@@ -1279,7 +1557,7 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
           latestStart = Number(Math.max(0, clampedStart - scopeStart).toFixed(2));
         }
         latestPatch = Math.abs(latestStart - origStart) > 0.02 ? { startOffset: latestStart } : null;
-        setDragPreview({ layerID: layer.id, patch: { startOffset: latestStart } });
+        setDragPreview(latestPatch ? { layerID: layer.id, patch: { startOffset: latestStart } } : null);
       } else if (mode === 'resizeLeft') {
         const candidateStart = Math.max(
           minLeftBound,
@@ -1333,11 +1611,18 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
       window.removeEventListener('blur', onUp);
       if (activeDragCleanupRef.current === cleanup) activeDragCleanupRef.current = null;
       setDragPreview(null);
+      setVerticalDragState(null);
     };
 
     const onUp = () => {
       cleanup();
-      if (latestPatch) {
+      if (latestInsertIndex != null && onMoveLayersToTrackSlot) {
+        onMoveLayersToTrackSlot(
+          sourceTrackClipIDs,
+          latestInsertIndex,
+          latestPatch ? [{ layerID: layer.id, patch: latestPatch }] : undefined
+        );
+      } else if (latestPatch) {
         onCommitLayerTiming(layer.id, latestPatch);
       }
     };
@@ -1382,9 +1667,10 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
         latestE = origE;
       } else {
         const snappedE = snapTime(origE + dt);
+        const maxEnd = Math.max(totalDuration, origE, origS + 0.15);
         latestS = origS;
         latestE = Number(
-          Math.max(Math.min(totalDuration, origS + 0.15), Math.min(totalDuration, snappedE)).toFixed(2)
+          Math.max(Math.min(maxEnd, origS + 0.15), Math.min(maxEnd, snappedE)).toFixed(2)
         );
       }
       setCueDragPreview({ cueID: cue.id, start: latestS, end: latestE });
@@ -1437,6 +1723,21 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
       ? Math.max(0, Math.min(100, (scrubSnapAnchor / Math.max(0.1, totalDuration)) * 100))
       : null;
 
+  const verticalDraggedIDSet = useMemo(
+    () => new Set(verticalDragState?.draggedIDs ?? []),
+    [verticalDragState]
+  );
+
+  const verticalInsertLineTopPx = useMemo(() => {
+    if (!verticalDragState || verticalDragState.insertIndex == null) return null;
+    const idx = Math.max(0, Math.min(visualTracksDesc.length, verticalDragState.insertIndex));
+    let y = 0;
+    for (let i = 0; i < idx; i++) {
+      y += visualTracksDesc[i].subRowCount * 30;
+    }
+    return y;
+  }, [verticalDragState, visualTracksDesc]);
+
   return (
     <div
       style={{
@@ -1483,46 +1784,6 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
 
           <div style={{ width: 1, height: 14, background: 'var(--border)', margin: '0 2px' }} />
 
-          <button
-            className="dc-btn dc-btn-xs"
-            disabled={!selectedLayerID}
-            title={`复制选中的特效（快捷键 ${shortcutPrefix}C）`}
-            onClick={() => {
-              if (selectedLayerID) onCopyLayer(selectedLayerID);
-            }}
-          >
-            <Copy size={11} />
-            复制
-          </button>
-          <button
-            className="dc-btn dc-btn-xs"
-            disabled={!copiedLayerName}
-            style={
-              copiedLayerName
-                ? { borderColor: 'color-mix(in srgb, var(--accent) 55%, transparent)', color: 'var(--accent)' }
-                : undefined
-            }
-            title={
-              copiedLayerName
-                ? `同轨道粘贴「${copiedLayerName}」到当前播放头（快捷键 ${shortcutPrefix}V）`
-                : `同轨道粘贴已复制的特效（快捷键 ${shortcutPrefix}V）`
-            }
-            onClick={onPasteLayer}
-          >
-            <ClipboardPaste size={11} />
-            粘贴
-          </button>
-          <button
-            className="dc-btn dc-btn-xs"
-            disabled={!selectedLayerID}
-            title={`在同轨道紧接创建副本（快捷键 ${shortcutPrefix}D）`}
-            onClick={() => {
-              if (selectedLayerID) onDuplicateLayer(selectedLayerID);
-            }}
-          >
-            <CopyPlus size={11} />
-            副本
-          </button>
           <button
             className="dc-btn dc-btn-xs"
             disabled={!baseItem || !selectedLayerObj || selectedLayerObj.locked}
@@ -1606,59 +1867,20 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
             </button>
           )}
 
-          <div style={{ width: 1, height: 14, background: 'var(--border)', margin: '0 2px' }} />
-
-          <button className="dc-btn dc-btn-xs" onClick={onQuickAddMask} style={{ color: '#C084FC' }}>
-            <ShieldAlert size={11} />
-            +打码层
-          </button>
-          <button className="dc-btn dc-btn-xs" onClick={onQuickAddBanner} style={{ color: 'var(--accent)' }}>
-            <Sparkles size={11} />
-            +到账通知
-          </button>
-          <button className="dc-btn dc-btn-xs" onClick={onQuickAddText} style={{ color: 'var(--processing)' }}>
-            <Type size={11} />
-            +免责文字
-          </button>
-          <button className="dc-btn dc-btn-xs" onClick={onQuickAddAudio} style={{ color: '#F472B6' }}>
-            <Music size={11} />
-            +音效
-          </button>
-          {onQuickAddSubtitle && (
-            <button
-              className="dc-btn dc-btn-xs"
-              disabled={!baseItem}
-              onClick={onQuickAddSubtitle}
-              style={{ color: '#22D3EE' }}
-              title="在当前播放头添加一条新字幕"
-            >
-              <Subtitles size={11} />
-              +加字幕
-            </button>
-          )}
-          {onQuickAddPatchSubtitle && (
-            <button
-              className="dc-btn dc-btn-xs"
-              disabled={!baseItem}
-              onClick={onQuickAddPatchSubtitle}
-              style={{ color: '#D8B4FE', borderColor: 'rgba(168, 85, 247, 0.5)' }}
-              title="在当前播放头插入局部遮盖改字（遮住原视频硬字幕并写上新字）"
-            >
-              <ShieldAlert size={11} />
-              +遮盖改字
-            </button>
-          )}
           {onAddMarker && (
-            <button
-              className="dc-btn dc-btn-xs"
-              disabled={!baseItem}
-              onClick={() => onAddMarker(playhead)}
-              style={{ color: '#F59E0B' }}
-              title="在当前播放头打上节拍/爆点标记（快捷键 M，支持磁吸与双击编辑）"
-            >
-              <Flag size={11} />
-              +标记 (M)
-            </button>
+            <>
+              <div style={{ width: 1, height: 14, background: 'var(--border)', margin: '0 2px' }} />
+              <button
+                className="dc-btn dc-btn-xs"
+                disabled={!baseItem}
+                onClick={() => onAddMarker(playhead)}
+                style={{ color: '#F59E0B' }}
+                title="在当前播放头打上节拍/爆点标记（快捷键 M，支持磁吸与双击编辑）"
+              >
+                <Flag size={11} />
+                +标记 (M)
+              </button>
+            </>
           )}
         </div>
 
@@ -1763,6 +1985,7 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
           >
             {/* Top-Left Sticky Corner Header */}
             <div
+              title="上下拖动右侧时间轴上的特效片段即可调整层级关系（上层盖住下层）"
               style={{
                 width: TRACK_HEADER_WIDTH,
                 flexShrink: 0,
@@ -2075,7 +2298,7 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
               }}
             >
               {/* Visual Track Headers (grouped by shared trackID) */}
-          {visualTracksDesc.map((track, idx) => {
+          {visualTracksDesc.map((track) => {
             const selectedInTrack = track.clips.find((c) => c.id === selectedLayerID) ?? null;
             const playheadClip =
               track.clips.find((c) => {
@@ -2172,38 +2395,6 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                     </span>
                   )}
                   <button
-                    title={`复制此特效（${shortcutPrefix}C）`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onCopyLayer(activeClip.id);
-                    }}
-                    style={{ color: 'var(--text-tertiary)', padding: 1 }}
-                  >
-                    <Copy size={10} />
-                  </button>
-                  <button
-                    disabled={idx === 0}
-                    title="上移一轨（盖住上层）"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onReorderLayerZ(activeClip.id, 'up');
-                    }}
-                    style={{ color: 'var(--text-tertiary)', padding: 1 }}
-                  >
-                    <ArrowUp size={11} />
-                  </button>
-                  <button
-                    disabled={idx === visualTracksDesc.length - 1}
-                    title="下移一轨"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onReorderLayerZ(activeClip.id, 'down');
-                    }}
-                    style={{ color: 'var(--text-tertiary)', padding: 1 }}
-                  >
-                    <ArrowDown size={11} />
-                  </button>
-                  <button
                     title={
                       isMulti
                         ? track.anyVisible
@@ -2272,6 +2463,35 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
             );
           })}
 
+          {verticalInsertLineTopPx != null && (
+            <div
+              style={{
+                position: 'absolute',
+                left: 0,
+                right: 0,
+                top: Math.max(0, verticalInsertLineTopPx - 1.5),
+                height: 3,
+                background: 'var(--accent)',
+                boxShadow: '0 0 8px color-mix(in srgb, var(--accent) 70%, transparent)',
+                pointerEvents: 'none',
+                zIndex: 5
+              }}
+            >
+              <span
+                style={{
+                  position: 'absolute',
+                  left: 3,
+                  top: -2.5,
+                  width: 8,
+                  height: 8,
+                  borderRadius: '50%',
+                  background: 'var(--accent)',
+                  border: '1.5px solid var(--surface)'
+                }}
+              />
+            </div>
+          )}
+
           {/* Subtitle Track Header */}
           <div
             onClick={() => onSelectSubtitleCue?.(selectedSubtitleCueID, false)}
@@ -2313,7 +2533,7 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                     padding: '0 4px',
                     borderRadius: 3,
                     background: 'rgba(168, 85, 247, 0.22)',
-                    color: '#D8B4FE'
+                    color: 'var(--fx-purple)'
                   }}
                 >
                   局部改字
@@ -2340,19 +2560,23 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
           {/* Main Video Track Header */}
           <div
             style={{
-              height: 46,
+              height: MAIN_TRACK_HEIGHT,
               padding: '0 8px',
               borderBottom: '1px solid var(--border)',
               background: 'var(--card)',
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',
+              gap: 6,
               fontSize: 11.5,
               fontWeight: 600
             }}
           >
-            <span>主视频轨</span>
-            <span style={{ fontSize: 10.5, fontWeight: 400, color: 'var(--text-tertiary)' }}>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
+              <Film size={12} color="var(--accent)" style={{ flexShrink: 0 }} />
+              <span>主视频轨</span>
+            </span>
+            <span style={{ fontSize: 10.5, fontWeight: 400, color: 'var(--text-tertiary)', flexShrink: 0 }}>
               {baseItem ? `${segments.length} 段` : '无视频'}
             </span>
           </div>
@@ -2441,17 +2665,23 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
               }}
             >
               {/* Visual Effect Track Lanes (grouped by shared trackID) */}
-            {visualTracksDesc.map((track) => {
+            {visualTracksDesc.map((track, trackIdx) => {
               const rowHeight = track.subRowCount * 30;
               const outOfBoundsClips: EffectsLayer[] = [];
+              const rowHasVerticalDrag =
+                verticalDragState != null &&
+                track.clips.some((c) => verticalDraggedIDSet.has(c.id));
 
               return (
                 <div
                   key={track.trackID}
+                  data-visual-track-index={trackIdx}
+                  data-visual-track-id={track.trackID}
                   style={{
                     height: rowHeight,
                     borderBottom: '1px solid var(--border)',
-                    position: 'relative'
+                    position: 'relative',
+                    zIndex: rowHasVerticalDrag ? 16 : undefined
                   }}
                 >
                   {track.clips.map((layer) => {
@@ -2474,6 +2704,7 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                     const widthPct = Math.max(2.0, (rng.duration / Math.max(0.1, totalDuration)) * 100);
                     const isMultiSel = multiSelectedSet.has(layer.id);
                     const isSel = selectedLayerID === layer.id || isMultiSel;
+                    const isVerticallyDragging = verticalDraggedIDSet.has(layer.id);
                     const subRow = track.clipSubRows.get(layer.id) ?? 0;
 
                     const timingTag =
@@ -2486,9 +2717,33 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                             : `${rng.start.toFixed(1)}-${rng.end.toFixed(1)}s`;
 
                     return (
+                      <React.Fragment key={layer.id}>
+                        {isVerticallyDragging && (
+                          <div
+                            style={{
+                              position: 'absolute',
+                              left: `${leftPct}%`,
+                              width: `calc(${widthPct}% - 1px)`,
+                              minWidth: 10,
+                              top: subRow * 30 + 3,
+                              height: 24,
+                              borderRadius: 5,
+                              border: '1px dashed color-mix(in srgb, var(--accent) 65%, transparent)',
+                              background: 'color-mix(in srgb, var(--accent) 8%, transparent)',
+                              pointerEvents: 'none',
+                              zIndex: 1
+                            }}
+                          />
+                        )}
                       <div
-                        key={layer.id}
                         data-clip-layer-id={layer.id}
+                        title={
+                          layer.locked
+                            ? '已锁定，解锁后可拖动调整时间或上下换层'
+                            : layer.timingMode === 'fullDuration'
+                              ? '上下拖动可调整图层层级（全片常驻）'
+                              : '左右拖动调整时间，上下拖动调整图层层级'
+                        }
                         onMouseDown={(e) => startClipDrag(e, layer, 'move')}
                         onContextMenu={(e) => {
                           e.preventDefault();
@@ -2505,19 +2760,33 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                           height: 24,
                           borderRadius: 5,
                           background: `color-mix(in srgb, ${color} 24%, var(--card))`,
-                          border: isSel ? '1.5px solid var(--accent)' : `1px solid ${color}`,
-                          boxShadow: isMultiSel
-                            ? '0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent)'
-                            : undefined,
-                          opacity: layer.visible ? 1 : 0.4,
+                          border:
+                            isVerticallyDragging || isSel
+                              ? '1.5px solid var(--accent)'
+                              : `1px solid ${color}`,
+                          boxShadow: isVerticallyDragging
+                            ? '0 6px 18px rgba(0, 0, 0, 0.36), 0 0 0 1px color-mix(in srgb, var(--accent) 60%, transparent)'
+                            : isMultiSel
+                              ? '0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent)'
+                              : undefined,
+                          transform:
+                            isVerticallyDragging && verticalDragState
+                              ? `translateY(${verticalDragState.deltaY}px)`
+                              : undefined,
+                          opacity: isVerticallyDragging ? 0.9 : layer.visible ? 1 : 0.4,
                           padding: '0 10px 0 10px',
                           display: 'flex',
                           alignItems: 'center',
                           justifyContent: 'space-between',
                           gap: 6,
                           overflow: 'hidden',
-                          zIndex: isSel ? 4 : 1,
-                          cursor: layer.locked || layer.timingMode === 'fullDuration' ? 'pointer' : 'grab'
+                          zIndex: isVerticallyDragging ? 16 : isSel ? 4 : 1,
+                          pointerEvents: isVerticallyDragging ? 'none' : undefined,
+                          cursor: layer.locked
+                            ? 'pointer'
+                            : isVerticallyDragging
+                              ? 'grabbing'
+                              : 'grab'
                         }}
                       >
                         {/* Left edge trim handle */}
@@ -2553,7 +2822,7 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                                 padding: '0 3px',
                                 borderRadius: 3,
                                 background: 'rgba(168, 85, 247, 0.25)',
-                                color: '#D8B4FE'
+                                color: 'var(--fx-purple)'
                               }}
                             >
                               动效
@@ -2638,6 +2907,7 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                           />
                         )}
                       </div>
+                      </React.Fragment>
                     );
                   })}
 
@@ -2685,6 +2955,44 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
               );
             })}
 
+            {verticalInsertLineTopPx != null && verticalDragState && (
+              <div
+                data-vertical-insert-indicator="true"
+                style={{
+                  position: 'absolute',
+                  left: 0,
+                  right: 0,
+                  top: Math.max(0, verticalInsertLineTopPx - 1.5),
+                  height: 3,
+                  background: 'var(--accent)',
+                  boxShadow: '0 0 8px color-mix(in srgb, var(--accent) 70%, transparent)',
+                  pointerEvents: 'none',
+                  zIndex: 17
+                }}
+              >
+                {verticalDragState.label && (
+                  <span
+                    style={{
+                      position: 'absolute',
+                      left: Math.max(8, viewportScrollLeft + 10),
+                      top: verticalInsertLineTopPx <= 14 ? 5 : -19,
+                      padding: '1px 7px',
+                      borderRadius: 4,
+                      background: 'var(--accent)',
+                      color: 'var(--accent-contrast)',
+                      fontSize: 10,
+                      fontWeight: 700,
+                      lineHeight: '15px',
+                      whiteSpace: 'nowrap',
+                      boxShadow: '0 2px 8px rgba(0, 0, 0, 0.35)'
+                    }}
+                  >
+                    {verticalDragState.label}
+                  </span>
+                )}
+              </div>
+            )}
+
             {/* Subtitle Track Lane */}
             <div
               style={{
@@ -2711,10 +3019,10 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                     pointerEvents: 'none'
                   }}
                 >
-                  字幕轨为空 · 可在左侧「字幕」页点击 AI 识别 / 导入 SRT，或点上方「+加字幕 / +遮盖改字」
+                  字幕轨为空 · 可在左侧「字幕」页点击 AI 识别 / 导入 SRT，或手动「加一句 / 遮盖改字」
                 </div>
               ) : (
-                subtitleCues.map((cue) => {
+                visibleSubtitleCues.map((cue) => {
                   const effStart =
                     cueDragPreview && cueDragPreview.cueID === cue.id
                       ? cueDragPreview.start
@@ -2724,8 +3032,12 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                       ? cueDragPreview.end
                       : cue.end;
                   const dur = Math.max(0.12, effEnd - effStart);
-                  const lp = (effStart / Math.max(0.1, totalDuration)) * 100;
-                  const wp = Math.max(1.8, (dur / Math.max(0.1, totalDuration)) * 100);
+                  const rawLp = (effStart / Math.max(0.1, totalDuration)) * 100;
+                  const lp = Math.max(0, Math.min(98.2, rawLp));
+                  const wp = Math.max(
+                    1.2,
+                    Math.min(100 - lp, Math.max(1.8, (dur / Math.max(0.1, totalDuration)) * 100))
+                  );
                   const isSel = selectedSubtitleCueID === cue.id;
                   const isPatched = cue.enabled && cue.coverOriginal;
                   const accent = isPatched ? '#A855F7' : '#06B6D4';
@@ -2749,7 +3061,7 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                           ? `color-mix(in srgb, ${accent} 24%, var(--card))`
                           : 'color-mix(in srgb, var(--surface) 75%, transparent)',
                         border: isSel
-                          ? `1.5px solid ${isPatched ? '#C084FC' : 'var(--accent)'}`
+                          ? `1.5px solid ${isPatched ? 'var(--fx-purple-accent)' : 'var(--accent)'}`
                           : cue.enabled
                             ? `1px solid ${accent}`
                             : '1px dashed var(--border)',
@@ -2784,7 +3096,7 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                             padding: '0 3px',
                             borderRadius: 3,
                             background: 'rgba(168, 85, 247, 0.3)',
-                            color: '#E9D5FF',
+                            color: 'var(--fx-purple-strong)',
                             flexShrink: 0
                           }}
                         >
@@ -2825,7 +3137,7 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
             {/* Main Video Track Lane */}
             <div
               style={{
-                height: 46,
+                height: MAIN_TRACK_HEIGHT,
                 borderBottom: '1px solid var(--border)',
                 background: 'color-mix(in srgb, var(--surface) 60%, transparent)',
                 position: 'relative'
@@ -2845,8 +3157,8 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                         left: `${lp}%`,
                         width: `${wp}%`,
                         top: 0,
-                        height: 6,
-                        background: 'color-mix(in srgb, var(--accent) 45%, transparent)',
+                        height: 3,
+                        background: 'color-mix(in srgb, var(--accent) 55%, transparent)',
                         borderLeft: '1px solid var(--accent)',
                         borderRight: '1px solid var(--accent)',
                         zIndex: 2,
@@ -2876,21 +3188,13 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                     const wp = (effLen / displayTotal) * 100;
                     acc += effLen;
                     const isSel = idx === selectedSegmentIdx;
-
-                    // Slice real base video waveform peaks matching this segment's [start, end]
-                    const segPeaks =
-                      baseWaveform.length > 0
-                        ? baseWaveform.slice(
-                            Math.max(0, Math.floor((seg.start / rawDur) * baseWaveform.length)),
-                            Math.max(
-                              Math.floor((seg.start / rawDur) * baseWaveform.length) + 1,
-                              Math.min(
-                                baseWaveform.length,
-                                Math.ceil((seg.end / rawDur) * baseWaveform.length)
-                              )
-                            )
-                          )
-                        : [];
+                    const segLeftPx = (lp / 100) * lanesWidthPx;
+                    const segWidthPx = Math.max(12, (wp / 100) * lanesWidthPx - 2);
+                    const borderSize = isSel ? 4 : 2;
+                    const videoStripH = Math.max(
+                      24,
+                      MAIN_TRACK_HEIGHT - MAIN_CLIP_PAD_TOP - MAIN_CLIP_PAD_BOTTOM - borderSize
+                    );
 
                     const startSegTrim = (
                       ev: React.MouseEvent,
@@ -2955,18 +3259,17 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                           position: 'absolute',
                           left: `${lp}%`,
                           width: `calc(${wp}% - 2px)`,
-                          top: 6,
-                          bottom: 4,
+                          top: MAIN_CLIP_PAD_TOP,
+                          bottom: MAIN_CLIP_PAD_BOTTOM,
                           borderRadius: 5,
-                          padding: '0 10px',
-                          background: isSel
-                            ? 'color-mix(in srgb, var(--accent) 20%, var(--card))'
-                            : 'var(--card)',
-                          border: isSel ? '1.5px solid var(--accent)' : '1px solid var(--border)',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: 6,
+                          padding: 0,
+                          background: '#0D1117',
+                          border: isSel
+                            ? '2px solid var(--accent)'
+                            : '1px solid color-mix(in srgb, var(--text-primary) 24%, transparent)',
+                          boxShadow: isSel
+                            ? '0 0 0 1px color-mix(in srgb, var(--accent) 42%, transparent), 0 1px 4px rgba(0, 0, 0, 0.22)'
+                            : '0 1px 2px rgba(0, 0, 0, 0.14)',
                           cursor: isScrubbing ? 'grabbing' : 'pointer',
                           overflow: 'hidden'
                         }}
@@ -2976,14 +3279,121 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                           segStart={seg.start}
                           segEnd={seg.end}
                           rawDuration={rawDur}
-                          tileCount={Math.max(2, Math.round(((wp / 100) * lanesWidthPx) / 30))}
+                          segmentWidthPx={segWidthPx}
+                          stripHeightPx={videoStripH}
+                          viewportLeftInSegmentPx={viewportScrollLeft - segLeftPx}
+                          viewportWidthPx={baseLanesWidth}
                           muted={seg.muted}
                         />
-                        <WaveformStrip
-                          peaks={segPeaks}
-                          color={seg.muted ? 'var(--text-tertiary)' : 'var(--accent)'}
-                          opacity={seg.muted ? 0.16 : 0.34}
-                        />
+
+                        {/* Compact Floating High-Contrast Corner Pills */}
+                        <div
+                          style={{
+                            position: 'absolute',
+                            top: 2,
+                            left: 9,
+                            right: 9,
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 4,
+                            pointerEvents: 'none',
+                            zIndex: 2
+                          }}
+                        >
+                          <span
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 4,
+                              minWidth: 0,
+                              maxWidth: segWidthPx >= 95 ? '76%' : '100%'
+                            }}
+                          >
+                            <span
+                              className="truncate"
+                              style={{
+                                padding: '0 5px',
+                                borderRadius: 3,
+                                background: 'rgba(8, 12, 18, 0.68)',
+                                backdropFilter: 'blur(3px)',
+                                border: '1px solid rgba(255, 255, 255, 0.14)',
+                                color: '#F8FAFC',
+                                fontSize: 9.5,
+                                fontWeight: 600,
+                                lineHeight: '14px',
+                                textShadow: '0 1px 1px rgba(0, 0, 0, 0.45)'
+                              }}
+                            >
+                              {segWidthPx >= 64
+                                ? `段 ${idx + 1} · ${clock(seg.start)}~${clock(seg.end)}`
+                                : `段 ${idx + 1}`}
+                            </span>
+                            {seg.muted && (
+                              <span
+                                style={{
+                                  flexShrink: 0,
+                                  padding: '0 4px',
+                                  borderRadius: 3,
+                                  background: 'rgba(220, 38, 38, 0.88)',
+                                  border: '1px solid rgba(255, 255, 255, 0.18)',
+                                  color: '#FFFFFF',
+                                  fontSize: 9,
+                                  fontWeight: 700,
+                                  lineHeight: '14px'
+                                }}
+                              >
+                                静音
+                              </span>
+                            )}
+                          </span>
+
+                          {segWidthPx >= 95 && (
+                            <span
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 4,
+                                flexShrink: 0
+                              }}
+                            >
+                              {Math.abs(segRate - 1) > 0.005 && (
+                                <span
+                                  className="mono"
+                                  style={{
+                                    fontSize: 9,
+                                    fontWeight: 700,
+                                    padding: '0 4px',
+                                    borderRadius: 3,
+                                    background: 'var(--accent)',
+                                    color: 'var(--accent-contrast)',
+                                    lineHeight: '14px'
+                                  }}
+                                >
+                                  {formatPlaybackRate(segRate)}
+                                </span>
+                              )}
+                              <span
+                                className="mono"
+                                style={{
+                                  fontSize: 9,
+                                  fontWeight: 600,
+                                  padding: '0 4px',
+                                  borderRadius: 3,
+                                  background: 'rgba(8, 12, 18, 0.68)',
+                                  backdropFilter: 'blur(3px)',
+                                  border: '1px solid rgba(255, 255, 255, 0.14)',
+                                  color: 'rgba(248, 250, 252, 0.92)',
+                                  lineHeight: '14px'
+                                }}
+                              >
+                                {effLen.toFixed(1)}s
+                              </span>
+                            </span>
+                          )}
+                        </div>
+
+                        {/* Left Edge Trim Handle */}
                         <div
                           onMouseDown={(ev) => startSegTrim(ev, 'left')}
                           title="拖动左边缘掐头裁剪"
@@ -2995,34 +3405,27 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                             width: 7,
                             cursor: 'ew-resize',
                             background: isSel ? 'var(--accent)' : 'transparent',
-                            opacity: 0.65,
-                            zIndex: 2
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            zIndex: 4
                           }}
-                        />
-                        <span className="truncate" style={{ fontSize: 11, fontWeight: 500, position: 'relative', zIndex: 1 }}>
-                          段 {idx + 1}（{clock(seg.start)}~{clock(seg.end)}）
-                          {seg.muted ? ' [静音]' : ''}
-                        </span>
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0, position: 'relative', zIndex: 1 }}>
-                          {Math.abs(segRate - 1) > 0.005 && (
+                        >
+                          {isSel && (
                             <span
-                              className="mono"
                               style={{
-                                fontSize: 9.5,
-                                fontWeight: 700,
-                                padding: '0 4px',
-                                borderRadius: 3,
-                                background: 'color-mix(in srgb, var(--accent) 24%, transparent)',
-                                color: 'var(--accent)'
+                                width: 2,
+                                height: 14,
+                                borderRadius: 1,
+                                background: 'var(--accent-contrast)',
+                                opacity: 0.85,
+                                pointerEvents: 'none'
                               }}
-                            >
-                              {formatPlaybackRate(segRate)}
-                            </span>
+                            />
                           )}
-                          <span className="mono" style={{ fontSize: 10, color: 'var(--text-tertiary)' }}>
-                            {effLen.toFixed(1)}s
-                          </span>
-                        </span>
+                        </div>
+
+                        {/* Right Edge Trim Handle */}
                         <div
                           onMouseDown={(ev) => startSegTrim(ev, 'right')}
                           title="拖动右边缘去尾裁剪"
@@ -3034,10 +3437,25 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                             width: 7,
                             cursor: 'ew-resize',
                             background: isSel ? 'var(--accent)' : 'transparent',
-                            opacity: 0.65,
-                            zIndex: 2
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            zIndex: 4
                           }}
-                        />
+                        >
+                          {isSel && (
+                            <span
+                              style={{
+                                width: 2,
+                                height: 14,
+                                borderRadius: 1,
+                                background: 'var(--accent-contrast)',
+                                opacity: 0.85,
+                                pointerEvents: 'none'
+                              }}
+                            />
+                          )}
+                        </div>
                       </div>
                     );
                   });
@@ -3365,14 +3783,6 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
               ? visualTracksDesc.find((t) => t.trackID === getLayerTrackID(ctxLayer)) ?? null
               : null;
           const ctxIsMultiTrack = Boolean(ctxTrack && ctxTrack.clips.length > 1);
-          const menuX = Math.min(
-            layerContextMenu.x,
-            (typeof window !== 'undefined' ? window.innerWidth : 1280) - 208
-          );
-          const menuY = Math.min(
-            layerContextMenu.y,
-            (typeof window !== 'undefined' ? window.innerHeight : 800) - 270
-          );
           const menuBtnStyle: React.CSSProperties = {
             width: '100%',
             padding: '5px 10px',
@@ -3387,11 +3797,14 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
           };
           return (
             <div
+              ref={clampedLayerMenu.ref}
               onMouseDown={(e) => e.stopPropagation()}
               style={{
                 position: 'fixed',
-                left: Math.max(8, menuX),
-                top: Math.max(8, menuY),
+                left: clampedLayerMenu.left,
+                top: clampedLayerMenu.top,
+                maxHeight: clampedLayerMenu.maxHeight,
+                overflowY: 'auto',
                 zIndex: 1800,
                 width: 200,
                 padding: 5,

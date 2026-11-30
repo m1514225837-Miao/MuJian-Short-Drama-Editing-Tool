@@ -8,9 +8,11 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
 
 function run(cmd, args, options = {}) {
+  // Always run with shell: false so Windows workspace paths containing spaces never break (BUG-072)
   const res = spawnSync(cmd, args, {
     cwd: ROOT,
     stdio: 'inherit',
+    shell: false,
     ...options
   });
   if (res.error) throw res.error;
@@ -53,8 +55,7 @@ function findCachedElevateExe() {
 }
 
 function prepareArm64NsisDir(brewNsis) {
-  const mergedDir = path.join(os.tmpdir(), 'dramacut-nsis-arm64');
-  fs.rmSync(mergedDir, { recursive: true, force: true });
+  const mergedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dramacut-nsis-arm64-'));
   fs.mkdirSync(path.join(mergedDir, 'mac'), { recursive: true });
 
   for (const item of ['Contrib', 'Include', 'Plugins', 'Stubs', 'nsisconf.nsh']) {
@@ -76,40 +77,59 @@ function prepareArm64NsisDir(brewNsis) {
   return { mergedDir, hasElevate };
 }
 
-function checkWinRuntime() {
+function checkWinRuntime(allowMissing = false) {
   const binDir = path.join(ROOT, 'resources', 'runtime', 'win32-x64', 'bin');
   const required = ['ffmpeg.exe', 'ffprobe.exe', 'whisper-cli.exe'];
-  const missing = required.filter((name) => !fs.existsSync(path.join(binDir, name)));
+  const missing = required.filter((name) => {
+    const full = path.join(binDir, name);
+    try {
+      const st = fs.statSync(full);
+      return !st.isFile() || st.size <= 0;
+    } catch {
+      return true;
+    }
+  });
   if (missing.length > 0) {
-    console.warn(`[dist:win] 警告：${binDir} 缺少 Windows 运行时组件：${missing.join(', ')}`);
-    console.warn('[dist:win] 如需完整剪辑与离线语音转录功能，请先运行：npm run fetch:runtime -- --platform win32-x64');
+    const msg = `[dist:win] 错误：${binDir} 缺少 Windows 运行时组件：${missing.join(', ')}`;
+    console.error(msg);
+    console.error('[dist:win] 请先运行：npm run fetch:runtime -- --platform win32-x64（或传入 --allow-missing-runtime 强制跳过）');
+    if (!allowMissing) {
+      process.exit(1);
+    }
   }
 }
 
 function main() {
   const extraArgs = process.argv.slice(2);
   const skipBuild = extraArgs.includes('--skip-build');
-  const builderExtraArgs = extraArgs.filter((arg) => arg !== '--skip-build');
-
-  checkWinRuntime();
-
-  if (!skipBuild) {
-    const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-    run(npmBin, ['run', 'build']);
-  }
-
-  const builderBin = path.join(
-    ROOT,
-    'node_modules',
-    '.bin',
-    process.platform === 'win32' ? 'electron-builder.cmd' : 'electron-builder'
+  const allowMissingRuntime =
+    extraArgs.includes('--allow-missing-runtime') ||
+    process.env.DRAMACUT_ALLOW_MISSING_RUNTIME === '1';
+  const builderExtraArgs = extraArgs.filter(
+    (arg) => arg !== '--skip-build' && arg !== '--allow-missing-runtime'
   );
 
-  const args = ['--win', 'nsis', 'portable', '--x64', ...builderExtraArgs];
-  const env = { ...process.env };
+  checkWinRuntime(allowMissingRuntime);
+
+  if (!skipBuild) {
+    if (process.platform === 'win32') {
+      run(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'npm', 'run', 'build']);
+    } else {
+      run('npm', ['run', 'build']);
+    }
+  }
+
+  // Invoke electron-builder JS CLI directly through Node so spaces in ROOT path never fail on Windows (BUG-072)
+  const builderCli = path.join(ROOT, 'node_modules', 'electron-builder', 'cli.js');
+  const args = [builderCli, '--win', 'nsis', 'portable', '--x64', ...builderExtraArgs];
+  const env = {
+    ...process.env,
+    ...(allowMissingRuntime ? { DRAMACUT_ALLOW_MISSING_RUNTIME: '1' } : {})
+  };
 
   // On Apple Silicon macOS without Rosetta 2 (or when Homebrew ARM64 makensis is present),
   // bypass Intel x86_64 wine64/makensis by using pure-JS resedit + native ARM64 makensis.
+  let tempNsisDir = null;
   if (process.platform === 'darwin' && process.arch === 'arm64' && !hasRosetta2()) {
     const brewNsis = findHomebrewNsis();
     if (!brewNsis) {
@@ -120,18 +140,29 @@ function main() {
       process.exit(1);
     }
     const { mergedDir, hasElevate } = prepareArm64NsisDir(brewNsis);
+    tempNsisDir = mergedDir;
     env.ELECTRON_BUILDER_NSIS_DIR = mergedDir;
+    env.DRAMACUT_USE_RESEDIT = '1';
     args.push('-c.win.signAndEditExecutable=false');
     args.push('-c.nsis.warningsAsErrors=false');
     args.push('-c.portable.warningsAsErrors=false');
-    args.push(`-c.afterPack=${path.join(ROOT, 'scripts', 'after-pack-win-resedit.cjs')}`);
     if (!hasElevate) {
       args.push('-c.nsis.packElevateHelper=false');
     }
     console.log(`[dist:win] 检测到 Apple Silicon Mac（无 Rosetta 2），自动启用 ARM64 原生 makensis + resedit 方案。`);
   }
 
-  run(builderBin, args, { env });
+  try {
+    run(process.execPath, args, { env });
+  } finally {
+    if (tempNsisDir) {
+      try {
+        fs.rmSync(tempNsisDir, { recursive: true, force: true });
+      } catch {
+        // ignore cleanup error
+      }
+    }
+  }
 }
 
 main();

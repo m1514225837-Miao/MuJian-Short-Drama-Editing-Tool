@@ -4,10 +4,21 @@ import type { EffectsTimelineMarker, VideoFilmstripInfo } from '@shared/types';
 import { clock } from '@shared/theme';
 import { subscribeRendererMediaCacheCleared } from './MediaCover';
 
+const MAX_FILMSTRIP_CACHE = 80;
 const filmstripCache = new Map<string, VideoFilmstripInfo | null>();
 const filmstripPending = new Map<string, Promise<VideoFilmstripInfo | null>>();
 
-export function useVideoFilmstrip(filePath: string | null | undefined, frameCount = 16): VideoFilmstripInfo | null {
+function setFilmstripCacheEntry(key: string, value: VideoFilmstripInfo | null): void {
+  if (filmstripCache.has(key)) {
+    filmstripCache.delete(key);
+  } else if (filmstripCache.size >= MAX_FILMSTRIP_CACHE) {
+    const oldest = filmstripCache.keys().next().value;
+    if (oldest !== undefined) filmstripCache.delete(oldest);
+  }
+  filmstripCache.set(key, value);
+}
+
+export function useVideoFilmstrip(filePath: string | null | undefined, frameCount = 36): VideoFilmstripInfo | null {
   const key = filePath ? `${filePath}::${frameCount}` : '';
   const [cacheEpoch, setCacheEpoch] = useState(0);
   const [info, setInfo] = useState<VideoFilmstripInfo | null>(() =>
@@ -38,7 +49,7 @@ export function useVideoFilmstrip(filePath: string | null | undefined, frameCoun
       promise = window.dramacut
         .getVideoFilmstrip(filePath, frameCount)
         .then((res) => {
-          if (res) filmstripCache.set(key, res);
+          if (res) setFilmstripCacheEntry(key, res);
           return res;
         })
         .catch(() => null)
@@ -63,30 +74,92 @@ export const SegmentFilmstripBackdrop: React.FC<{
   segStart: number;
   segEnd: number;
   rawDuration: number;
-  tileCount: number;
+  segmentWidthPx: number;
+  stripHeightPx: number;
+  viewportLeftInSegmentPx?: number;
+  viewportWidthPx?: number;
   muted?: boolean;
-}> = ({ filmstrip, segStart, segEnd, rawDuration, tileCount, muted = false }) => {
-  if (!filmstrip || !filmstrip.spriteUrl || filmstrip.frameCount <= 0) return null;
+}> = ({
+  filmstrip,
+  segStart,
+  segEnd,
+  rawDuration,
+  segmentWidthPx,
+  stripHeightPx,
+  viewportLeftInSegmentPx,
+  viewportWidthPx,
+  muted = false
+}) => {
+  if (!filmstrip || !filmstrip.spriteUrl || filmstrip.frameCount <= 0) {
+    return (
+      <div
+        style={{
+          position: 'absolute',
+          inset: 0,
+          pointerEvents: 'none',
+          backgroundColor: '#11161F',
+          backgroundImage:
+            'repeating-linear-gradient(90deg, transparent 0px, transparent 35px, rgba(255, 255, 255, 0.05) 35px, rgba(255, 255, 255, 0.05) 36px)',
+          zIndex: 0
+        }}
+      />
+    );
+  }
+
   const safeRawDur = Math.max(0.1, rawDuration || filmstrip.duration || 1);
   const segSpan = Math.max(0.05, segEnd - segStart);
-  const count = Math.max(1, Math.min(36, Math.round(tileCount)));
   const N = filmstrip.frameCount;
+  const frameAspect =
+    filmstrip.frameWidth > 0 && filmstrip.frameHeight > 0
+      ? filmstrip.frameWidth / filmstrip.frameHeight
+      : 2 / 3;
+  const safeStripH = Math.max(24, stripHeightPx);
+  const tileW = Math.max(18, Math.round(safeStripH * frameAspect));
+  const safeSegW = Math.max(1, segmentWidthPx);
+  const totalTiles = Math.max(1, Math.ceil(safeSegW / tileW));
+
+  const overscanPx = 400;
+  let firstIdx = 0;
+  let lastIdx = totalTiles - 1;
+  if (viewportLeftInSegmentPx != null && viewportWidthPx != null) {
+    const visStartPx = Math.max(0, viewportLeftInSegmentPx - overscanPx);
+    const visEndPx = Math.min(safeSegW, viewportLeftInSegmentPx + viewportWidthPx + overscanPx);
+    if (visEndPx <= 0 || visStartPx >= safeSegW) {
+      return (
+        <div
+          style={{
+            position: 'absolute',
+            inset: 0,
+            backgroundColor: '#0D1117',
+            pointerEvents: 'none',
+            zIndex: 0
+          }}
+        />
+      );
+    }
+    firstIdx = Math.max(0, Math.floor(visStartPx / tileW));
+    lastIdx = Math.min(totalTiles - 1, Math.ceil(visEndPx / tileW));
+  }
+
+  const tileCount = Math.max(0, lastIdx - firstIdx + 1);
 
   return (
     <div
       style={{
         position: 'absolute',
         inset: 0,
-        display: 'flex',
         overflow: 'hidden',
         pointerEvents: 'none',
-        opacity: muted ? 0.22 : 0.42,
-        filter: muted ? 'grayscale(0.75)' : undefined,
+        backgroundColor: '#0D1117',
+        opacity: muted ? 0.92 : 1,
         zIndex: 0
       }}
     >
-      {Array.from({ length: count }, (_, idx) => {
-        const sampleT = segStart + ((idx + 0.5) / count) * segSpan;
+      {Array.from({ length: tileCount }, (_, offset) => {
+        const idx = firstIdx + offset;
+        const tileCenterPx = totalTiles === 1 ? safeSegW * 0.5 : Math.min(safeSegW, (idx + 0.5) * tileW);
+        const fracInSeg = Math.max(0, Math.min(1, tileCenterPx / safeSegW));
+        const sampleT = segStart + fracInSeg * segSpan;
         const ratio = Math.max(0, Math.min(0.9999, sampleT / safeRawDur));
         const frameIdx = Math.max(0, Math.min(N - 1, Math.floor(ratio * N)));
         const posX = N > 1 ? (frameIdx / (N - 1)) * 100 : 0;
@@ -94,13 +167,16 @@ export const SegmentFilmstripBackdrop: React.FC<{
           <div
             key={idx}
             style={{
-              flex: 1,
+              position: 'absolute',
+              left: idx * tileW,
+              top: 0,
+              width: tileW,
               height: '100%',
               backgroundImage: `url("${filmstrip.spriteUrl}")`,
               backgroundSize: `${N * 100}% 100%`,
               backgroundPosition: `${posX}% 50%`,
               backgroundRepeat: 'no-repeat',
-              borderRight: idx < count - 1 ? '1px solid rgba(0, 0, 0, 0.22)' : undefined
+              boxShadow: idx < totalTiles - 1 ? 'inset -1px 0 0 rgba(0, 0, 0, 0.36)' : undefined
             }}
           />
         );
@@ -109,8 +185,8 @@ export const SegmentFilmstripBackdrop: React.FC<{
         style={{
           position: 'absolute',
           inset: 0,
-          background:
-            'linear-gradient(180deg, rgba(8,12,20,0.48) 0%, rgba(8,12,20,0.18) 55%, rgba(8,12,20,0.52) 100%)'
+          boxShadow: 'inset 0 1px 0 rgba(255, 255, 255, 0.08)',
+          pointerEvents: 'none'
         }}
       />
     </div>
@@ -190,7 +266,7 @@ export const MarkerEditorPopover: React.FC<{
               height: 16,
               borderRadius: '50%',
               background: sw,
-              border: color === sw ? '2px solid #FFFFFF' : '1px solid rgba(255,255,255,0.2)',
+              border: color === sw ? '2px solid var(--text-primary)' : '1px solid var(--border)',
               boxShadow: color === sw ? `0 0 0 1.5px ${sw}` : undefined
             }}
           />

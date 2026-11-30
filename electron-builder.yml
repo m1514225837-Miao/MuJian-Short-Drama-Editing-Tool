@@ -1,6 +1,7 @@
 appId: studio.dramacut.crossplatform
 productName: 幕剪
 copyright: Copyright © 2026 DramaCut Studio
+afterPack: scripts/after-pack-common.cjs
 directories:
   output: release
   buildResources: resources
@@ -18,8 +19,14 @@ extraResources:
       - "!**/.*"
   - from: resources/第三方许可
     to: 第三方许可
+  - from: resources/icons
+    to: icons
+    filter:
+      - "icon.png"
+      - "icon.ico"
 mac:
-  identity: "-"
+  # Use `null` for unsigned/ad-hoc builds so electron-builder doesn't substring-match "-" against Keychain certs (BUG-080)
+  identity: null
   category: public.app-category.video
   icon: resources/icons/icon.icns
   darkModeSupport: true

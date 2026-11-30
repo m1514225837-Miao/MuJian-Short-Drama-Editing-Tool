@@ -34,8 +34,9 @@ export interface DualLaneQueueCallbacks {
     signal: AbortSignal,
     reportPhase: (phase: string) => void
   ) => Promise<void>;
-  onBeforeJob?: (job: QueuedJob, lane: TaskLane) => Promise<void>;
+  onBeforeJob?: (job: QueuedJob, lane: TaskLane, signal: AbortSignal) => Promise<void>;
   onJobError: (job: QueuedJob, lane: TaskLane, err: unknown, isCancel: boolean) => void;
+  onJobSettled?: (job: QueuedJob) => void;
   onStructureChanged: () => void;
   onProgressEvent?: (evt: JobProgressEvent) => void;
   getWhisperDownload?: () => WhisperDownloadProgress | null;
@@ -157,14 +158,17 @@ export class DualLaneQueueCoordinator {
     const idx = queue.findIndex((j) => j.id === jobID);
     if (idx >= 0) {
       const removed = queue.splice(idx, 1)[0];
+      this.cb.onJobSettled?.(removed);
       return { kind: 'queued', job: removed };
     }
     return { kind: 'missing' };
   }
 
   reportJobPhase(jobID: string, lane: TaskLane, phase: string, force = false): void {
+    if (this.disposed) return;
     const active = this.activeByLane[lane];
     if (active && active.job.id === jobID) {
+      if (active.stopRequested) return;
       active.phase = phase;
     }
     this.scheduleProgressEmit({ jobID, lane, phase }, force);
@@ -172,6 +176,43 @@ export class DualLaneQueueCoordinator {
 
   reportAuxiliaryProgress(phase: string, force = false): void {
     this.scheduleProgressEmit({ phase }, force);
+  }
+
+  /**
+   * Cancels all running and queued jobs across both lanes without permanently
+   * disposing the coordinator, so subsequent jobs can still run if the app
+   * remains alive (e.g. macOS window close or tray resume).
+   */
+  cancelAllJobs(): number {
+    if (this.disposed) return 0;
+    let affected = 0;
+    const activeIds = new Set<string>();
+    for (const lane of ['ai', 'render'] as const) {
+      const active = this.activeByLane[lane];
+      if (active) {
+        activeIds.add(active.job.id);
+        active.stopRequested = true;
+        active.phase = `正在停止「${active.job.title}」…`;
+        active.abortController.abort(new DOMException('已取消', 'AbortError'));
+        affected += 1;
+      }
+    }
+    const queue = this.cb.getQueue();
+    const dropped: QueuedJob[] = [];
+    for (let i = queue.length - 1; i >= 0; i--) {
+      if (!activeIds.has(queue[i].id)) {
+        dropped.push(queue.splice(i, 1)[0]);
+        affected += 1;
+      }
+    }
+    for (const d of dropped) {
+      this.cb.onJobSettled?.(d);
+    }
+    if (affected > 0) {
+      this.cb.onStructureChanged();
+      this.scheduleProgressEmit({ phase: this.getCombinedActivePhase() }, true);
+    }
+    return affected;
   }
 
   abortAll(): void {
@@ -193,7 +234,7 @@ export class DualLaneQueueCoordinator {
     meta: { jobID?: string; lane?: TaskLane; phase: string },
     force = false
   ): void {
-    if (!this.cb.onProgressEvent) return;
+    if (this.disposed || !this.cb.onProgressEvent) return;
     this.lastProgressMeta = meta;
     const now = Date.now();
     if (force || this.throttleMs <= 0 || now - this.lastProgressEmitAt >= this.throttleMs) {
@@ -216,7 +257,7 @@ export class DualLaneQueueCoordinator {
   }
 
   private emitProgressNow(): void {
-    if (!this.cb.onProgressEvent) return;
+    if (this.disposed || !this.cb.onProgressEvent) return;
     this.lastProgressEmitAt = Date.now();
     this.cb.onProgressEvent({
       jobID: this.lastProgressMeta.jobID,
@@ -263,13 +304,18 @@ export class DualLaneQueueCoordinator {
         this.scheduleProgressEmit({ jobID: job.id, lane, phase: job.title }, true);
 
         try {
-          await this.cb.onBeforeJob?.(job, lane);
+          await this.cb.onBeforeJob?.(job, lane, ac.signal);
+          if (ac.signal.aborted || this.disposed) {
+            throw new DOMException('已取消', 'AbortError');
+          }
           await this.cb.executeJob(job, lane, ac.signal, (phase: string) => {
             this.reportJobPhase(job.id, lane, phase, false);
           });
         } catch (err) {
-          const isCancel = (err as Error)?.name === 'AbortError' || ac.signal.aborted;
-          this.cb.onJobError(job, lane, err, isCancel);
+          if (!this.disposed) {
+            const isCancel = (err as Error)?.name === 'AbortError' || ac.signal.aborted;
+            this.cb.onJobError(job, lane, err, isCancel);
+          }
         }
 
         // Remove completed/failed/cancelled job from shared queue by id
@@ -279,8 +325,11 @@ export class DualLaneQueueCoordinator {
           queue.splice(idx, 1);
         }
         this.activeByLane[lane] = null;
-        this.cb.onStructureChanged();
-        this.scheduleProgressEmit({ phase: this.getCombinedActivePhase() }, true);
+        if (!this.disposed) {
+          this.cb.onStructureChanged();
+          this.scheduleProgressEmit({ phase: this.getCombinedActivePhase() }, true);
+        }
+        this.cb.onJobSettled?.(job);
       }
     } finally {
       this.laneRunning[lane] = false;

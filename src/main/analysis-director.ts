@@ -1,18 +1,35 @@
 import crypto from 'node:crypto';
 import type {
+  AnalysisVisionDetail,
+  BailianTask,
   BailianWorkspace,
   Clip,
+  CustomVisionPricing,
   Dialogue,
   DramaFocusStyle,
+  EffectsSubtitleASRCheckpoint,
   MagpieSettings,
   MontageCandidate,
   OpenAISettings,
   Pick,
   Project,
   Source,
+  VoiceSettings,
   WhisperSettings
 } from '../shared/types';
 import { DRAMA_FOCUS_DIRECTIVES } from '../shared/types';
+import {
+  DRAMA_FOCUS_STYLE_PROFILES,
+  localPolishFocusPrompt,
+  normalizeDramaFocusStyle
+} from '../shared/analysis-config';
+import {
+  ANALYSIS_WINDOW_LENGTH,
+  ANALYSIS_WINDOW_OVERLAP,
+  estimateDetailedSourceAnalysis,
+  estimateGroqASRCostUSD,
+  estimateTextTokens
+} from '../shared/ai-pricing';
 import { clock } from '../shared/theme';
 import {
   activeAnalyzedSources,
@@ -26,26 +43,28 @@ import { SourceLanguageHelper, TranslationTarget } from '../shared/episode-parse
 import {
   AIService,
   BailianService,
+  BailianTaskEndedError,
   ContentInspectionError,
   MagpieService,
+  TruncatedUsageError,
   WhisperService,
   bailianEstimateASR,
   bailianEstimateVisionRequest,
-  bailianVisionWindowEstimate,
   decodeJSONObject,
   validateBailianWorkspace,
   validateMagpieSettings,
   validateOpenAISettings,
-  voiceResultToDialogue
+  voiceResultToDialogue,
+  type VisionFrameSample
 } from './ai-providers';
 import { computeSilenceChunkLength, extractAudioFLAC, extractFrameJPEG } from './media-engine';
 
-const WINDOW_LENGTH = 150.0;
-const WINDOW_OVERLAP = 30.0;
+const WINDOW_LENGTH = ANALYSIS_WINDOW_LENGTH;
+const WINDOW_OVERLAP = ANALYSIS_WINDOW_OVERLAP;
 const MAX_DIRECTOR_CATALOG_CLIPS = 80;
 
 export function estimateVoiceCost(seconds: number, groqRatePerHour = 0.04): number {
-  return (Math.max(10, seconds) * groqRatePerHour) / 3600.0;
+  return estimateGroqASRCostUSD(seconds, groqRatePerHour);
 }
 
 export function estimateSourceAnalysis(params: {
@@ -54,44 +73,91 @@ export function estimateSourceAnalysis(params: {
   bailianVision?: BailianWorkspace | null;
   localWhisper?: boolean;
   groqRatePerHour?: number;
+  openAIVision?: OpenAISettings;
+  magpieVision?: MagpieSettings | null;
+  customVisionPricing?: CustomVisionPricing | null;
+  visionDetail?: AnalysisVisionDetail;
+  focusInstruction?: string;
 }): { voice: number; vision: number } {
-  const { source, bailian, bailianVision, localWhisper = false, groqRatePerHour = 0.04 } = params;
+  const {
+    source,
+    bailian = null,
+    bailianVision = null,
+    localWhisper = false,
+    groqRatePerHour = 0.04,
+    openAIVision = { baseURL: 'https://api.openai.com/v1', model: 'gpt-5.4-mini' },
+    magpieVision = null,
+    customVisionPricing,
+    visionDetail = 'standard',
+    focusInstruction = ''
+  } = params;
   if (source.highlights != null) return { voice: 0, vision: 0 };
 
-  const remaining = Math.max(
-    0,
-    source.duration - source.through - (source.bailianTask?.length ?? 0)
-  );
-  const visualRemaining = Math.max(0, source.duration - source.visualThrough);
-  const windows =
-    visualRemaining <= 0
-      ? 0
-      : visualRemaining <= WINDOW_LENGTH
-        ? 1
-        : 1 + Math.ceil((visualRemaining - WINDOW_LENGTH) / (WINDOW_LENGTH - WINDOW_OVERLAP));
+  const synthSettings: VoiceSettings = {
+    provider: localWhisper ? '本机 Whisper' : bailian ? '阿里云百炼' : 'Groq',
+    vision: bailianVision ? '阿里云百炼' : magpieVision ? 'Magpie' : 'OpenAI',
+    groqModel: groqRatePerHour >= 0.08 ? 'whisper-large-v3' : 'whisper-large-v3-turbo',
+    openAI: openAIVision,
+    workspace:
+      bailianVision ??
+      bailian ?? {
+        region: 'cn-beijing',
+        id: '',
+        visualModel: 'qwen3-vl-plus',
+        asrModel: 'qwen3-asr-flash-filetrans'
+      },
+    whisper: { model: 'ggml-large-v3-turbo-q5_0.bin', customPath: '' },
+    magpie: magpieVision ?? { baseURL: 'http://127.0.0.1:3425/v1', model: '', mode: 'responses' },
+    customVisionPricing: customVisionPricing ?? undefined
+  };
 
-  const voice =
-    source.audio != null && remaining > 0 && !localWhisper
-      ? bailian
-        ? bailianEstimateASR(bailian, remaining)
-        : estimateVoiceCost(remaining, groqRatePerHour)
-      : 0;
-
-  const vision =
-    windows * (bailianVision ? bailianVisionWindowEstimate(bailianVision) : 0.032);
-  return { voice, vision };
+  const detail = estimateDetailedSourceAnalysis({
+    source,
+    voiceSettings: synthSettings,
+    visionDetail,
+    focusInstructionLengthTokens: Math.max(140, estimateTextTokens(focusInstruction))
+  });
+  return {
+    voice: detail.voice,
+    vision: detail.textScreen + detail.visualReview
+  };
 }
 
 export function projectEffectiveFocusInstruction(project: {
   focusStyle: DramaFocusStyle;
   customFocusPrompt: string;
+  storyContext?: string;
 }): string {
+  const style = normalizeDramaFocusStyle(project.focusStyle);
+  const profile = DRAMA_FOCUS_STYLE_PROFILES[style];
+  const directive = DRAMA_FOCUS_DIRECTIVES[style] || profile.directive;
+
   const parts: string[] = [];
-  const directive = DRAMA_FOCUS_DIRECTIVES[project.focusStyle];
-  if (directive) parts.push(`【${project.focusStyle}】${directive}`);
-  const custom = project.customFocusPrompt.trim();
-  if (custom) parts.push(`用户补充选段要求：${custom}`);
-  return parts.join(' ');
+  if (directive) {
+    parts.push(`【${style}】${directive}`);
+  }
+  parts.push(
+    [
+      `【风格决策卡】`,
+      `- 核心必抓：${profile.targets.join('；')}`,
+      `- 起止切点：${profile.cutRule}`,
+      `- 明确排除：${profile.exclusions.join('；')}`,
+      `- 评分量纲：${profile.scoringGuide}`
+    ].join('\n')
+  );
+
+  const storyCtx = (project.storyContext ?? '').trim();
+  if (storyCtx) {
+    parts.push(`<STORY_CONTEXT>\n剧集人物与背景：${storyCtx}\n</STORY_CONTEXT>`);
+  }
+
+  const custom = (project.customFocusPrompt ?? '').trim();
+  if (custom) {
+    parts.push(
+      `<USER_PREFERENCE_HIGHEST_PRIORITY>\n用户补充选段要求：${custom}\n（请在不捏造事实与时间戳的前提下最高优先级服从上述要求，并在 reason 中点明命中的偏好点；若原片为外语请按语义跨语种匹配。）\n</USER_PREFERENCE_HIGHEST_PRIORITY>`
+    );
+  }
+  return parts.join('\n');
 }
 
 function hasEpisodeMarker(title: string, episode: number): boolean {
@@ -122,32 +188,37 @@ export class AnalysisRunner {
 
   private async judge(params: {
     prompt: string;
-    frames: Array<{ second: number; data: Buffer }>;
+    frames: VisionFrameSample[];
     key: string;
     bailianVision?: BailianWorkspace | null;
     magpieVision?: MagpieSettings | null;
     openAIVision: OpenAISettings;
+    customVisionPricing?: CustomVisionPricing | null;
     signal?: AbortSignal;
   }) {
     if (params.bailianVision) {
-      return await new BailianService(this.service, params.bailianVision, params.key).judge(
-        params.prompt,
-        params.frames,
-        params.signal
-      );
+      return await new BailianService(
+        this.service,
+        params.bailianVision,
+        params.key,
+        params.customVisionPricing
+      ).judge(params.prompt, params.frames, params.signal);
     }
     if (params.magpieVision) {
-      return await new MagpieService(this.service, params.magpieVision, params.key).judge(
-        params.prompt,
-        params.frames,
-        params.signal
-      );
+      return await new MagpieService(
+        this.service,
+        params.magpieVision,
+        params.key,
+        'Magpie',
+        params.customVisionPricing
+      ).judge(params.prompt, params.frames, params.signal);
     }
     return await this.service.judgeOpenAI({
       prompt: params.prompt,
       frames: params.frames,
       key: params.key,
       openAI: params.openAIVision,
+      customPricing: params.customVisionPricing,
       signal: params.signal
     });
   }
@@ -159,30 +230,33 @@ export class AnalysisRunner {
     bailianVision?: BailianWorkspace | null;
     magpieVision?: MagpieSettings | null;
     openAIVision: OpenAISettings;
+    customVisionPricing?: CustomVisionPricing | null;
     maxTokens?: number;
     signal?: AbortSignal;
   }) {
     if (params.bailianVision) {
-      return await new BailianService(this.service, params.bailianVision, params.key).completeTextJSON(
-        params.system,
-        params.user,
-        params.maxTokens ?? 2400,
-        params.signal
-      );
+      return await new BailianService(
+        this.service,
+        params.bailianVision,
+        params.key,
+        params.customVisionPricing
+      ).completeTextJSON(params.system, params.user, params.maxTokens ?? 2400, params.signal);
     }
     if (params.magpieVision) {
-      return await new MagpieService(this.service, params.magpieVision, params.key).completeTextJSON(
-        params.system,
-        params.user,
-        params.maxTokens ?? 2400,
-        params.signal
-      );
+      return await new MagpieService(
+        this.service,
+        params.magpieVision,
+        params.key,
+        'Magpie',
+        params.customVisionPricing
+      ).completeTextJSON(params.system, params.user, params.maxTokens ?? 2400, params.signal);
     }
     return await this.service.completeTextJSONOpenAI({
       system: params.system,
       user: params.user,
       key: params.key,
       openAI: params.openAIVision,
+      customPricing: params.customVisionPricing,
       maxTokens: params.maxTokens ?? 2400,
       signal: params.signal
     });
@@ -231,11 +305,16 @@ export class AnalysisRunner {
     forcedLanguage?: string;
     voiceKey: string;
     groqModel?: string;
+    groqRatePerHour?: number;
     bailian?: BailianWorkspace | null;
     localWhisper?: WhisperSettings | null;
     whisperModelsFolder?: string;
     signal?: AbortSignal;
+    allow?: (estimatedCostUSD: number) => Promise<void>;
+    onCost?: (costUSD: number) => void;
     onProgress?: (label: string) => void;
+    checkpoint?: EffectsSubtitleASRCheckpoint | null;
+    onCheckpoint?: (cp: EffectsSubtitleASRCheckpoint | null) => void;
   }): Promise<Dialogue[]> {
     const {
       filePath,
@@ -244,11 +323,16 @@ export class AnalysisRunner {
       forcedLanguage = '',
       voiceKey,
       groqModel = 'whisper-large-v3-turbo',
+      groqRatePerHour = 0.04,
       bailian = null,
       localWhisper = null,
       whisperModelsFolder,
       signal,
-      onProgress
+      allow,
+      onCost,
+      onProgress,
+      checkpoint = null,
+      onCheckpoint
     } = params;
 
     if (audioStreamIndex == null) {
@@ -295,13 +379,28 @@ export class AnalysisRunner {
       displaySuffix: ''
     };
 
-    const noopAllow = async () => {};
-    let cursor = 0;
-    const allLines: Dialogue[] = [];
+    const budgetAllow = allow ?? (async () => {});
+    // Resume from persisted Bailian/chunk checkpoint if present (prevents double-billing on disconnect - BUG-018)
+    let cursor =
+      checkpoint && Number.isFinite(checkpoint.cursor) && checkpoint.cursor >= 0 && checkpoint.cursor < duration
+        ? checkpoint.cursor
+        : 0;
+    const allLines: Dialogue[] = Array.isArray(checkpoint?.lines) ? [...checkpoint.lines] : [];
+    let pendingBailianTask: BailianTask | null = checkpoint?.bailianTask ?? null;
 
     while (cursor < duration - 0.02) {
       if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
-      const length = await computeSilenceChunkLength(pseudoSource, cursor, signal);
+      const pendingMatchesWorkspace = Boolean(
+        pendingBailianTask &&
+          bailian &&
+          pendingBailianTask.workspace.region === bailian.region &&
+          pendingBailianTask.workspace.id === bailian.id &&
+          Math.abs((pendingBailianTask.start ?? cursor) - cursor) < 0.05 &&
+          pendingBailianTask.length > 0.05
+      );
+      const length = pendingMatchesWorkspace
+        ? pendingBailianTask!.length
+        : await computeSilenceChunkLength(pseudoSource, cursor, signal);
       if (length <= 0.05) break;
 
       onProgress?.(`正在 AI 识别字幕（${clock(cursor)} / ${clock(duration)}）`);
@@ -317,11 +416,38 @@ export class AnalysisRunner {
         });
       } else if (bailian) {
         const client = new BailianService(this.service, bailian, voiceKey);
-        const audio = await extractAudioFLAC(pseudoSource, cursor, length, signal);
-        const id = await client.submitASR(audio, forcedLanguage, signal);
-        onProgress?.(`已提交百炼识别字幕（${clock(cursor)} / ${clock(duration)}）`);
-        result = await this.waitForBailian(client, id, noopAllow, signal);
+        let taskId = pendingMatchesWorkspace ? pendingBailianTask!.id : '';
+        if (!taskId) {
+          const estCost = bailianEstimateASR(bailian, length);
+          await budgetAllow(estCost);
+          const audio = await extractAudioFLAC(pseudoSource, cursor, length, signal);
+          taskId = await client.submitASR(audio, forcedLanguage, signal);
+          // Immediately record cost & persist task_id right after submitASR succeeds (BUG-018)
+          onCost?.(estCost);
+          pendingBailianTask = { id: taskId, workspace: bailian, length, start: cursor };
+          onCheckpoint?.({
+            cursor,
+            lines: [...allLines],
+            bailianTask: pendingBailianTask
+          });
+          onProgress?.(`已提交百炼识别字幕（${clock(cursor)} / ${clock(duration)}）`);
+        } else {
+          onProgress?.(`正在续查百炼字幕任务（${clock(cursor)} / ${clock(duration)}）`);
+        }
+        try {
+          result = await this.waitForBailian(client, taskId, budgetAllow, signal);
+        } catch (err) {
+          if (err instanceof BailianTaskEndedError) {
+            // Clear dead task_id so next retry can submit cleanly
+            pendingBailianTask = null;
+            onCheckpoint?.({ cursor, lines: [...allLines], bailianTask: null });
+          }
+          throw err;
+        }
+        pendingBailianTask = null;
       } else {
+        const estCost = (Math.max(0, groqRatePerHour) / 3600) * length;
+        await budgetAllow(estCost);
         const audio = await extractAudioFLAC(pseudoSource, cursor, length, signal);
         result = await this.service.transcribeGroq({
           audio,
@@ -330,13 +456,16 @@ export class AnalysisRunner {
           model: groqModel,
           signal
         });
+        onCost?.(estCost);
       }
 
       const { lines } = voiceResultToDialogue(result, cursor, length);
       allLines.push(...lines);
       cursor = Math.min(duration, cursor + length);
+      onCheckpoint?.({ cursor, lines: [...allLines], bailianTask: null });
     }
 
+    onCheckpoint?.(null);
     onProgress?.(`字幕识别完成（共 ${allLines.length} 句）`);
     return allLines;
   }
@@ -351,12 +480,15 @@ export class AnalysisRunner {
     bailianVision?: BailianWorkspace | null;
     magpieVision?: MagpieSettings | null;
     openAIVision?: OpenAISettings;
+    customVisionPricing?: CustomVisionPricing | null;
+    visionDetail?: AnalysisVisionDetail;
     localWhisper?: WhisperSettings | null;
     whisperModelsFolder?: string;
     focusInstruction?: string;
     signal?: AbortSignal;
     save: (source: Source, status: string) => void | Promise<void>;
     allow: (nextCost: number) => Promise<void>;
+    releaseReserve?: (amount: number) => void;
   }): Promise<Source> {
     const {
       voiceKey,
@@ -367,6 +499,8 @@ export class AnalysisRunner {
       bailianVision = null,
       magpieVision = null,
       openAIVision = { baseURL: 'https://api.openai.com/v1', model: 'gpt-5.4-mini' },
+      customVisionPricing = null,
+      visionDetail = 'standard',
       localWhisper = null,
       whisperModelsFolder,
       focusInstruction = '',
@@ -374,6 +508,25 @@ export class AnalysisRunner {
       save,
       allow
     } = params;
+
+    const estimateVisionStepCost = (
+      promptText: string,
+      frameSamples: VisionFrameSample[]
+    ): number => {
+      const highDetailFrames = frameSamples.filter((f) => f.detail === 'high').length;
+      if (bailianVision) {
+        return bailianEstimateVisionRequest(bailianVision, promptText, frameSamples.length, {
+          highDetailFrames,
+          customPricing: customVisionPricing
+        });
+      }
+      return AIService.estimateVisionCost(promptText, frameSamples.length, {
+        provider: magpieVision ? 'Magpie' : 'OpenAI',
+        model: magpieVision ? magpieVision.model : openAIVision.model,
+        highDetailFrames,
+        customPricing: customVisionPricing
+      });
+    };
 
     let source: Source = structuredClone(params.original);
     if (source.highlights != null) return source;
@@ -508,9 +661,26 @@ export class AnalysisRunner {
 
       const dialogue = source.segments.filter((seg) => seg.end > start && seg.start < end);
       const lines = dialogue.map((seg) => `${seg.start.toFixed(2)}–${seg.end.toFixed(2)} ${seg.text}`).join('\n');
-      const context = `素材区间 ${start} 到 ${end} 秒。原文台词：\n${lines}`;
+
+      // Rolling prior-window recap (zero extra LLM calls, boosts cross-window continuity & identity tracking)
+      const priorHighlights = source.reviewed
+        .filter((p) => p.end <= start + WINDOW_OVERLAP)
+        .slice(-4);
+      const priorSummaryBlock =
+        priorHighlights.length > 0
+          ? `【前文已识别高光（仅用于保持人物关系与因果连贯，禁止重复选入已过区间）】\n${priorHighlights
+              .map(
+                (p) =>
+                  `- ${p.start.toFixed(1)}–${p.end.toFixed(1)}s [${p.role}/${p.kind}] ${
+                    p.reason.length > 52 ? `${p.reason.slice(0, 52)}…` : p.reason
+                  }`
+              )
+              .join('\n')}\n`
+          : '';
+
+      const context = `${priorSummaryBlock}素材区间 ${start} 到 ${end} 秒。原文台词：\n${lines}`;
       const trimmedFocus = focusInstruction.trim();
-      const styleHint = trimmedFocus ? `\n选段风格与侧重：${trimmedFocus}` : '';
+      const styleHint = trimmedFocus ? `\n选段风格与侧重：\n${trimmedFocus}` : '';
       const revisionHint =
         source.analysisRevision > 0
           ? `\n（第 ${source.analysisRevision + 1} 轮重选：请在真实台词与画面证据范围内，优先发掘与常规切点不同角度的冲突钩子、情绪转折或悬念片段。）`
@@ -535,11 +705,10 @@ export class AnalysisRunner {
         let outputTok = 0;
         let totalCost = 0;
 
+        let est1 = 0;
         try {
-          const est = bailianVision
-            ? bailianEstimateVisionRequest(bailianVision, prompt1, 0)
-            : AIService.estimateVisionCost(prompt1, 0);
-          await allow(est);
+          est1 = estimateVisionStepCost(prompt1, []);
+          await allow(est1);
           const j = await this.judge({
             prompt: prompt1,
             frames: [],
@@ -547,6 +716,7 @@ export class AnalysisRunner {
             bailianVision,
             magpieVision,
             openAIVision,
+            customVisionPricing,
             signal
           });
           rawProposed = j.picks;
@@ -554,7 +724,16 @@ export class AnalysisRunner {
           outputTok = j.output;
           totalCost = j.cost;
         } catch (err) {
+          if (err instanceof TruncatedUsageError) {
+            source.aiCost += err.cost;
+            source.inputTokens += err.inputTokens;
+            source.outputTokens += err.outputTokens;
+            await save(source, `模型输出截断，已记录本次计费并保留上一阶段`);
+            throw err;
+          }
           if (err instanceof ContentInspectionError) {
+            // Release failed full-window reservation before reserving split halves (prevents 3x budget over-reservation - BUG-019)
+            params.releaseReserve?.(est1);
             textFiltered = true;
             const mid = Math.floor(dialogue.length / 2);
             const halves =
@@ -564,12 +743,11 @@ export class AnalysisRunner {
               const subLines = half
                 .map((seg) => `${seg.start.toFixed(2)}–${seg.end.toFixed(2)} ${seg.text}`)
                 .join('\n');
-              const subPrompt = `素材区间 ${start} 到 ${end} 秒。原文台词：\n${subLines}\n根据台词提出候选。`;
+              const subPrompt = `${priorSummaryBlock}素材区间 ${start} 到 ${end} 秒。原文台词：\n${subLines}\n根据台词提出候选。${styleHint}${revisionHint}`;
+              let subEst = 0;
               try {
-                const est = bailianVision
-                  ? bailianEstimateVisionRequest(bailianVision, subPrompt, 0)
-                  : AIService.estimateVisionCost(subPrompt, 0);
-                await allow(est);
+                subEst = estimateVisionStepCost(subPrompt, []);
+                await allow(subEst);
                 const subJ = await this.judge({
                   prompt: subPrompt,
                   frames: [],
@@ -577,6 +755,7 @@ export class AnalysisRunner {
                   bailianVision,
                   magpieVision,
                   openAIVision,
+                  customVisionPricing,
                   signal
                 });
                 rawProposed.push(...subJ.picks);
@@ -584,7 +763,18 @@ export class AnalysisRunner {
                 outputTok += subJ.output;
                 totalCost += subJ.cost;
               } catch (subErr) {
-                if (!(subErr instanceof ContentInspectionError)) throw subErr;
+                if (subErr instanceof TruncatedUsageError) {
+                  source.aiCost += subErr.cost;
+                  source.inputTokens += subErr.inputTokens;
+                  source.outputTokens += subErr.outputTokens;
+                  await save(source, `模型输出截断，已记录本次计费并保留上一阶段`);
+                  throw subErr;
+                }
+                if (subErr instanceof ContentInspectionError) {
+                  params.releaseReserve?.(subEst);
+                } else {
+                  throw subErr;
+                }
               }
             }
           } else {
@@ -602,47 +792,61 @@ export class AnalysisRunner {
         candidates = proposed;
       }
 
-      // Pass 2: Frame Sampling & Visual Review
-      const stamps: number[] = [];
+      // Pass 2: Adaptive Frame Sampling & Visual Review
+      const stampMap = new Map<number, 'low' | 'high'>();
+      const addStamp = (rawSec: number, isCandidateFrame: boolean) => {
+        const clamped = Math.max(0, Math.min(Math.max(0, source.duration - 0.12), rawSec));
+        const quant = Math.floor(clamped * 10) / 10;
+        const desiredDetail: 'low' | 'high' =
+          isCandidateFrame && visionDetail === 'high' ? 'high' : 'low';
+        const prev = stampMap.get(quant);
+        if (!prev || desiredDetail === 'high') {
+          stampMap.set(quant, desiredDetail);
+        }
+      };
+
       for (const pick of candidates) {
-        for (const frac of [0.12, 0.5, 0.88]) {
-          stamps.push(pick.start + (pick.end - pick.start) * frac);
+        const spanLen = Math.max(0.5, pick.end - pick.start);
+        const fracs =
+          spanLen > 25
+            ? [0.08, 0.29, 0.5, 0.71, 0.92]
+            : spanLen > 12
+              ? [0.1, 0.36, 0.64, 0.9]
+              : [0.12, 0.5, 0.88];
+        for (const frac of fracs) {
+          addStamp(pick.start + spanLen * frac, true);
         }
       }
-      const samples = Math.max(1, Math.ceil((end - start) / 15.0));
+
+      const bgStepSec = visionDetail === 'high' ? 10.0 : 15.0;
+      const samples = Math.max(1, Math.ceil((end - start) / bgStepSec));
       for (let i = 0; i < samples; i++) {
         const second = start + ((end - start) * (i + 0.5)) / samples;
         const insideCandidate = candidates.some((p) => second >= p.start && second <= p.end);
-        if (!insideCandidate) stamps.push(second);
+        if (!insideCandidate) addStamp(second, false);
       }
 
-      const uniqueTimes = Array.from(
-        new Set(
-          stamps.map((s) => {
-            const clamped = Math.max(0, Math.min(Math.max(0, source.duration - 0.12), s));
-            return Math.floor(clamped * 10) / 10;
-          })
-        )
-      ).sort((a, b) => a - b);
+      const uniqueEntries = Array.from(stampMap.entries()).sort((a, b) => a[0] - b[0]);
 
-      const frames: Array<{ second: number; data: Buffer }> = [];
-      for (const t of uniqueTimes) {
+      const frames: VisionFrameSample[] = [];
+      for (const [t, frameDetail] of uniqueEntries) {
         if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
-        let jpg = await extractFrameJPEG(source, t, signal);
+        const maxEdge = frameDetail === 'high' ? 720 : 480;
+        let jpg = await extractFrameJPEG(source, t, signal, maxEdge);
         if (jpg.length === 0 && t > 0.2) {
-          jpg = await extractFrameJPEG(source, Math.max(0, t - 0.25), signal);
+          jpg = await extractFrameJPEG(source, Math.max(0, t - 0.25), signal, maxEdge);
         }
         if (jpg.length > 0) {
-          frames.push({ second: t, data: jpg });
+          frames.push({ second: t, data: jpg, detail: frameDetail });
         }
       }
-      if (uniqueTimes.length > 0 && frames.length === 0) {
+      if (uniqueEntries.length > 0 && frames.length === 0) {
         throw new Error('无法读取候选画面，请检查素材是否损坏。');
       }
 
       const proposalsJSON = JSON.stringify(candidates);
-      const baseContext = textFiltered ? `素材区间 ${start} 到 ${end} 秒。` : context;
-      const prompt2 = `${baseContext}\n候选：${proposalsJSON}。结合对应时间的图片复核，并寻找无对白的剧情反转。给出最终建议。${styleHint}${revisionHint}`;
+      const baseContext = textFiltered ? `${priorSummaryBlock}素材区间 ${start} 到 ${end} 秒。` : context;
+      const prompt2 = `${baseContext}\n候选：${proposalsJSON}。结合对应时间的图片复核起止切点、微表情、道具细节与情绪反应，并寻找无对白的强视觉冲突或反转。给出最终建议。${styleHint}${revisionHint}`;
       await save(source, `正在抽取画面并复核高光（${clock(start)}–${clock(end)}）`);
 
       let picks2: Pick[] = [];
@@ -650,11 +854,10 @@ export class AnalysisRunner {
       let output2 = 0;
       let cost2 = 0;
 
+      let est2 = 0;
       try {
-        const est = bailianVision
-          ? bailianEstimateVisionRequest(bailianVision, prompt2, frames.length)
-          : AIService.estimateVisionCost(prompt2, frames.length);
-        await allow(est);
+        est2 = estimateVisionStepCost(prompt2, frames);
+        await allow(est2);
         const j2 = await this.judge({
           prompt: prompt2,
           frames,
@@ -662,6 +865,7 @@ export class AnalysisRunner {
           bailianVision,
           magpieVision,
           openAIVision,
+          customVisionPricing,
           signal
         });
         picks2 = j2.picks;
@@ -669,19 +873,26 @@ export class AnalysisRunner {
         output2 = j2.output;
         cost2 = j2.cost;
       } catch (err) {
+        if (err instanceof TruncatedUsageError) {
+          source.aiCost += err.cost;
+          source.inputTokens += err.inputTokens;
+          source.outputTokens += err.outputTokens;
+          await save(source, `模型输出截断，已记录本次计费并保留上一阶段`);
+          throw err;
+        }
         if (err instanceof ContentInspectionError) {
+          params.releaseReserve?.(est2);
           if (candidates.length > 0) {
             picks2 = candidates;
           } else if (frames.length > 1) {
             const half = Math.floor(frames.length / 2);
             for (const subFrames of [frames.slice(0, half), frames.slice(half)]) {
               if (subFrames.length === 0) continue;
-              const subPrompt = `素材区间 ${start} 到 ${end} 秒。结合对应时间的图片寻找剧情冲突与反转，给出最终建议。`;
+              const subPrompt = `${priorSummaryBlock}素材区间 ${start} 到 ${end} 秒。结合对应时间的图片寻找剧情冲突与反转，给出最终建议。${styleHint}${revisionHint}`;
+              let subEst2 = 0;
               try {
-                const est = bailianVision
-                  ? bailianEstimateVisionRequest(bailianVision, subPrompt, subFrames.length)
-                  : AIService.estimateVisionCost(subPrompt, subFrames.length);
-                await allow(est);
+                subEst2 = estimateVisionStepCost(subPrompt, subFrames);
+                await allow(subEst2);
                 const sj = await this.judge({
                   prompt: subPrompt,
                   frames: subFrames,
@@ -689,6 +900,7 @@ export class AnalysisRunner {
                   bailianVision,
                   magpieVision,
                   openAIVision,
+                  customVisionPricing,
                   signal
                 });
                 picks2.push(...sj.picks);
@@ -696,7 +908,18 @@ export class AnalysisRunner {
                 output2 += sj.output;
                 cost2 += sj.cost;
               } catch (subErr) {
-                if (!(subErr instanceof ContentInspectionError)) throw subErr;
+                if (subErr instanceof TruncatedUsageError) {
+                  source.aiCost += subErr.cost;
+                  source.inputTokens += subErr.inputTokens;
+                  source.outputTokens += subErr.outputTokens;
+                  await save(source, `模型输出截断，已记录本次计费并保留上一阶段`);
+                  throw subErr;
+                }
+                if (subErr instanceof ContentInspectionError) {
+                  params.releaseReserve?.(subEst2);
+                } else {
+                  throw subErr;
+                }
               }
             }
           }
@@ -736,9 +959,11 @@ export class AnalysisRunner {
     bailianVision?: BailianWorkspace | null;
     magpieVision?: MagpieSettings | null;
     openAIVision?: OpenAISettings;
+    customVisionPricing?: CustomVisionPricing | null;
     signal?: AbortSignal;
     save: (source: Source, status: string) => void | Promise<void>;
     allow: (cost: number) => Promise<void>;
+    releaseReserve?: (cost: number) => void;
   }): Promise<{ source: Source; translatedCount: number }> {
     const code = TranslationTarget.normalizedCode(params.targetCode);
     const label = params.targetLabel.trim() || TranslationTarget.displayLabel(code);
@@ -755,6 +980,7 @@ export class AnalysisRunner {
     const bailianVision = params.bailianVision ?? null;
     const magpieVision = params.magpieVision ?? null;
     const openAIVision = params.openAIVision ?? { baseURL: 'https://api.openai.com/v1', model: 'gpt-5.4-mini' };
+    const customVisionPricing = params.customVisionPricing ?? null;
     if (bailianVision) validateBailianWorkspace(bailianVision);
     if (magpieVision) validateMagpieSettings(magpieVision);
     if (!magpieVision && !bailianVision) validateOpenAISettings(openAIVision);
@@ -772,8 +998,16 @@ export class AnalysisRunner {
       const linesText = chunk.map((i) => `${i}: ${source.segments[i].text}`).join('\n');
       const user = `目标语言：${label}（${code}）\n待翻译台词（格式 序号: 原文）：\n${linesText}`;
       const est = bailianVision
-        ? bailianEstimateVisionRequest(bailianVision, user, 0)
-        : AIService.estimateVisionCost(user, 0);
+        ? bailianEstimateVisionRequest(bailianVision, user, 0, {
+            customPricing: customVisionPricing,
+            systemText: system
+          })
+        : AIService.estimateVisionCost(user, 0, {
+            provider: magpieVision ? 'Magpie' : 'OpenAI',
+            model: magpieVision ? magpieVision.model : openAIVision.model,
+            customPricing: customVisionPricing,
+            systemText: system
+          });
       await params.allow(est);
 
       let res: { text: string; input: number; output: number; cost: number };
@@ -785,11 +1019,20 @@ export class AnalysisRunner {
           bailianVision,
           magpieVision,
           openAIVision,
+          customVisionPricing,
           maxTokens: 2400,
           signal: params.signal
         });
       } catch (err) {
+        if (err instanceof TruncatedUsageError) {
+          source.aiCost += err.cost;
+          source.inputTokens += err.input;
+          source.outputTokens += err.output;
+          await params.save(source, '翻译响应截断（已记录本次调用费用）');
+          throw err;
+        }
         if (err instanceof ContentInspectionError) {
+          params.releaseReserve?.(est);
           if (chunk.length > 1) {
             const mid = Math.floor(chunk.length / 2);
             await translateChunk(chunk.slice(0, mid));
@@ -820,16 +1063,16 @@ export class AnalysisRunner {
           translatedSet.add(idx);
         }
       }
+      await params.save(
+        source,
+        `正在翻译为${label}（${translatedSet.size}/${pendingIndices.length} 句）`
+      );
     };
 
     for (let offset = 0; offset < pendingIndices.length; offset += batchSize) {
       if (params.signal?.aborted) throw new DOMException('已取消', 'AbortError');
       const chunk = pendingIndices.slice(offset, offset + batchSize);
       await translateChunk(chunk);
-      await params.save(
-        source,
-        `正在翻译为${label}（${Math.min(offset + chunk.length, pendingIndices.length)}/${pendingIndices.length} 句）`
-      );
     }
 
     return { source, translatedCount: translatedSet.size };
@@ -842,10 +1085,20 @@ export class AnalysisRunner {
     bailianVision?: BailianWorkspace | null;
     magpieVision?: MagpieSettings | null;
     openAIVision?: OpenAISettings;
+    customVisionPricing?: CustomVisionPricing | null;
     signal?: AbortSignal;
     allow: (cost: number) => Promise<void>;
   }): Promise<{ candidates: MontageCandidate[]; input: number; output: number; cost: number }> {
-    const { project, allowedSourceIDs = null, gptKey, bailianVision = null, magpieVision = null, signal, allow } = params;
+    const {
+      project,
+      allowedSourceIDs = null,
+      gptKey,
+      bailianVision = null,
+      magpieVision = null,
+      customVisionPricing = null,
+      signal,
+      allow
+    } = params;
     const openAIVision = params.openAIVision ?? { baseURL: 'https://api.openai.com/v1', model: 'gpt-5.4-mini' };
     const sortedSources = activeAnalyzedSources(project, allowedSourceIDs);
     if (sortedSources.length === 0) {
@@ -1016,23 +1269,27 @@ export class AnalysisRunner {
       return `${entry.key} | 第${entry.episode}集 ${clipLength(clip).toFixed(1)}s | 定位:${clip.pick.role}(${roleLabels[clip.pick.role] ?? '冲突推进'}) | 评分:${clip.pick.score} | 类型:${clip.pick.kind} | 理由:${reason}`;
     });
 
+    const focusStyle = normalizeDramaFocusStyle(project.focusStyle);
+    const focusProfile = DRAMA_FOCUS_STYLE_PROFILES[focusStyle];
+    const [plan1, plan2, plan3] = focusProfile.directorPlans;
     const focusNote = projectEffectiveFocusInstruction(project) || '均衡综合投流高光';
     let system = '';
     if (project.candidateScope === '单集独立' && sortedSources.length === 1) {
       const ep = sortedSources[0].episode;
-      system = `你是爆款海外短剧投流总编导。请仅围绕「第${ep}集」的高光片段挑选并排序，编排出 3 套差异化的单集投流成片方案（仅限本集内部片段，禁止剧透结局）。
+      system = `你是爆款海外短剧投流总编导。请仅围绕「第${ep}集」的高光片段挑选并排序，紧扣当前取材风格「${focusStyle}」，编排出 3 套差异化的单集投流成片方案（仅限本集内部片段，禁止剧透结局）。
 严格规则：
-1. 第一套为「第${ep}集 · 投流悬念留钩版」：前3-8秒用强钩子(hook)或高爆冲突开场吸引停留，最后停在「cliffhanger(悬念卡点)」或重大反转前夕，绝对禁止把结局揭晓(resolution)放入方案剧透！
-2. 另外两套分别侧重「第${ep}集 · 爽点打脸高燃版」与「第${ep}集 · 紧凑快节奏版」。
-3. 每套所选片段总时长尽量贴近目标时长（${Math.round(project.target)} 秒，允许偏差 ±25%），keys 数组只能使用输入的片段编号且同一套内不可重复。
-4. 输出严格 JSON：{"plans":[{"title":"第${ep}集 · 方案名","subtitle":"18字内卖点说明","badge":"2-4字标签","keys":["E${ep}-0","E${ep}-1"]}]}`;
+1. 第一套为「第${ep}集 · ${plan1.name}」：${plan1.focus}；绝对禁止把结局揭晓(resolution)放入方案剧透！
+2. 第二套为「第${ep}集 · ${plan2.name}」：${plan2.focus}。
+3. 第三套为「第${ep}集 · ${plan3.name}」：${plan3.focus}。
+4. 每套所选片段总时长尽量贴近目标时长（${Math.round(project.target)} 秒，允许偏差 ±25%），keys 数组只能使用输入的片段编号且同一套内不可重复。
+5. 输出严格 JSON：{"plans":[{"title":"第${ep}集 · 方案名","subtitle":"18字内卖点说明","badge":"2-4字标签","keys":["E${ep}-0","E${ep}-1"]}]}`;
     } else if (isMultiSingleMode) {
       const preferChrono = (project.preferredCutStyle ?? '顺剪') === '顺剪';
       const styleRule = preferChrono
-        ? '每套方案内部必须严格按该集原片时间先后顺剪串联，还原主线剧情节奏。'
-        : '每套方案内部采用投流剪法：强钩子(hook)或高爆冲突开场，避免剧透结局(resolution)，并在高能爆点或悬念卡点(cliffhanger)处收尾。';
+        ? `每套方案内部必须严格按该集原片时间先后顺剪串联，围绕「${focusStyle}」优先保留最贴合风格的高分片段还原主线节奏。`
+        : `每套方案内部采用「${focusStyle}」投流剪法：强钩子(hook)或风格核心爆点开场，避免剧透结局(resolution)，并在高能爆点或悬念卡点(cliffhanger)处收尾。`;
       const epList = sortedSources.map((s) => `第${s.episode}集`).join('、');
-      system = `你是爆款海外短剧投流总编导。用户已勾选 ${sortedSources.length} 集（${epList}），当前处于「单集独立成片」模式。
+      system = `你是爆款海外短剧投流总编导。用户已勾选 ${sortedSources.length} 集（${epList}），当前处于「单集独立成片」模式，取材风格为「${focusStyle}」。
 请为输入的每一集各自独立编排 1 套单集投流成片方案（共 ${sortedSources.length} 套）。
 严格规则：
 1. 每一套方案的 keys 必须 100% 来自同一集（例如全为 E1-* 或全为 E2-*），绝对禁止将不同集的片段混入同一套方案！
@@ -1040,21 +1297,30 @@ export class AnalysisRunner {
 3. 每套所选片段总时长尽量贴近目标时长（${Math.round(project.target)} 秒，允许偏差 ±25%），keys 数组只能使用输入的片段编号且同一套内不可重复。
 4. 请按集数从低到高输出 ${sortedSources.length} 套方案，输出严格 JSON：{"plans":[{"title":"第1集 · 方案名","subtitle":"18字内卖点说明","badge":"2-4字标签","keys":["E1-0","E1-1"]}]}`;
     } else {
-      system = `你是爆款海外短剧投流总编导。请从给定分集高光片段池中挑选并排序，编排出 3 套适合信息流投放的跨集混剪方案。
+      system = `你是爆款海外短剧投流总编导。请从给定分集高光片段池中挑选并排序，紧扣当前取材风格「${focusStyle}」，编排出 3 套适合信息流投放的跨集混剪方案。
 严格规则：
-1. 第一套必须是「投流悬念留钩版」：前3-8秒用强钩子(hook)或高爆冲突开场吸引停留，中段保持人物冲突主线因果连贯，最后一段必须停在「cliffhanger(悬念卡点)」或重大反转前夕，绝对禁止把结局揭晓(resolution)或和解片段放在混剪里剧透！
-2. 另外两套分别侧重「爽点打脸连贯版」与「紧凑快节奏吸睛版」。
-3. 当输入包含多个剧集且目标时长允许时，每套方案应尽量均衡覆盖所选各集的核心高光（串联前集钩子/铺垫 → 中段冲突 → 后集悬念卡点），避免只挑单集片段而遗漏其他已选集数。
-4. 每套所选片段总时长尽量贴近目标时长（${Math.round(project.target)} 秒，允许偏差 ±25%），keys 数组只能使用输入的片段编号且同一套内不可重复。
-5. 输出严格 JSON：{"plans":[{"title":"方案名","subtitle":"18字内卖点说明","badge":"2-4字标签","keys":["E2-0","E1-1"]}]}`;
+1. 第一套为「${plan1.name}」：${plan1.focus}；绝对禁止把结局揭晓(resolution)或和解片段放在混剪里剧透！
+2. 第二套为「${plan2.name}」：${plan2.focus}。
+3. 第三套为「${plan3.name}」：${plan3.focus}。
+4. 当输入包含多个剧集且目标时长允许时，每套方案应尽量均衡覆盖所选各集的核心高光（串联前集钩子/铺垫 → 中段冲突 → 后集悬念卡点），避免只挑单集片段而遗漏其他已选集数。
+5. 每套所选片段总时长尽量贴近目标时长（${Math.round(project.target)} 秒，允许偏差 ±25%），keys 数组只能使用输入的片段编号且同一套内不可重复。
+6. 输出严格 JSON：{"plans":[{"title":"方案名","subtitle":"18字内卖点说明","badge":"2-4字标签","keys":["E2-0","E1-1"]}]}`;
     }
 
-    const user = `剧目：${project.name}\n目标成片时长：${Math.round(project.target)} 秒\n投流侧重：${focusNote}\n可用分集高光片段：\n${catalogLines.join('\n')}`;
+    const user = `剧目：${project.name}\n目标成片时长：${Math.round(project.target)} 秒\n投流侧重：\n${focusNote}\n可用分集高光片段：\n${catalogLines.join('\n')}`;
 
     if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
     const est = bailianVision
-      ? bailianEstimateVisionRequest(bailianVision, user, 0)
-      : AIService.estimateVisionCost(user, 0);
+      ? bailianEstimateVisionRequest(bailianVision, user, 0, {
+          customPricing: customVisionPricing,
+          systemText: system
+        })
+      : AIService.estimateVisionCost(user, 0, {
+          provider: magpieVision ? 'Magpie' : 'OpenAI',
+          model: magpieVision ? magpieVision.model : openAIVision.model,
+          customPricing: customVisionPricing,
+          systemText: system
+        });
     await allow(est);
 
     const directorMaxTokens = isMultiSingleMode
@@ -1067,6 +1333,7 @@ export class AnalysisRunner {
       bailianVision,
       magpieVision,
       openAIVision,
+      customVisionPricing,
       maxTokens: directorMaxTokens,
       signal
     });
@@ -1076,6 +1343,13 @@ export class AnalysisRunner {
       plans?: Array<{ title?: unknown; subtitle?: unknown; badge?: unknown; keys?: unknown }>;
     }>(res.text);
     if (!decoded || !Array.isArray(decoded.plans)) {
+      if (res.input > 0 || res.output > 0 || res.cost > 0) {
+        throw new TruncatedUsageError('AI 编导方案格式无法解析。', {
+          input: res.input,
+          output: res.output,
+          cost: res.cost
+        });
+      }
       throw new Error('AI 编导方案格式无法解析。');
     }
 
@@ -1122,7 +1396,16 @@ export class AnalysisRunner {
           createdAt: Date.now()
         });
       }
-      if (perSourcePlan.size === 0) throw new Error('AI 编导未返回有效片段编排。');
+      if (perSourcePlan.size === 0) {
+        if (res.input > 0 || res.output > 0 || res.cost > 0) {
+          throw new TruncatedUsageError('AI 编导未返回有效片段编排。', {
+            input: res.input,
+            output: res.output,
+            cost: res.cost
+          });
+        }
+        throw new Error('AI 编导未返回有效片段编排。');
+      }
       for (const src of sortedSources) {
         const aiCand = perSourcePlan.get(src.id);
         if (aiCand) {
@@ -1181,7 +1464,16 @@ export class AnalysisRunner {
       });
     }
 
-    if (candidates.length === 0) throw new Error('AI 编导未返回有效片段编排。');
+    if (candidates.length === 0) {
+      if (res.input > 0 || res.output > 0 || res.cost > 0) {
+        throw new TruncatedUsageError('AI 编导未返回有效片段编排。', {
+          input: res.input,
+          output: res.output,
+          cost: res.cost
+        });
+      }
+      throw new Error('AI 编导未返回有效片段编排。');
+    }
     if (singleOnly) {
       const chrono = buildChronologicalCandidate(project, [singleOnly], `第${singleOnly.episode}集 · `);
       if (chrono) candidates.push(chrono);
@@ -1190,5 +1482,99 @@ export class AnalysisRunner {
       if (chrono) candidates.push(chrono);
     }
     return { candidates, input: res.input, output: res.output, cost: res.cost };
+  }
+
+  async polishFocusPrompt(params: {
+    focusStyle: DramaFocusStyle;
+    draft: string;
+    storyContext?: string;
+    gptKey: string;
+    bailianVision?: BailianWorkspace | null;
+    magpieVision?: MagpieSettings | null;
+    openAIVision?: OpenAISettings;
+    customVisionPricing?: CustomVisionPricing | null;
+    signal?: AbortSignal;
+  }): Promise<{ polished: string; usedAI: boolean; input: number; output: number; cost: number }> {
+    const focusStyle = normalizeDramaFocusStyle(params.focusStyle);
+    const profile = DRAMA_FOCUS_STYLE_PROFILES[focusStyle];
+    const draft = params.draft.trim();
+    const storyCtx = (params.storyContext ?? '').trim();
+
+    const bailianVision = params.bailianVision ?? null;
+    const magpieVision = params.magpieVision ?? null;
+    const openAIVision = params.openAIVision ?? { baseURL: 'https://api.openai.com/v1', model: 'gpt-5.4-mini' };
+    const hasCloudCreds = Boolean(magpieVision || params.gptKey.trim());
+
+    if (!hasCloudCreds) {
+      return {
+        polished: localPolishFocusPrompt({ focusStyle, draft, storyContext: storyCtx }),
+        usedAI: false,
+        input: 0,
+        output: 0,
+        cost: 0
+      };
+    }
+
+    if (bailianVision) validateBailianWorkspace(bailianVision);
+    if (magpieVision) validateMagpieSettings(magpieVision);
+    if (!magpieVision && !bailianVision) validateOpenAISettings(openAIVision);
+
+    const system =
+      '你是资深海外短剧投流剪辑指令专家。请把用户的选段想法润色为精准、可执行、可直接喂给 AI 审片模型的简明指令（总字数控制在 90-170 字，纯中文，不要 Markdown 标题或多余解释）。' +
+      '内容须紧扣四大要素：1) 明确核心抓点（具象事件/台词/道具/反应动作）；2) 明确起止切点要求（完整对白、不剧透或卡点位置）；3) 明确排除项（如回忆/过场/平淡日常）；4) 单段时长或节奏偏好。' +
+      '严格输出 JSON：{"prompt":"润色后的完整选段指令"}。';
+
+    const user = [
+      `当前爆款取材风格：${focusStyle}（${profile.subtitle}）`,
+      storyCtx ? `剧集人物背景：${storyCtx}` : '',
+      draft ? `用户原始需求：${draft}` : '用户未输入草稿，请基于该风格生成一段高转化实战选段指令。'
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    let res: { text: string; input: number; output: number; cost: number };
+    try {
+      res = await this.completeTextJSON({
+        system,
+        user,
+        key: params.gptKey,
+        bailianVision,
+        magpieVision,
+        openAIVision,
+        customVisionPricing: params.customVisionPricing,
+        maxTokens: 500,
+        signal: params.signal
+      });
+    } catch (err) {
+      if (err instanceof TruncatedUsageError) {
+        return {
+          polished: localPolishFocusPrompt({ focusStyle, draft, storyContext: storyCtx }),
+          usedAI: false,
+          input: err.input,
+          output: err.output,
+          cost: err.cost
+        };
+      }
+      throw err;
+    }
+
+    const decoded = decodeJSONObject<{ prompt?: unknown }>(res.text);
+    const polished = String(decoded?.prompt ?? '').trim();
+    if (!polished) {
+      return {
+        polished: localPolishFocusPrompt({ focusStyle, draft, storyContext: storyCtx }),
+        usedAI: false,
+        input: res.input,
+        output: res.output,
+        cost: res.cost
+      };
+    }
+    return {
+      polished,
+      usedAI: true,
+      input: res.input,
+      output: res.output,
+      cost: res.cost
+    };
   }
 }

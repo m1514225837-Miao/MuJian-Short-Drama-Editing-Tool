@@ -77,13 +77,25 @@ export type EffectsModalKind =
   | 'overlayBatch'
   | 'regionFission'
   | 'savePreset'
-  | 'quadCheck'
   | 'batchExportV2'
   | 'sendToStitch'
   | 'importStitchCombo'
   | 'saveTemplateV2'
   | 'tagPresets'
   | 'fontManager';
+
+export interface ConfirmDialogSpec {
+  title: string;
+  message: string;
+  detail?: string;
+  confirmLabel?: string;
+  cancelLabel?: string;
+  danger?: boolean;
+}
+
+export interface ActiveConfirmDialog extends ConfirmDialogSpec {
+  resolve: (confirmed: boolean) => void;
+}
 
 export interface StudioUIState {
   snapshot: StudioStateSnapshot | null;
@@ -127,6 +139,8 @@ export interface StudioUIState {
   stitchSharedPoolImportOpen: boolean;
 
   effectsModal: EffectsModalKind;
+  confirmDialog: ActiveConfirmDialog | null;
+  lockedModalDismissed: boolean;
 
   // Actions
   setSnapshot: (snapshot: StudioStateSnapshot) => void;
@@ -174,6 +188,9 @@ export interface StudioUIState {
   setStitchSharedPoolImportOpen: (open: boolean) => void;
 
   setEffectsModal: (modal: EffectsModalKind) => void;
+  openConfirmDialog: (dialog: ActiveConfirmDialog) => void;
+  resolveConfirmDialog: (confirmed: boolean) => void;
+  setLockedModalDismissed: (dismissed: boolean) => void;
 }
 
 export function getCurrentProject(snapshot: StudioStateSnapshot | null): Project | null {
@@ -253,13 +270,15 @@ export const useStudioStore = create<StudioUIState>((set) => ({
   stitchSharedPoolImportOpen: false,
 
   effectsModal: null,
+  confirmDialog: null,
+  lockedModalDismissed: false,
 
   setSnapshot: (snapshot) =>
     set((state) => {
       if (
         snapshot.stateVersion != null &&
         state.snapshot?.stateVersion != null &&
-        snapshot.stateVersion < state.snapshot.stateVersion
+        snapshot.stateVersion <= state.snapshot.stateVersion
       ) {
         return state;
       }
@@ -392,7 +411,7 @@ export const useStudioStore = create<StudioUIState>((set) => ({
               nextTrimTarget = curTrim;
             }
           } else if (curTrim.kind === 'pickEdit') {
-            if (refSource.reviewed?.[curTrim.pickIndex]) {
+            if (refSource.highlights?.[curTrim.pickIndex]) {
               nextTrimTarget = curTrim;
             }
           } else {
@@ -489,8 +508,21 @@ export const useStudioStore = create<StudioUIState>((set) => ({
         stitchMontagePickerSlotID: nextStitchMontagePickerSlotID,
         stitchLibraryPickerSlotID: nextStitchLibraryPickerSlotID,
         stitchExportPickerSlotID: nextStitchExportPickerSlotID,
+        ...(projectChanged
+          ? {
+              showBatchExportModal: false,
+              stitchSharedPoolImportOpen: false
+            }
+          : {}),
         selectedStitchSlotID: nextStitchSlotID,
         selectedStitchComboID: nextStitchComboID,
+        lockedModalDismissed: snapshot.locked ? state.lockedModalDismissed : false,
+        ...(projectChanged
+          ? {
+              showAnalysisModal: false,
+              effectsModal: null
+            }
+          : {}),
         effectsRuntime: fxChanged
           ? {
               ...state.effectsRuntime,
@@ -511,7 +543,25 @@ export const useStudioStore = create<StudioUIState>((set) => ({
     }),
 
   setLiveJobProgress: (liveJobProgress) => set({ liveJobProgress }),
-  setActiveModule: (activeModule) => set({ activeModule }),
+  setActiveModule: (activeModule) =>
+    set((state) => {
+      if (state.activeModule === activeModule) return state;
+      return {
+        activeModule,
+        montagePlayback:
+          activeModule !== 'montage' && state.montagePlayback.isPlaying
+            ? { ...state.montagePlayback, isPlaying: false }
+            : state.montagePlayback,
+        stitchPlayback:
+          activeModule !== 'stitch' && state.stitchPlayback.isPlaying
+            ? { ...state.stitchPlayback, isPlaying: false }
+            : state.stitchPlayback,
+        effectsRuntime:
+          activeModule !== 'effects' && state.effectsRuntime.isPlaying
+            ? { ...state.effectsRuntime, isPlaying: false }
+            : state.effectsRuntime
+      };
+    }),
   setSystemPrefersDark: (systemPrefersDark) => set({ systemPrefersDark }),
 
   setFocusSourceID: (focusSourceID) => set({ focusSourceID }),
@@ -535,19 +585,24 @@ export const useStudioStore = create<StudioUIState>((set) => ({
   setActiveTimelineClipID: (activeTimelineClipID) => set({ activeTimelineClipID }),
 
   playSourceRange: (sourceID, from, to, mode = 'source') =>
-    set((state) => ({
-      focusSourceID: sourceID,
-      montagePlayback: {
-        mode,
-        sourceID,
-        from: Math.max(0, from),
-        to: Math.max(Math.max(0, from) + 0.1, to),
-        clipIndex: 0,
-        isPlaying: true,
-        playhead: Math.max(0, from),
-        playToken: state.montagePlayback.playToken + 1
-      }
-    })),
+    set((state) => {
+      const clampedFrom = Math.max(0, from);
+      const clampedTo = Math.max(clampedFrom + 0.1, to);
+      return {
+        focusSourceID: sourceID,
+        montagePlayback: {
+          mode,
+          sourceID,
+          from: clampedFrom,
+          to: clampedTo,
+          clipIndex: 0,
+          isPlaying: true,
+          // In 'pick' mode SequencePlayer uses relative 0..(to-from) playhead (BUG-030)
+          playhead: mode === 'pick' ? 0 : clampedFrom,
+          playToken: state.montagePlayback.playToken + 1
+        }
+      };
+    }),
 
   playTimelineFromIndex: (clips, clipIndex, offsetInsideClip = 0) =>
     set((state) => {
@@ -664,8 +719,32 @@ export const useStudioStore = create<StudioUIState>((set) => ({
   setStitchSaveToPoolTarget: (stitchSaveToPoolTarget) => set({ stitchSaveToPoolTarget }),
   setStitchSharedPoolImportOpen: (stitchSharedPoolImportOpen) => set({ stitchSharedPoolImportOpen }),
 
-  setEffectsModal: (effectsModal) => set({ effectsModal })
+  setEffectsModal: (effectsModal) => set({ effectsModal }),
+  openConfirmDialog: (confirmDialog) =>
+    set((state) => {
+      // Settle any previous pending confirm dialog safely as cancelled before opening a new one
+      state.confirmDialog?.resolve(false);
+      return { confirmDialog };
+    }),
+  resolveConfirmDialog: (confirmed) =>
+    set((state) => {
+      const active = state.confirmDialog;
+      if (!active) return state;
+      queueMicrotask(() => active.resolve(confirmed));
+      return { confirmDialog: null };
+    }),
+  setLockedModalDismissed: (lockedModalDismissed) => set({ lockedModalDismissed })
 }));
+
+/**
+ * Non-blocking in-app themed confirmation dialog replacing synchronous `window.confirm()`
+ * so offscreen Canvas renders never freeze and Windows Electron input focus stays intact (DESK-004).
+ */
+export function requestConfirm(spec: ConfirmDialogSpec): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    useStudioStore.getState().openConfirmDialog({ ...spec, resolve });
+  });
+}
 
 export function formatIPCError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);

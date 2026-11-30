@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { MediaAssetThumbMeta } from '../shared/types';
+import { renameFileWithRetrySync } from './disk-and-secrets';
 import { assetKindFromPath } from './media-library-fs';
 import { probeFileJSON, runTool } from './media-engine';
 import { getStorageRoot } from './paths';
@@ -44,56 +45,120 @@ function hashKeyForAsset(realPath: string, fingerprint: string): string {
     .slice(0, 24);
 }
 
+function unwrapMediaPathInput(rawPath: string): string {
+  const trimmed = (rawPath || '').trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('dramacut-media://')) {
+    try {
+      const parsed = new URL(trimmed);
+      return (parsed.searchParams.get('path') || '').trim();
+    } catch {
+      return '';
+    }
+  }
+  return trimmed;
+}
+
 // Concurrency-limited deduplicated task runner
 const inFlight = new Map<string, Promise<MediaAssetThumbMeta | null>>();
 let activeWorkers = 0;
-const waitQueue: Array<() => void> = [];
+interface ConcurrencyWaiter {
+  signal: AbortSignal;
+  resolve: (acquired: boolean) => void;
+}
+const waitQueue: ConcurrencyWaiter[] = [];
 let shutdownController = new AbortController();
 
 export function disposeThumbnails(): void {
-  shutdownController.abort();
+  const previous = shutdownController;
   shutdownController = new AbortController();
+  previous.abort();
+  const drained = waitQueue.splice(0, waitQueue.length);
+  for (const waiter of drained) {
+    waiter.resolve(false);
+  }
 }
 
-function createTimedShutdownSignal(timeoutMs: number): {
+function createTimedShutdownSignal(
+  timeoutMs: number,
+  parentSignal: AbortSignal = shutdownController.signal
+): {
   signal: AbortSignal;
   cleanup: () => void;
 } {
   const ac = new AbortController();
-  const parent = shutdownController.signal;
-  if (parent.aborted) {
+  if (parentSignal.aborted) {
     ac.abort();
     return { signal: ac.signal, cleanup: () => {} };
   }
   const onParentAbort = () => ac.abort();
-  parent.addEventListener('abort', onParentAbort, { once: true });
+  parentSignal.addEventListener('abort', onParentAbort, { once: true });
   const timer = setTimeout(() => ac.abort(), timeoutMs);
   timer.unref?.();
   return {
     signal: ac.signal,
     cleanup: () => {
       clearTimeout(timer);
-      parent.removeEventListener('abort', onParentAbort);
+      parentSignal.removeEventListener('abort', onParentAbort);
     }
   };
 }
 
-async function withConcurrencySlot<T>(fn: () => Promise<T>): Promise<T> {
+async function withConcurrencySlot<T>(
+  fn: (batchSignal: AbortSignal) => Promise<T>,
+  abortedValue: T
+): Promise<T> {
+  const batchSignal = shutdownController.signal;
+  if (batchSignal.aborted) return abortedValue;
+
   if (activeWorkers >= MAX_CONCURRENCY) {
-    await new Promise<void>((resolve) => waitQueue.push(resolve));
+    const acquired = await new Promise<boolean>((resolve) => {
+      const waiter: ConcurrencyWaiter = {
+        signal: batchSignal,
+        resolve
+      };
+      const onAbort = () => {
+        const idx = waitQueue.indexOf(waiter);
+        if (idx >= 0) waitQueue.splice(idx, 1);
+        resolve(false);
+      };
+      waiter.resolve = (ok: boolean) => {
+        batchSignal.removeEventListener('abort', onAbort);
+        resolve(ok);
+      };
+      batchSignal.addEventListener('abort', onAbort, { once: true });
+      waitQueue.push(waiter);
+    });
+    if (!acquired || batchSignal.aborted) return abortedValue;
   }
+
   activeWorkers += 1;
   try {
-    return await fn();
+    if (batchSignal.aborted) return abortedValue;
+    return await fn(batchSignal);
   } finally {
     activeWorkers -= 1;
-    const next = waitQueue.shift();
-    if (next) next();
+    while (waitQueue.length > 0) {
+      const next = waitQueue.shift()!;
+      if (next.signal.aborted) {
+        next.resolve(false);
+        continue;
+      }
+      next.resolve(true);
+      break;
+    }
   }
 }
 
-async function runFFmpegQuiet(args: string[], timeoutMs = 25_000): Promise<{ ok: boolean; stdout: Buffer }> {
-  const { signal, cleanup } = createTimedShutdownSignal(timeoutMs);
+async function runFFmpegQuiet(
+  args: string[],
+  timeoutMs = 25_000,
+  batchSignal: AbortSignal = shutdownController.signal
+): Promise<{ ok: boolean; stdout: Buffer }> {
+  if (batchSignal.aborted) {
+    return { ok: false, stdout: Buffer.alloc(0) };
+  }
+  const { signal, cleanup } = createTimedShutdownSignal(timeoutMs, batchSignal);
   try {
     const res = await runTool(
       'ffmpeg',
@@ -114,8 +179,9 @@ async function extractVideoThumbFile(params: {
   duration: number;
   hasAlpha: boolean;
   codecName: string;
+  batchSignal: AbortSignal;
 }): Promise<boolean> {
-  const { filePath, outPath, duration, hasAlpha, codecName } = params;
+  const { filePath, outPath, duration, hasAlpha, codecName, batchSignal } = params;
   const tmpPath = `${outPath}.${crypto.randomUUID()}.tmp${path.extname(outPath)}`;
   const decoderArgs: string[] = [];
   if (hasAlpha && codecName === 'vp9') {
@@ -183,40 +249,57 @@ async function extractVideoThumbFile(params: {
   ]);
 
   for (const args of attempts) {
-    const res = await runFFmpegQuiet(args);
+    if (batchSignal.aborted) return false;
+    const res = await runFFmpegQuiet(args, 25_000, batchSignal);
     if (res.ok && fs.existsSync(tmpPath) && fs.statSync(tmpPath).size > 0) {
-      fs.renameSync(tmpPath, outPath);
-      return true;
+      try {
+        renameFileWithRetrySync(tmpPath, outPath);
+        return true;
+      } catch {
+        // fall through to cleanup
+      }
     }
     try {
       if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
     } catch {
       // ignore cleanup error
     }
+    if (batchSignal.aborted) return false;
   }
   return false;
 }
 
-async function extractAudioWaveform(filePath: string, bucketCount = 36): Promise<number[]> {
-  const res = await runFFmpegQuiet([
-    '-i',
-    filePath,
-    '-t',
-    '30',
-    '-ac',
-    '1',
-    '-ar',
-    '2000',
-    '-f',
-    's16le',
-    'pipe:1'
-  ]);
+async function extractAudioWaveform(
+  filePath: string,
+  bucketCount = 36,
+  batchSignal: AbortSignal = shutdownController.signal
+): Promise<{ peaks: number[]; failed: boolean }> {
+  const res = await runFFmpegQuiet(
+    [
+      '-i',
+      filePath,
+      '-t',
+      '30',
+      '-ac',
+      '1',
+      '-ar',
+      '2000',
+      '-f',
+      's16le',
+      'pipe:1'
+    ],
+    25_000,
+    batchSignal
+  );
   const buf = res.stdout;
   const totalSamples = Math.floor(buf.length / 2);
   if (!res.ok || totalSamples < bucketCount) {
-    return Array.from({ length: bucketCount }, (_, i) =>
-      Number((0.22 + 0.38 * Math.abs(Math.sin((i + 1) * 0.65))).toFixed(2))
-    );
+    return {
+      failed: true,
+      peaks: Array.from({ length: bucketCount }, (_, i) =>
+        Number((0.22 + 0.38 * Math.abs(Math.sin((i + 1) * 0.65))).toFixed(2))
+      )
+    };
   }
 
   const samplesPerBucket = Math.max(1, Math.floor(totalSamples / bucketCount));
@@ -235,20 +318,25 @@ async function extractAudioWaveform(filePath: string, bucketCount = 36): Promise
     if (peak > maxPeak) maxPeak = peak;
   }
 
-  return rawPeaks.map((p) => {
-    const norm = maxPeak > 0 ? p / maxPeak : 0;
-    return Number(Math.max(0.12, Math.min(1, norm)).toFixed(2));
-  });
+  return {
+    failed: false,
+    peaks: rawPeaks.map((p) => {
+      const norm = maxPeak > 0 ? p / maxPeak : 0;
+      return Number(Math.max(0.12, Math.min(1, norm)).toFixed(2));
+    })
+  };
 }
 
 async function buildAndCacheThumbMeta(
   realPath: string,
   fingerprint: string,
   sizeBytes: number,
-  storageRoot: string
+  storageRoot: string,
+  batchSignal: AbortSignal
 ): Promise<MediaAssetThumbMeta | null> {
+  if (batchSignal.aborted) return null;
   const kind = assetKindFromPath(realPath);
-  if (!kind) return null;
+  if (!kind || kind === 'font') return null;
 
   const cacheDir = cacheDirForStorage(storageRoot);
   fs.mkdirSync(cacheDir, { recursive: true });
@@ -269,20 +357,28 @@ async function buildAndCacheThumbMeta(
   const ext = path.extname(realPath).slice(1).toLowerCase();
 
   try {
-    const { signal: probeSignal, cleanup: cleanupProbe } = createTimedShutdownSignal(15_000);
+    const { signal: probeSignal, cleanup: cleanupProbe } = createTimedShutdownSignal(
+      15_000,
+      batchSignal
+    );
     let probe: Awaited<ReturnType<typeof probeFileJSON>>;
     try {
       probe = await probeFileJSON(realPath, probeSignal);
     } finally {
       cleanupProbe();
     }
+    if (batchSignal.aborted) return null;
     const streams = probe.streams ?? [];
 
     if (kind === 'audio') {
       const audioStream = streams.find((s) => s.codec_type === 'audio');
       duration = Math.max(0, Number(probe.format?.duration ?? audioStream?.duration ?? 0) || 0);
       codecName = audioStream?.codec_name ?? ext;
-      waveformPeaks = await extractAudioWaveform(realPath, 36);
+      const wf = await extractAudioWaveform(realPath, 36, batchSignal);
+      waveformPeaks = wf.peaks;
+      if (wf.failed) {
+        thumbFailed = true;
+      }
     } else if (kind === 'image') {
       const imgStream = streams.find((s) => s.width && s.height);
       width = imgStream?.width ?? 0;
@@ -303,20 +399,31 @@ async function buildAndCacheThumbMeta(
         const tmpPath = `${outPath}.${crypto.randomUUID()}.tmp${outExt}`;
         const encodeArgs =
           outExt === '.png' ? ['-pix_fmt', 'rgba', '-f', 'image2'] : ['-q:v', '4', '-f', 'image2'];
-        const res = await runFFmpegQuiet([
-          '-i',
-          realPath,
-          '-vf',
-          'scale=480:480:force_original_aspect_ratio=decrease',
-          '-frames:v',
-          '1',
-          ...encodeArgs,
-          tmpPath
-        ]);
+        const res = await runFFmpegQuiet(
+          [
+            '-i',
+            realPath,
+            '-vf',
+            'scale=480:480:force_original_aspect_ratio=decrease',
+            '-frames:v',
+            '1',
+            ...encodeArgs,
+            tmpPath
+          ],
+          25_000,
+          batchSignal
+        );
+        let renamed = false;
         if (res.ok && fs.existsSync(tmpPath) && fs.statSync(tmpPath).size > 0) {
-          fs.renameSync(tmpPath, outPath);
-          thumbFileName = outName;
-        } else {
+          try {
+            renameFileWithRetrySync(tmpPath, outPath);
+            thumbFileName = outName;
+            renamed = true;
+          } catch {
+            // fall through to cleanup
+          }
+        }
+        if (!renamed) {
           try {
             if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
           } catch {
@@ -367,7 +474,8 @@ async function buildAndCacheThumbMeta(
         outPath,
         duration,
         hasAlpha,
-        codecName
+        codecName,
+        batchSignal
       });
       if (extracted) {
         thumbFileName = outName;
@@ -376,6 +484,7 @@ async function buildAndCacheThumbMeta(
       }
     }
   } catch {
+    if (batchSignal.aborted) return null;
     probeFailed = true;
     if (kind === 'image' && ext !== 'heic') {
       useOriginalAsThumb = true;
@@ -386,6 +495,8 @@ async function buildAndCacheThumbMeta(
       );
     }
   }
+
+  if (batchSignal.aborted) return null;
 
   const diskPayload: CachedMetaDisk = {
     version: CACHE_SCHEMA_VERSION,
@@ -402,12 +513,16 @@ async function buildAndCacheThumbMeta(
   };
 
   if (!probeFailed && !thumbFailed) {
+    const tmpMeta = `${metaPath}.${crypto.randomUUID()}.tmp`;
     try {
-      const tmpMeta = `${metaPath}.${crypto.randomUUID()}.tmp`;
       fs.writeFileSync(tmpMeta, JSON.stringify(diskPayload), 'utf8');
-      fs.renameSync(tmpMeta, metaPath);
+      renameFileWithRetrySync(tmpMeta, metaPath);
     } catch {
-      // non-fatal cache write failure
+      try {
+        if (fs.existsSync(tmpMeta)) fs.unlinkSync(tmpMeta);
+      } catch {
+        // ignore cleanup
+      }
     }
   }
 
@@ -461,6 +576,19 @@ export async function getMediaAssetThumbMeta(
             ? realPath
             : null;
         if (!cached.thumbFileName || (thumbPath && fs.existsSync(thumbPath))) {
+          // Throttled LRU mtime touch so actively viewed thumbnails aren't evicted by TTL (BUG-055)
+          try {
+            const metaStat = fs.statSync(metaPath);
+            if (Date.now() - metaStat.mtimeMs > 12 * 3600 * 1000) {
+              const now = new Date();
+              void fs.promises.utimes(metaPath, now, now).catch(() => undefined);
+              if (cached.thumbFileName && thumbPath) {
+                void fs.promises.utimes(thumbPath, now, now).catch(() => undefined);
+              }
+            }
+          } catch {
+            // ignore touch failure
+          }
           return {
             filePath: realPath,
             fingerprint,
@@ -484,8 +612,10 @@ export async function getMediaAssetThumbMeta(
   const existing = inFlight.get(dedupKey);
   if (existing) return await existing;
 
-  const task = withConcurrencySlot(() =>
-    buildAndCacheThumbMeta(realPath, fingerprint, stat.size, storageRoot)
+  const task = withConcurrencySlot(
+    (batchSignal) =>
+      buildAndCacheThumbMeta(realPath, fingerprint, stat.size, storageRoot, batchSignal),
+    null
   ).finally(() => {
     inFlight.delete(dedupKey);
   });
@@ -516,10 +646,11 @@ const inFlightWaveforms = new Map<string, Promise<number[]>>();
  * real-time timeline waveforms (fast 1kHz mono decode + disk cache).
  */
 export async function getTimelineAudioWaveform(
-  filePath: string,
+  rawFilePath: string,
   bucketCountRaw = 120,
   storageRoot = getStorageRoot()
 ): Promise<number[]> {
+  const filePath = unwrapMediaPathInput(rawFilePath);
   if (!filePath || !fs.existsSync(filePath)) return [];
   const safeBucketRaw = Number.isFinite(bucketCountRaw) ? bucketCountRaw : 120;
   const bucketCount = Math.max(16, Math.min(320, Math.round(safeBucketRaw)));
@@ -555,21 +686,26 @@ export async function getTimelineAudioWaveform(
   const existing = inFlightWaveforms.get(dedupKey);
   if (existing) return await existing;
 
-  const task = withConcurrencySlot(async () => {
-    const res = await runFFmpegQuiet([
-      '-i',
-      realPath,
-      '-vn',
-      '-t',
-      '300',
-      '-ac',
-      '1',
-      '-ar',
-      '1000',
-      '-f',
-      's16le',
-      'pipe:1'
-    ]);
+  const task = withConcurrencySlot(async (batchSignal) => {
+    const res = await runFFmpegQuiet(
+      [
+        '-i',
+        realPath,
+        '-vn',
+        '-t',
+        '300',
+        '-ac',
+        '1',
+        '-ar',
+        '1000',
+        '-f',
+        's16le',
+        'pipe:1'
+      ],
+      25_000,
+      batchSignal
+    );
+    if (batchSignal.aborted) return [];
     const buf = res.stdout;
     const totalSamples = Math.floor(buf.length / 2);
     if (!res.ok || totalSamples < 8) {
@@ -593,16 +729,20 @@ export async function getTimelineAudioWaveform(
     const peaks = rawPeaks.map((p) =>
       Number(Math.max(0.06, Math.min(1, maxPeak > 0 ? p / maxPeak : 0)).toFixed(2))
     );
+    const tmpWf = `${cacheFile}.${crypto.randomUUID()}.tmp`;
     try {
       fs.mkdirSync(cacheDir, { recursive: true });
-      const tmpWf = `${cacheFile}.${crypto.randomUUID()}.tmp`;
       fs.writeFileSync(tmpWf, JSON.stringify({ fingerprint, peaks }), 'utf8');
-      fs.renameSync(tmpWf, cacheFile);
+      renameFileWithRetrySync(tmpWf, cacheFile);
     } catch {
-      // ignore cache write error
+      try {
+        if (fs.existsSync(tmpWf)) fs.unlinkSync(tmpWf);
+      } catch {
+        // ignore cleanup
+      }
     }
     return peaks;
-  }).finally(() => {
+  }, []).finally(() => {
     inFlightWaveforms.delete(dedupKey);
   });
 
@@ -681,7 +821,7 @@ export async function getDetailedAudioWaveform(
   const existing = inFlightDetailedWaveforms.get(dedupKey);
   if (existing) return await existing;
 
-  const task = withConcurrencySlot(async (): Promise<DetailedWaveformResult | null> => {
+  const task = withConcurrencySlot(async (batchSignal): Promise<DetailedWaveformResult | null> => {
     const decodeSampleRate = 1000;
     const baseArgs = (mapTrack: boolean): string[] => {
       const args = ['-i', realPath, '-vn', '-t', '3600'];
@@ -692,9 +832,11 @@ export async function getDetailedAudioWaveform(
       return args;
     };
 
-    let res = await runFFmpegQuiet(baseArgs(true));
+    let res = await runFFmpegQuiet(baseArgs(true), 25_000, batchSignal);
+    if (batchSignal.aborted) return null;
     if ((!res.ok || res.stdout.length < 16) && audioStreamIndex != null) {
-      res = await runFFmpegQuiet(baseArgs(false));
+      res = await runFFmpegQuiet(baseArgs(false), 25_000, batchSignal);
+      if (batchSignal.aborted) return null;
     }
 
     const buf = res.stdout;
@@ -736,16 +878,20 @@ export async function getDetailedAudioWaveform(
       duration: Number(decodedDuration.toFixed(3))
     };
 
+    const tmpWf = `${cacheFile}.${crypto.randomUUID()}.tmp`;
     try {
       fs.mkdirSync(cacheDir, { recursive: true });
-      const tmpWf = `${cacheFile}.${crypto.randomUUID()}.tmp`;
       fs.writeFileSync(tmpWf, JSON.stringify({ fingerprint, ...result }), 'utf8');
-      fs.renameSync(tmpWf, cacheFile);
+      renameFileWithRetrySync(tmpWf, cacheFile);
     } catch {
-      // ignore cache write error
+      try {
+        if (fs.existsSync(tmpWf)) fs.unlinkSync(tmpWf);
+      } catch {
+        // ignore cleanup
+      }
     }
     return result;
-  }).finally(() => {
+  }, null).finally(() => {
     inFlightDetailedWaveforms.delete(dedupKey);
   });
 
@@ -769,7 +915,7 @@ const inFlightFilmstrips = new Map<string, Promise<VideoFilmstripDiskInfo | null
  */
 export async function getVideoFilmstrip(
   filePath: string,
-  frameCountRaw = 16,
+  frameCountRaw = 32,
   storageRoot = getStorageRoot()
 ): Promise<VideoFilmstripDiskInfo | null> {
   if (!filePath || !fs.existsSync(filePath)) return null;
@@ -781,12 +927,10 @@ export async function getVideoFilmstrip(
     return null;
   }
 
-  const frameCount = Math.max(4, Math.min(32, Math.round(Number(frameCountRaw) || 16)));
-  const frameWidth = 64;
-  const frameHeight = 96;
+  const frameCount = Math.max(4, Math.min(48, Math.round(Number(frameCountRaw) || 32)));
   const realPath = safeRealpath(filePath);
   const fingerprint = `${stat.size}-${Math.floor(stat.mtimeMs)}`;
-  const keyHash = hashKeyForAsset(realPath, `${fingerprint}|filmstrip|${frameCount}|${frameWidth}x${frameHeight}`);
+  const keyHash = hashKeyForAsset(realPath, `${fingerprint}|filmstrip-v2|${frameCount}`);
   const cacheDir = cacheDirForStorage(storageRoot);
   const spritePath = path.join(cacheDir, `filmstrip-${keyHash}.jpg`);
   const metaPath = path.join(cacheDir, `filmstrip-${keyHash}.json`);
@@ -804,13 +948,17 @@ export async function getVideoFilmstrip(
         parsed.fingerprint === fingerprint &&
         typeof parsed.duration === 'number' &&
         parsed.duration > 0 &&
+        typeof parsed.frameWidth === 'number' &&
+        parsed.frameWidth > 0 &&
+        typeof parsed.frameHeight === 'number' &&
+        parsed.frameHeight > 0 &&
         fs.statSync(spritePath).size > 0
       ) {
         return {
           spritePath,
           frameCount: parsed.frameCount ?? frameCount,
-          frameWidth: parsed.frameWidth ?? frameWidth,
-          frameHeight: parsed.frameHeight ?? frameHeight,
+          frameWidth: parsed.frameWidth,
+          frameHeight: parsed.frameHeight,
           duration: parsed.duration
         };
       }
@@ -823,18 +971,43 @@ export async function getVideoFilmstrip(
   const existing = inFlightFilmstrips.get(dedupKey);
   if (existing) return await existing;
 
-  const task = withConcurrencySlot(async (): Promise<VideoFilmstripDiskInfo | null> => {
+  const task = withConcurrencySlot(async (batchSignal): Promise<VideoFilmstripDiskInfo | null> => {
     let duration = 0;
+    let srcWidth = 0;
+    let srcHeight = 0;
     try {
-      const { signal: probeSignal, cleanup: cleanupProbe } = createTimedShutdownSignal(12_000);
+      const { signal: probeSignal, cleanup: cleanupProbe } = createTimedShutdownSignal(
+        12_000,
+        batchSignal
+      );
       try {
         const probe = await probeFileJSON(realPath, probeSignal);
-        const vStream = probe.streams?.find((s) => s.codec_type === 'video');
-        if (!vStream) return null;
-        duration = Math.max(
-          0.1,
-          Number(probe.format?.duration ?? vStream.duration ?? 0) || 0
+        const vStream = probe.streams?.find(
+          (s) => s.codec_type === 'video' && (s.disposition?.attached_pic ?? 0) !== 1
         );
+        if (!vStream) return null;
+        const fmtDur = Number(probe.format?.duration ?? 0) || 0;
+        const vidDur = Number(vStream.duration ?? 0) || 0;
+        const effectiveDur =
+          fmtDur > 0 && vidDur > 0 ? Math.min(fmtDur, vidDur) : fmtDur || vidDur;
+        duration = Math.max(0.1, effectiveDur);
+        if (vStream.width && vStream.height) {
+          let rotation = 0;
+          let hasSideRotation = false;
+          if (Array.isArray(vStream.side_data_list)) {
+            const r = vStream.side_data_list.find((d) => typeof d.rotation === 'number')?.rotation;
+            if (r != null) {
+              rotation = Math.round(r);
+              hasSideRotation = true;
+            }
+          }
+          if (!hasSideRotation && vStream.tags?.rotate) {
+            rotation = Number.parseInt(vStream.tags.rotate, 10) || 0;
+          }
+          const rotated = Math.abs(rotation) % 180 === 90;
+          srcWidth = rotated ? vStream.height : vStream.width;
+          srcHeight = rotated ? vStream.width : vStream.height;
+        }
       } finally {
         cleanupProbe();
       }
@@ -842,10 +1015,23 @@ export async function getVideoFilmstrip(
       return null;
     }
 
+    if (batchSignal.aborted) return null;
+
+    const srcAspect = srcWidth > 0 && srcHeight > 0 ? srcWidth / srcHeight : 9 / 16;
+    const clampedAspect = Math.max(2 / 3, Math.min(16 / 9, srcAspect));
+    let frameHeight = 144;
+    let frameWidth = Math.max(64, Math.round((frameHeight * clampedAspect) / 2) * 2);
+    const maxSpriteWidth = 7680;
+    if (frameWidth * frameCount > maxSpriteWidth) {
+      const scale = maxSpriteWidth / (frameWidth * frameCount);
+      frameHeight = Math.max(72, Math.floor((frameHeight * scale) / 2) * 2);
+      frameWidth = Math.max(48, Math.floor((frameWidth * scale) / 2) * 2);
+    }
+
     fs.mkdirSync(cacheDir, { recursive: true });
     const tmpPath = `${spritePath}.${crypto.randomUUID()}.tmp.jpg`;
     const fps = Math.max(0.02, frameCount / Math.max(0.2, duration));
-    const vf = `fps=${fps.toFixed(5)},scale=${frameWidth}:${frameHeight}:force_original_aspect_ratio=increase,crop=${frameWidth}:${frameHeight},tile=${frameCount}x1`;
+    const vf = `fps=${fps.toFixed(5)},scale=${frameWidth}:${frameHeight}:force_original_aspect_ratio=increase:flags=lanczos,crop=${frameWidth}:${frameHeight},tile=${frameCount}x1`;
 
     // Full decode with low thread count avoids sparse-GOP `-skip_frame nokey` black trailing tiles
     const res = await runFFmpegQuiet(
@@ -861,25 +1047,31 @@ export async function getVideoFilmstrip(
         '-frames:v',
         '1',
         '-q:v',
-        '6',
+        '3',
         '-f',
         'image2',
         tmpPath
       ],
-      30_000
+      30_000,
+      batchSignal
     );
     let ok = false;
-    if (res.ok && fs.existsSync(tmpPath) && fs.statSync(tmpPath).size > 0) {
-      fs.renameSync(tmpPath, spritePath);
-      ok = true;
-    } else {
+    if (!batchSignal.aborted && res.ok && fs.existsSync(tmpPath) && fs.statSync(tmpPath).size > 0) {
+      try {
+        renameFileWithRetrySync(tmpPath, spritePath);
+        ok = true;
+      } catch {
+        ok = false;
+      }
+    }
+    if (!ok) {
       try {
         if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
       } catch {
         // ignore cleanup
       }
+      return null;
     }
-    if (!ok) return null;
 
     const info: VideoFilmstripDiskInfo = {
       spritePath,
@@ -888,15 +1080,19 @@ export async function getVideoFilmstrip(
       frameHeight,
       duration: Number(duration.toFixed(3))
     };
+    const tmpMeta = `${metaPath}.${crypto.randomUUID()}.tmp`;
     try {
-      const tmpMeta = `${metaPath}.${crypto.randomUUID()}.tmp`;
       fs.writeFileSync(tmpMeta, JSON.stringify({ fingerprint, ...info }), 'utf8');
-      fs.renameSync(tmpMeta, metaPath);
+      renameFileWithRetrySync(tmpMeta, metaPath);
     } catch {
-      // non-fatal
+      try {
+        if (fs.existsSync(tmpMeta)) fs.unlinkSync(tmpMeta);
+      } catch {
+        // ignore cleanup
+      }
     }
     return info;
-  }).finally(() => {
+  }, null).finally(() => {
     inFlightFilmstrips.delete(dedupKey);
   });
 

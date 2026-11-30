@@ -49,34 +49,114 @@ export const CUT_STYLES: CutStyle[] = ['顺剪', '混剪'];
 export type CandidateScopeMode = '跨集混剪' | '单集独立';
 export const CANDIDATE_SCOPE_MODES: CandidateScopeMode[] = ['跨集混剪', '单集独立'];
 
-export type DramaFocusStyle = '均衡综合' | '打脸爽感' | '悬念卡点' | '虐心催泪' | '甜宠互动';
+export const MONTAGE_TARGET_PRESETS: readonly number[] = [5, 10, 15, 20, 30, 45, 60];
+export const MONTAGE_TARGET_MIN_SECONDS = 1;
+export const MONTAGE_TARGET_MAX_SECONDS = 600;
+
+export type DramaFocusStyle =
+  | '均衡综合'
+  | '打脸爽感'
+  | '悬念卡点'
+  | '虐心催泪'
+  | '甜宠互动'
+  | '伦理抓马'
+  | '前3秒钩子'
+  | '逆袭致富';
+
 export const DRAMA_FOCUS_STYLES: DramaFocusStyle[] = [
   '均衡综合',
   '打脸爽感',
   '悬念卡点',
   '虐心催泪',
-  '甜宠互动'
+  '甜宠互动',
+  '伦理抓马',
+  '前3秒钩子',
+  '逆袭致富'
 ];
 
 export const DRAMA_FOCUS_DIRECTIVES: Record<DramaFocusStyle, string> = {
-  均衡综合: '',
+  均衡综合:
+    '遵循短剧投流黄金节奏，均衡覆盖“开场强钩子 → 冲突升级铺垫 → 爽点/情绪转折 → 悬念卡点收束”，每个窗口优先保留信息密度高、因果完整、人物情绪张力强的核心桥段。',
   打脸爽感:
-    '优先捕捉主角忍辱反击、亮明身份、当众打脸、打脸逆转、碾压嚣张反派的高燃片段，并酌情抬高这类反转片段的评分。',
+    '优先捕捉主角忍辱反击、亮明身份、甩出黑卡/合同/证据、当众打脸、打脸逆转、碾压嚣张反派的高燃片段，并酌情抬高这类反转片段的评分。',
   悬念卡点:
-    '优先捕捉强冲突钩子、突发危机、惊天秘密披露以及在最关键一句或震惊微表情处收束的悬念卡点片段，让观众产生强烈追看欲望。',
+    '优先捕捉强冲突钩子、突发危机、惊天秘密披露以及在最关键一句或震惊微表情处收束的悬念卡点片段，让观众产生强烈追看欲望，绝不拖到答案彻底揭晓。',
   虐心催泪:
     '优先捕捉生离死别、严重误会决裂、遭背叛羞辱、情绪彻底崩溃或含泪对质的高感染力共情片段，完整保留前因与情绪爆发。',
   甜宠互动:
-    '优先捕捉高甜互动、霸总护妻、英雄救美、心动反差萌、公开表白或撒糖拉扯等吸睛 CP 片段，注重表情与动作连贯性。'
+    '优先捕捉高甜互动、霸总护妻、英雄救美、心动反差萌、公开表白或撒糖拉扯等吸睛 CP 片段，注重表情与动作连贯性。',
+  伦理抓马:
+    '优先捕捉出轨捉奸、当场撕破脸、豪门婆媳/恶毒继母刁难反杀、真假千金/亲子鉴定炸裂、逼婚退婚等高火药味强情绪对峙片段。',
+  前3秒钩子:
+    '专攻信息流买量黄金前 3–12 秒吸睛开头：优先捕捉开场即高潮的强视觉/强台词冲击（扇耳光、当众羞辱、持物威胁、突发惊变、炸裂宣言），跳过慢热铺垫。',
+  逆袭致富:
+    '优先捕捉底层/伪装大佬翻盘、鉴宝捡漏、天价转账/黑卡刷卡、豪车豪宅/权贵撑腰、从被轻视到全场震惊跪舔的阶层反转爽段。'
 };
 
 export const DRAMA_FOCUS_SUBTITLES: Record<DramaFocusStyle, string> = {
-  均衡综合: '兼顾开场钩子、冲突推进与情绪转折',
+  均衡综合: '兼顾开场钩子、冲突推进、反转与留钩',
   打脸爽感: '抓主角反击、亮身份、打脸反转爽点',
   悬念卡点: '抓突发危机、秘密披露、留钩卡点收尾',
   虐心催泪: '抓误会决裂、情绪崩溃、强共情对峙',
-  甜宠互动: '抓霸总护妻、发糖拉扯、心动反差萌'
+  甜宠互动: '抓霸总护妻、发糖拉扯、心动反差萌',
+  伦理抓马: '抓捉奸手撕、婆媳对峙、亲子鉴定炸裂',
+  前3秒钩子: '专抓开场即炸裂的买量吸睛强冲击镜头',
+  逆袭致富: '抓隐富亮底牌、捡漏暴富、阶层反杀'
 };
+
+export type AnalysisVisionDetail = 'standard' | 'high';
+
+export interface AnalysisPromptPreset {
+  id: string;
+  name: string;
+  focusStyle: DramaFocusStyle;
+  storyContext?: string;
+  customFocusPrompt: string;
+  createdAt: number; // unix ms
+}
+
+export type VisionPricingMode = 'auto' | 'free' | 'custom';
+
+export interface CustomVisionPricing {
+  mode: VisionPricingMode;
+  inputPerMillionUSD: number;
+  outputPerMillionUSD: number;
+}
+
+export type CostPricingSource = 'catalog' | 'custom' | 'free' | 'fallback';
+
+export interface AnalysisCostEstimate {
+  /** Voice ASR estimated cost (USD) */
+  voice: number;
+  /** Text screening + visual review estimated cost (USD), preserved for backwards compatibility */
+  vision: number;
+  /** AI Montage Director estimated cost (USD) */
+  director: number;
+  /** Total estimated cost (USD): voice + vision + director */
+  total: number;
+  /** Lower bound of plausible total cost (USD) */
+  lowTotal: number;
+  /** Upper bound of plausible total cost (USD) */
+  highTotal: number;
+  /** Reference CNY per USD exchange rate for display */
+  cnyRate: number;
+  episodesCount: number;
+  windowsCount: number;
+  estimatedFrames: number;
+  voiceProviderLabel: string;
+  visionModelLabel: string;
+  pricingSource: CostPricingSource;
+  /** Number of already-analyzed episodes used to calibrate token usage */
+  calibratedFromEpisodes: number;
+  /** Already-spent AI + voice cost in the current project (USD) */
+  currentProjectSpent: number;
+  breakdown: {
+    voice: number;
+    textScreen: number;
+    visualReview: number;
+    director: number;
+  };
+}
 
 export type NarrativeRole = 'hook' | 'conflict' | 'climax' | 'cliffhanger' | 'resolution';
 export const NARRATIVE_ROLE_LABELS: Record<NarrativeRole, string> = {
@@ -129,6 +209,7 @@ export interface BailianTask {
   id: string;
   workspace: BailianWorkspace;
   length: number;
+  start?: number;
 }
 
 export interface Source {
@@ -178,6 +259,25 @@ export interface MontageCandidate {
 
 export type ExportModuleKind = 'montage' | 'effects' | 'stitch';
 
+export type ExportReviewStatus = 'pending' | 'picked' | 'published' | 'rejected';
+
+export const EXPORT_REVIEW_STATUSES: ExportReviewStatus[] = [
+  'pending',
+  'picked',
+  'published',
+  'rejected'
+];
+
+export const EXPORT_REVIEW_META: Record<
+  ExportReviewStatus,
+  { label: string; shortLabel: string; shortcutKey: string }
+> = {
+  pending: { label: '待审', shortLabel: '待审', shortcutKey: '0' },
+  picked: { label: '精选可投', shortLabel: '精选', shortcutKey: '1' },
+  published: { label: '已投放', shortLabel: '已投', shortcutKey: '2' },
+  rejected: { label: '淘汰', shortLabel: '淘汰', shortcutKey: '3' }
+};
+
 export interface LastExportTarget {
   path: string;
   isDirectory: boolean;
@@ -200,6 +300,7 @@ export interface ExportRecord {
   module?: ExportModuleKind;
   contentSignature?: string;
   existsOnDisk?: boolean;
+  reviewStatus?: ExportReviewStatus;
 }
 
 // ============================================================================
@@ -863,6 +964,7 @@ export interface EffectsPoolMeta {
   tagPresets: Record<string, EffectsTagDefaultPreset>;
   tagCatalog?: EffectsTagDef[];
   deletedBuiltinTagIds?: string[];
+  updatedAt?: number;
 }
 
 export interface MediaAssetThumbMeta {
@@ -1040,6 +1142,12 @@ export interface VideoFilmstripInfo {
   duration: number;
 }
 
+export interface EffectsSubtitleASRCheckpoint {
+  cursor: number;
+  lines: Dialogue[];
+  bailianTask?: BailianTask | null;
+}
+
 export interface EffectsVideoItem {
   id: string;
   name: string;
@@ -1057,6 +1165,8 @@ export interface EffectsVideoItem {
   layerOverrides?: Record<string, EffectsLayerOverride> | null;
   subtitleCues?: SubtitleCue[] | null;
   markers?: EffectsTimelineMarker[] | null;
+  /** Persistent checkpoint for Effects AI subtitle transcription (prevents Bailian double-billing on disconnect - BUG-018) */
+  subtitleAsrCheckpoint?: EffectsSubtitleASRCheckpoint | null;
 }
 
 export interface EffectsOverlayVideoItem {
@@ -1155,12 +1265,19 @@ export interface Project {
   exports: ExportRecord[];
   focusStyle: DramaFocusStyle;
   customFocusPrompt: string;
+  storyContext?: string;
+  analysisVisionDetail?: AnalysisVisionDetail;
   translationTarget: string;
   showTranslation: boolean;
   stitch: StitchWorkspaceState;
   effects: EffectsWorkspaceState;
   lastError?: string | null;
   lastFailedStage?: string | null;
+  /** Project-level AI cost ledger independent of sources[0] (BUG-018: pure-effects / 0-source projects) */
+  extraVoiceCost?: number;
+  extraAiCost?: number;
+  pinned?: boolean;
+  archived?: boolean;
   createdAt: number; // unix ms
   updatedAt: number; // unix ms
 }
@@ -1173,6 +1290,7 @@ export interface Library {
   sharedEffectsPresets: EffectsUserPreset[];
   sharedEffectsTemplates: EffectsMultiLayerTemplate[];
   sharedTextStylePresets?: EffectsTextStylePreset[];
+  sharedAnalysisPromptPresets?: AnalysisPromptPreset[];
   effectsPoolMeta: EffectsPoolMeta;
 }
 
@@ -1331,6 +1449,19 @@ export type QueuedJobKind =
       styleLabel: string;
       resolution: ExportResolution;
       contentSignature?: string;
+    }
+  | {
+      kind: 'stitchToEffects';
+      comboID: string;
+      comboIndex: number;
+      segCount: number;
+      slices: StitchResolvedSlice[];
+      slotSpans: EffectsSlotSpan[];
+      destination: string;
+      resolution: ExportResolution;
+      aspectFit: StitchAspectFitMode;
+      normalizeAudio: boolean;
+      contentSignature: string;
     };
 
 export type TaskLane = 'ai' | 'render';
@@ -1466,6 +1597,7 @@ export interface VoiceSettings {
   workspace: BailianWorkspace;
   whisper: WhisperSettings;
   magpie: MagpieSettings;
+  customVisionPricing?: CustomVisionPricing;
 }
 
 export interface DisplaySettings {
@@ -1490,8 +1622,8 @@ export interface ConnectionTestReport {
 // Unified Media Library Models
 // ============================================================================
 
-export type MediaLibrarySection = 'effects' | 'drama';
-export type MediaAssetKind = 'video' | 'image' | 'audio';
+export type MediaLibrarySection = 'effects' | 'drama' | 'fonts';
+export type MediaAssetKind = 'video' | 'image' | 'audio' | 'font';
 export type MediaImportFileOperation = '复制（保留原件）' | '移动（省空间）';
 
 export const DEFAULT_EFFECTS_CATEGORIES = [
@@ -1535,6 +1667,7 @@ export interface UnifiedMediaLibrarySnapshot {
   rootExists: boolean;
   effects: SectionMediaSnapshot;
   drama: SectionMediaSnapshot;
+  fonts: SectionMediaSnapshot;
   allVideosForStitch: SectionMediaSnapshot;
 }
 
@@ -1554,6 +1687,7 @@ export interface SecretsAvailability {
   hasOpenAI: boolean;
   hasMagpie: boolean;
   bailianRegions: BailianRegion[];
+  usingPlaintextFallback?: boolean;
 }
 
 export type CacheCategoryKey = 'previews' | 'proxies' | 'thumbnails' | 'sfx';

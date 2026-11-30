@@ -220,31 +220,46 @@ export const LayoutMetrics = {
     minRight: number;
     maxBudget: number;
   }): { left: number; right: number } {
-    let lw = Math.max(params.minLeft, Math.floor(params.storedLeft));
-    let rw = Math.max(params.minRight, Math.floor(params.storedRight));
-    const budget = Math.floor(params.maxBudget);
+    const minLeft = Number.isFinite(params.minLeft) ? Math.max(0, Math.floor(params.minLeft)) : 0;
+    const minRight = Number.isFinite(params.minRight) ? Math.max(0, Math.floor(params.minRight)) : 0;
+    const rawBudget = Number.isFinite(params.maxBudget)
+      ? Math.floor(params.maxBudget)
+      : minLeft + minRight;
+    const budget = Math.max(minLeft + minRight, rawBudget);
+    const safeStoredLeft = Number.isFinite(params.storedLeft)
+      ? Math.floor(params.storedLeft)
+      : params.storedLeft === Number.POSITIVE_INFINITY
+        ? budget
+        : minLeft;
+    const safeStoredRight = Number.isFinite(params.storedRight)
+      ? Math.floor(params.storedRight)
+      : params.storedRight === Number.POSITIVE_INFINITY
+        ? budget
+        : minRight;
+    let lw = Math.max(minLeft, Math.min(budget, safeStoredLeft));
+    let rw = Math.max(minRight, Math.min(budget, safeStoredRight));
     if (lw + rw <= budget) {
       return { left: lw, right: rw };
     }
     const excess = lw + rw - budget;
-    const leftSlack = Math.max(0, lw - params.minLeft);
-    const rightSlack = Math.max(0, rw - params.minRight);
+    const leftSlack = Math.max(0, lw - minLeft);
+    const rightSlack = Math.max(0, rw - minRight);
     const totalSlack = leftSlack + rightSlack;
     if (totalSlack <= 0) {
-      return { left: params.minLeft, right: params.minRight };
+      return { left: minLeft, right: minRight };
     }
     const cutLeft = Math.ceil(excess * (leftSlack / totalSlack));
     const cutRight = Math.max(0, excess - cutLeft);
-    lw = Math.max(params.minLeft, lw - cutLeft);
-    rw = Math.max(params.minRight, rw - cutRight);
+    lw = Math.max(minLeft, lw - cutLeft);
+    rw = Math.max(minRight, rw - cutRight);
     // If clamping one side left remaining excess, absorb it from the other side's slack
     const rem = lw + rw - budget;
     if (rem > 0) {
-      const extraLeft = Math.min(rem, Math.max(0, lw - params.minLeft));
+      const extraLeft = Math.min(rem, Math.max(0, lw - minLeft));
       lw -= extraLeft;
       const rem2 = rem - extraLeft;
       if (rem2 > 0) {
-        rw = Math.max(params.minRight, rw - rem2);
+        rw = Math.max(minRight, rw - rem2);
       }
     }
     return { left: lw, right: rw };
@@ -259,12 +274,18 @@ export const LayoutMetrics = {
     minCenterWidth: number;
     splitterWidth?: number;
   }): number {
-    const splitterWidth = params.splitterWidth ?? 8;
+    const minW = Number.isFinite(params.minWidth) ? Math.max(0, params.minWidth) : 200;
+    const splitterWidth = Number.isFinite(params.splitterWidth) ? Math.max(0, params.splitterWidth!) : 8;
+    const totalW = Number.isFinite(params.totalWidth) ? Math.max(0, params.totalWidth) : minW * 3;
+    const otherW = Number.isFinite(params.otherSideWidth) ? Math.max(0, params.otherSideWidth) : minW;
+    const minC = Number.isFinite(params.minCenterWidth) ? Math.max(0, params.minCenterWidth) : 240;
+    const startW = Number.isFinite(params.startWidth) ? params.startWidth : minW;
+    const delta = Number.isFinite(params.delta) ? params.delta : 0;
     const maxWidth = Math.max(
-      params.minWidth,
-      Math.floor(params.totalWidth - params.otherSideWidth - params.minCenterWidth - splitterWidth * 2)
+      minW,
+      Math.floor(totalW - otherW - minC - splitterWidth * 2)
     );
-    return Math.round(Math.max(params.minWidth, Math.min(maxWidth, params.startWidth + params.delta)));
+    return Math.round(Math.max(minW, Math.min(maxWidth, startW + delta)));
   },
 
   clampVerticalSplitHeight(params: {
@@ -275,17 +296,22 @@ export const LayoutMetrics = {
     availableHeight: number;
     splitterHeight?: number;
   }): number {
-    const splitterHeight = params.splitterHeight ?? 8;
+    const minU = Number.isFinite(params.minUpper) ? Math.max(0, params.minUpper) : 120;
+    const minL = Number.isFinite(params.minLower) ? Math.max(0, params.minLower) : 120;
+    const splitterHeight = Number.isFinite(params.splitterHeight) ? Math.max(0, params.splitterHeight!) : 8;
+    const availH = Number.isFinite(params.availableHeight) ? Math.max(0, params.availableHeight) : minU + minL;
+    const startH = Number.isFinite(params.startHeight) ? params.startHeight : minU;
+    const deltaY = Number.isFinite(params.deltaY) ? params.deltaY : 0;
     const maxUpper = Math.max(
-      params.minUpper,
-      Math.floor(params.availableHeight - params.minLower - splitterHeight)
+      minU,
+      Math.floor(availH - minL - splitterHeight)
     );
-    return Math.round(Math.max(params.minUpper, Math.min(maxUpper, params.startHeight + params.deltaY)));
+    return Math.round(Math.max(minU, Math.min(maxUpper, startH + deltaY)));
   },
 
   fittedVideoBox(availWidth: number, availHeight: number, aspect: number): { width: number; height: number } {
-    const safeW = Math.max(1, Math.floor(availWidth));
-    const safeH = Math.max(1, Math.floor(availHeight));
+    const safeW = Number.isFinite(availWidth) ? Math.max(1, Math.floor(availWidth)) : 1;
+    const safeH = Number.isFinite(availHeight) ? Math.max(1, Math.floor(availHeight)) : 1;
     const safeAspect = aspect > 0 && Number.isFinite(aspect) ? aspect : 9 / 16;
     if (safeW / safeH >= safeAspect) {
       const h = safeH;
@@ -306,20 +332,24 @@ export const LayoutMetrics = {
     minCenterWidth: number;
     splitterWidth?: number;
   }): { left: number; right: number } {
-    const splitterWidth = params.splitterWidth ?? 8;
+    const minL = Number.isFinite(params.minLeft) ? Math.max(0, params.minLeft) : 200;
+    const minR = Number.isFinite(params.minRight) ? Math.max(0, params.minRight) : 200;
+    const splitterWidth = Number.isFinite(params.splitterWidth) ? Math.max(0, params.splitterWidth!) : 8;
+    const totalW = Number.isFinite(params.totalWidth) ? Math.max(0, params.totalWidth) : minL + minR + 300;
+    const minC = Number.isFinite(params.minCenterWidth) ? Math.max(0, params.minCenterWidth) : 240;
     const targetBudget = Math.max(
-      params.minLeft + params.minRight,
-      Math.floor(params.totalWidth - params.minCenterWidth - splitterWidth * 2)
+      minL + minR,
+      Math.floor(totalW - minC - splitterWidth * 2)
     );
-    const curL = Math.max(params.minLeft, Math.floor(params.currentLeft));
-    const curR = Math.max(params.minRight, Math.floor(params.currentRight));
+    const curL = Number.isFinite(params.currentLeft) ? Math.max(minL, Math.floor(params.currentLeft)) : minL;
+    const curR = Number.isFinite(params.currentRight) ? Math.max(minR, Math.floor(params.currentRight)) : minR;
     const extra = targetBudget - (curL + curR);
     if (extra <= 0) {
       return this.resolveSideWidths({
         storedLeft: curL,
         storedRight: curR,
-        minLeft: params.minLeft,
-        minRight: params.minRight,
+        minLeft: minL,
+        minRight: minR,
         maxBudget: targetBudget
       });
     }

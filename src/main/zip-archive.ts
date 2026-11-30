@@ -18,6 +18,8 @@ export interface ZipReadEntry {
 export interface ZipReadOptions {
   maxEntryBytes?: number;
   maxTotalBytes?: number;
+  maxEntries?: number;
+  maxCompressionRatio?: number;
   /** Optional filter: return true to extract this entry's bytes, false to skip it */
   filter?: (entryName: string) => boolean;
 }
@@ -31,6 +33,8 @@ const METHOD_DEFLATE = 8;
 
 const DEFAULT_MAX_ENTRY_BYTES = 512 * 1024 * 1024; // 512 MB per entry
 const DEFAULT_MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB total uncompressed
+const DEFAULT_MAX_ENTRIES = 2000;
+const DEFAULT_MAX_COMPRESSION_RATIO = 100; // applies to entries > 1 MB
 const ZIP32_LIMIT = 0xffffffff;
 
 const CRC32_TABLE = (() => {
@@ -259,9 +263,15 @@ export function readZipEntries(buf: Buffer, options?: ZipReadOptions): ZipReadEn
 
   const maxEntryBytes = options?.maxEntryBytes ?? DEFAULT_MAX_ENTRY_BYTES;
   const maxTotalBytes = options?.maxTotalBytes ?? DEFAULT_MAX_TOTAL_BYTES;
+  const maxEntries = options?.maxEntries ?? DEFAULT_MAX_ENTRIES;
+  const maxCompressionRatio = options?.maxCompressionRatio ?? DEFAULT_MAX_COMPRESSION_RATIO;
+  if (totalEntries > maxEntries) {
+    throw new Error(`ZIP 模板包条目数超出安全上限（${totalEntries} > ${maxEntries}）。`);
+  }
   let totalExtractedBytes = 0;
 
   const results: ZipReadEntry[] = [];
+  const seenNames = new Set<string>();
   let cursor = cdOffset;
 
   for (let i = 0; i < totalEntries; i++) {
@@ -302,6 +312,10 @@ export function readZipEntries(buf: Buffer, options?: ZipReadOptions): ZipReadEn
     }
 
     const cleanName = normalizeZipEntryName(rawName);
+    if (seenNames.has(cleanName)) {
+      throw new Error(`ZIP 模板包包含重复条目路径（可能存在篡改或冲突）：${cleanName}`);
+    }
+    seenNames.add(cleanName);
     if (options?.filter && !options.filter(cleanName)) {
       continue;
     }
@@ -309,8 +323,15 @@ export function readZipEntries(buf: Buffer, options?: ZipReadOptions): ZipReadEn
     if (uncompSize > maxEntryBytes) {
       throw new Error(`ZIP 条目体积超出安全上限：${cleanName}`);
     }
-    totalExtractedBytes += uncompSize;
-    if (totalExtractedBytes > maxTotalBytes) {
+    if (
+      method === METHOD_DEFLATE &&
+      uncompSize > 1024 * 1024 &&
+      (compSize === 0 || uncompSize / compSize > maxCompressionRatio)
+    ) {
+      throw new Error(`ZIP 条目压缩比异常（疑似压缩炸弹）：${cleanName}`);
+    }
+    const remainingBudget = Math.max(0, maxTotalBytes - totalExtractedBytes);
+    if (uncompSize > remainingBudget) {
       throw new Error('ZIP 模板包总解压体积超出安全上限。');
     }
 
@@ -331,15 +352,38 @@ export function readZipEntries(buf: Buffer, options?: ZipReadOptions): ZipReadEn
     const compressed = buf.subarray(dataStart, dataEnd);
     let data: Buffer;
     if (method === METHOD_STORE) {
+      if (compSize !== uncompSize || compSize > maxEntryBytes || compSize > remainingBudget) {
+        throw new Error(`ZIP 未压缩条目长度声明不一致或超出上限：${cleanName}`);
+      }
       data = Buffer.from(compressed);
     } else if (method === METHOD_DEFLATE) {
-      data = zlib.inflateRawSync(compressed, { maxOutputLength: maxEntryBytes });
+      // Never trust CD uncompSize alone: bound actual inflate allocation tightly by declared uncompSize AND remaining total budget (BUG-007)
+      const strictMaxOut = Math.min(uncompSize, maxEntryBytes, remainingBudget);
+      try {
+        data = zlib.inflateRawSync(compressed, { maxOutputLength: strictMaxOut });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/maxOutputLength|ERR_BUFFER_TOO_LARGE|length/i.test(msg)) {
+          throw new Error(`ZIP 条目实际解压体积超出声明或安全上限（疑似压缩炸弹）：${cleanName}`);
+        }
+        throw err;
+      }
+      if (
+        data.length > 1024 * 1024 &&
+        (compSize === 0 || data.length / compSize > maxCompressionRatio)
+      ) {
+        throw new Error(`ZIP 条目实际压缩比异常（疑似压缩炸弹）：${cleanName}`);
+      }
     } else {
       throw new Error(`不支持的 ZIP 压缩算法（method=${method}）：${cleanName}`);
     }
 
     if (data.length !== uncompSize) {
       throw new Error(`ZIP 条目解压长度校验失败：${cleanName}`);
+    }
+    totalExtractedBytes += data.length;
+    if (totalExtractedBytes > maxTotalBytes) {
+      throw new Error('ZIP 模板包总解压体积超出安全上限。');
     }
     const actualCrc = crc32(data);
     if (actualCrc !== expectedCrc) {
@@ -357,8 +401,12 @@ export function readZipEntries(buf: Buffer, options?: ZipReadOptions): ZipReadEn
   return results;
 }
 
-export function readZipEntryByName(buf: Buffer, targetName: string): Buffer | null {
+export function readZipEntryByName(
+  buf: Buffer,
+  targetName: string,
+  options?: Omit<ZipReadOptions, 'filter'>
+): Buffer | null {
   const normalizedTarget = normalizeZipEntryName(targetName);
-  const found = readZipEntries(buf, { filter: (name) => name === normalizedTarget });
+  const found = readZipEntries(buf, { ...options, filter: (name) => name === normalizedTarget });
   return found[0]?.data ?? null;
 }

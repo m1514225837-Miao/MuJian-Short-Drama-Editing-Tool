@@ -325,7 +325,7 @@ export function stitchItemRawDuration(item: StitchItem): number {
   }
   const sum = item.payload.clips.reduce((acc, c) => {
     const len = clipLength(c);
-    return acc + (Number.isFinite(len) && len >= 0.08 ? len : 0);
+    return acc + (Number.isFinite(len) && len >= 0.02 ? len : 0);
   }, 0);
   return Math.max(0.1, sum);
 }
@@ -420,13 +420,13 @@ export function resolveStitchItemSlices(
 
   for (const clip of item.payload.clips) {
     const rawClipLen = clipLength(clip);
-    if (!Number.isFinite(rawClipLen) || rawClipLen < 0.08) continue;
+    if (!Number.isFinite(rawClipLen) || rawClipLen < 0.02) continue;
     const clipLen = rawClipLen;
     const clipEndCursor = cursor + clipLen;
     if (clipEndCursor > range.start && cursor < range.end) {
       const segStartOffset = Math.max(range.start, cursor) - cursor;
       const segEndOffset = Math.min(range.end, clipEndCursor) - cursor;
-      if (segEndOffset - segStartOffset >= 0.08) {
+      if (segEndOffset - segStartOffset >= 0.02) {
         const live = sourceByID.get(clip.source);
         const ref = refByID.get(clip.source);
         const filePath = live?.path ?? ref?.path;
@@ -440,7 +440,7 @@ export function resolveStitchItemSlices(
         const maxAvail = Math.max(0, totalDur - actualStart);
         const pickAvail = Math.max(0, clip.pick.end - actualStart);
         const actualDur = Math.min(maxAvail, pickAvail, segEndOffset - segStartOffset);
-        if (actualDur >= 0.08) {
+        if (actualDur >= 0.02) {
           resolved.push({
             path: filePath,
             start: actualStart,

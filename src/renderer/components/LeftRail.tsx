@@ -36,7 +36,8 @@ export const LeftRail: React.FC = () => {
   const openSettings = useStudioStore((s) => s.openSettings);
 
   const projects = snapshot?.library.projects ?? [];
-  const hasFailedProject = projects.some((p) => Boolean(p.lastError));
+  // Exclude archived projects from active error red dot (BUG-044)
+  const hasFailedProject = projects.some((p) => !p.archived && Boolean(p.lastError));
   const hasActiveQueue = (snapshot?.taskQueue.length ?? 0) > 0;
   const appearance = snapshot?.displaySettings.appearance ?? '黑夜模式';
 
