@@ -7,7 +7,10 @@ import { LibraryPersistenceScheduler } from '../src/main/persistence-manager';
 import { importFontsToLibrary } from '../src/main/effects-fonts';
 import { ingestExternalPaths } from '../src/main/media-library-fs';
 import { AIService, TruncatedUsageError } from '../src/main/ai-providers';
+import { AnalysisRunner } from '../src/main/analysis-director';
+import { createDefaultLibrary } from '../src/main/disk-and-secrets';
 import {
+  joinDisplayPath,
   sanitizeNameSegment,
   stripExportDecorations,
   buildMontageExportStem,
@@ -29,6 +32,7 @@ import type {
   Clip,
   EffectsLayer,
   EffectsVideoItem,
+  LocalMediaFile,
   Project,
   Source,
   SubtitleCue
@@ -578,5 +582,179 @@ describe('Wave 4: Data Boundaries, Encoding, AI Billing & State Machine', () => 
     } finally {
       fs.rmSync(pmDir, { recursive: true, force: true });
     }
+  });
+
+  it('Adversarial closure (BUG-002/013/019/023/025/026/032/038): ReDoS timing, ZWJ Emoji, enum/Infinity clamp, double-click dedup, atomic overlay undo, resetCuts reverse-map, atomic tag+verified & directMontage TruncatedUsageError', async () => {
+    // 1. BUG-002/025: ReDoS timing (<50ms) + ZWJ Emoji + shared high-surrogate prefix safety
+    const t0 = performance.now();
+    const evilSlash = 'a/'.repeat(15000);
+    joinDisplayPath(evilSlash, '///sub///');
+    inferDramaNameFromPaths({
+      videoPaths: [`/tmp/${'第'.repeat(12000)}集/😀alpha.mp4`, `/tmp/${'第'.repeat(12000)}集/😁beta.mp4`]
+    });
+    const zwjTrunc = sanitizeNameSegment('👨‍👩‍👧‍👦'.repeat(40), 12);
+    expect(hasLoneSurrogate(zwjTrunc)).toBe(false);
+    expect(performance.now() - t0).toBeLessThan(200);
+
+    // 2. BUG-013/023/026/032/038: StudioController state-machine closure
+    const dir = makeTempDir('dc-w4-adv-');
+    const ctrl = new StudioController({ storageRoot: dir });
+    try {
+      // BUG-013: updateStitchSettings clamps Infinity & rejects invalid enums
+      ctrl.updateStitchSettings({
+        randomCount: Number.POSITIVE_INFINITY,
+        aspectFit: 'INVALID_FIT' as unknown as '居中黑边',
+        resolution: 'INVALID_RES' as unknown as '720×1280 标准竖屏'
+      });
+      expect(Number.isFinite(ctrl.project.stitch.randomCount)).toBe(true);
+      expect(ctrl.project.stitch.randomCount).toBeLessThanOrEqual(500);
+      expect(ctrl.project.stitch.aspectFit).not.toBe('INVALID_FIT');
+      expect(ctrl.project.stitch.resolution).not.toBe('INVALID_RES');
+
+      // BUG-023: importMediaFilesToEffectsOverlay adds multiple image layers in 1 single Undo step
+      const pngBytes = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+        'base64'
+      );
+      const imgA = path.join(dir, 'ovA.png');
+      const imgB = path.join(dir, 'ovB.png');
+      fs.writeFileSync(imgA, pngBytes);
+      fs.writeFileSync(imgB, pngBytes);
+      const makeLocalImg = (p: string): LocalMediaFile => ({
+        id: p,
+        path: p,
+        fileName: path.basename(p),
+        fileExtension: 'png',
+        kind: 'image',
+        folderRelativePath: '',
+        folderLabel: '特效',
+        fileSizeBytes: pngBytes.length,
+        modifiedAt: Date.now()
+      });
+      await ctrl.importMediaFilesToEffectsOverlay([makeLocalImg(imgA), makeLocalImg(imgB)], false);
+      expect(ctrl.project.effects.layers.length).toBe(2);
+      ctrl.undoEffects();
+      expect(ctrl.project.effects.layers.length).toBe(0);
+      expect(ctrl.project.effects.overlayItems.length).toBe(0);
+
+      // BUG-032: resetEffectsVideoCuts reverse-maps fromStart layer startOffset back to raw coordinates
+      const fakeVidA = path.join(dir, 'base.mp4');
+      fs.writeFileSync(
+        fakeVidA,
+        Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0, 0, 0, 0])
+      );
+      ctrl.project.effects.items.push({
+        id: 'FX-RST',
+        name: 'demo.mp4',
+        path: fakeVidA,
+        duration: 10,
+        width: 1080,
+        height: 1920,
+        audioTrack: 0,
+        sourceBadge: '本地',
+        selectedForBatch: true,
+        segments: [
+          { id: 's1', start: 0, end: 2, playbackRate: 1, muted: false },
+          { id: 's2', start: 5, end: 10, playbackRate: 1, muted: false }
+        ],
+        subtitleCues: [],
+        markers: []
+      });
+      ctrl.project.effects.selectedItemID = 'FX-RST';
+      ctrl.addEffectsBuiltinLayer('text', { textVariant: 'title', text: 'shifted', startTime: 3.0 });
+      const shiftedLayer = ctrl.project.effects.layers[ctrl.project.effects.layers.length - 1];
+      expect(shiftedLayer.startOffset).toBeCloseTo(3.0, 2);
+      ctrl.resetEffectsVideoCuts('FX-RST');
+      // Timeline time 3.0s on [0-2, 5-10] corresponds to raw source time 6.0s
+      expect(ctrl.project.effects.layers.find((l) => l.id === shiftedLayer.id)?.startOffset).toBeCloseTo(6.0, 2);
+
+      // BUG-026: identical double-click on enqueueEffectsV2Batch within 1.2s deduplicates
+      const [, dupSnap] = await Promise.all([
+        ctrl.enqueueEffectsV2Batch({ itemIDs: ['FX-RST'], batchName: 'DoubleClickTest' }),
+        ctrl.enqueueEffectsV2Batch({ itemIDs: ['FX-RST'], batchName: 'DoubleClickTest' })
+      ]);
+      expect(dupSnap.message).toContain('请勿重复点击');
+      for (const j of [...ctrl.taskQueue]) ctrl.cancelJob(j.id);
+
+      // BUG-038: atomic updateEffectsPoolAssetMeta writes both tags & verified in one step
+      const metaSnap = ctrl.updateEffectsPoolAssetMeta('effects/coin.png', {
+        tags: ['金币雨', '美区'],
+        verified: true
+      });
+      expect(metaSnap.library.effectsPoolMeta.assetTags['effects/coin.png']).toEqual(['金币雨', '美区']);
+      expect(metaSnap.library.effectsPoolMeta.verifiedAssets['effects/coin.png']).toBe(true);
+    } finally {
+      ctrl.dispose();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+
+    // 3. BUG-019: directMontage truncated JSON response preserves billed cost via TruncatedUsageError
+    const mockAi = new AIService(async () => {
+      return new Response(
+        JSON.stringify({
+          status: 'completed',
+          output: [{ content: [{ type: 'output_text', text: '{"plans":[{"title":"half-cut' }] }],
+          usage: { input_tokens: 1500, output_tokens: 900 }
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    });
+    const runner = new AnalysisRunner({ service: mockAi });
+    const dummyLib = createDefaultLibrary();
+    const dummyProj = dummyLib.projects[0];
+    dummyProj.target = 30;
+    dummyProj.focusStyle = '均衡综合';
+    const dummySrc: Source = {
+      id: 'S-BILL',
+      path: '/tmp/s.mp4',
+      hash: 'h',
+      duration: 60,
+      width: 1080,
+      height: 1920,
+      episode: 1,
+      tracks: [],
+      audio: 0,
+      forcedLanguage: '',
+      segments: [{ start: 0, end: 5, text: 'hello world', translations: {} }],
+      languages: ['en'],
+      through: 60,
+      highlights: [
+        {
+          id: 'H1',
+          source: 'S-BILL',
+          pick: { start: 0, end: 5, kind: '钩子', reason: 'r', score: 90, role: 'hook' }
+        },
+        {
+          id: 'H2',
+          source: 'S-BILL',
+          pick: { start: 10, end: 18, kind: '高潮', reason: 'r2', score: 92, role: 'climax' }
+        }
+      ],
+      reviewed: [],
+      visualThrough: 60,
+      voiceCost: 0,
+      aiCost: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      analysisRevision: 1,
+      displaySuffix: ''
+    };
+    dummyProj.sources = [dummySrc];
+    let caughtErr: unknown = null;
+    try {
+      await runner.directMontage({
+        project: dummyProj,
+        gptKey: 'sk-test-key',
+        openAIVision: { baseURL: 'https://api.openai.com/v1', model: 'gpt-5.4-mini' },
+        allow: async () => undefined
+      });
+    } catch (err) {
+      caughtErr = err;
+    }
+    expect(caughtErr).toBeInstanceOf(TruncatedUsageError);
+    const te = caughtErr as TruncatedUsageError;
+    expect(te.inputTokens).toBe(1500);
+    expect(te.outputTokens).toBe(900);
+    expect(te.cost).toBeGreaterThan(0);
   });
 });

@@ -38,6 +38,7 @@ export const TagCatalogManagerModal: React.FC<{
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
+      if (busy) return;
       if (editingId) {
         setEditingId(null);
       } else if (colorPickerForId) {
@@ -48,7 +49,7 @@ export const TagCatalogManagerModal: React.FC<{
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [editingId, colorPickerForId, onClose]);
+  }, [busy, editingId, colorPickerForId, onClose]);
 
   const grouped = useMemo(() => {
     return EFFECTS_TAG_GROUPS.map((g) => ({
@@ -128,7 +129,7 @@ export const TagCatalogManagerModal: React.FC<{
               所有内置标签与自定义标签均可自由改名、改色、调整分组或删除；重命名后自动同步至全部已关联素材与特效台默认落点，并便携保存在素材库目录的 <code className="mono">.dramacut-tags.json</code> 中。
             </div>
           </div>
-          <button onClick={onClose} style={{ color: 'var(--text-secondary)', padding: 2 }}>
+          <button disabled={busy} onClick={onClose} style={{ color: 'var(--text-secondary)', padding: 2 }}>
             <X size={16} />
           </button>
         </div>
@@ -148,6 +149,7 @@ export const TagCatalogManagerModal: React.FC<{
           <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
             <input
               className="dc-input"
+              maxLength={40}
               style={{ flex: 1 }}
               placeholder="输入新标签名（如：美区爆款、手势引导、竖屏弹窗）…"
               value={newName}
@@ -265,6 +267,7 @@ export const TagCatalogManagerModal: React.FC<{
                                 <input
                                   className="dc-input"
                                   autoFocus
+                                  maxLength={40}
                                   style={{ padding: '3px 8px', flex: 1 }}
                                   value={editName}
                                   onChange={(e) => setEditName(e.target.value)}
@@ -509,7 +512,7 @@ export const BatchTagAssetsModal: React.FC<{
           <strong style={{ fontSize: 14.5 }}>
             批量管理标签（已选 {assetKeys.length} 项特效素材）
           </strong>
-          <button onClick={onClose} style={{ color: 'var(--text-secondary)' }}>
+          <button disabled={saving} onClick={onClose} style={{ color: 'var(--text-secondary)' }}>
             <X size={16} />
           </button>
         </div>
@@ -520,6 +523,8 @@ export const BatchTagAssetsModal: React.FC<{
           <div style={{ display: 'flex', gap: 6 }}>
             <input
               className="dc-input"
+              maxLength={40}
+              disabled={saving}
               placeholder="输入新标签名后回车，自动加入标签库并批量贴标…"
               value={customInput}
               onChange={(e) => setCustomInput(e.target.value)}
@@ -704,8 +709,10 @@ export const SingleAssetTagModal: React.FC<{
             </span>
             {onOpenTagManager && (
               <button
-                style={{ fontSize: 11, color: 'var(--accent)' }}
+                disabled={saving}
+                style={{ fontSize: 11, color: 'var(--accent)', opacity: saving ? 0.5 : 1 }}
                 onClick={() => {
+                  if (saving) return;
                   onClose();
                   onOpenTagManager();
                 }}
@@ -755,6 +762,8 @@ export const SingleAssetTagModal: React.FC<{
             <input
               className="dc-input"
               autoFocus
+              maxLength={40}
+              disabled={saving}
               placeholder="输入新标签回车添加（自动同步到标签库）…"
               value={newTag}
               onChange={(e) => setNewTag(e.target.value)}
@@ -762,7 +771,7 @@ export const SingleAssetTagModal: React.FC<{
                 if (e.key === 'Enter' && !e.nativeEvent.isComposing) addTag(newTag);
               }}
             />
-            <button className="dc-btn dc-btn-xs dc-btn-primary" onClick={() => addTag(newTag)}>
+            <button className="dc-btn dc-btn-xs dc-btn-primary" disabled={saving} onClick={() => addTag(newTag)}>
               添加
             </button>
           </div>
@@ -812,6 +821,7 @@ export const SingleAssetTagModal: React.FC<{
         >
           <input
             type="checkbox"
+            disabled={saving}
             checked={isVerified}
             onChange={(e) => setIsVerified(e.target.checked)}
           />
@@ -838,15 +848,25 @@ export const SingleAssetTagModal: React.FC<{
                 setNewTag('');
               }
               try {
-                const snap1 = await runStudioAction(() =>
-                  window.dramacut.setEffectsPoolAssetTags(assetKey, finalTags)
-                );
-                if (!snap1 || snap1.issue) return;
-                if (isVerified !== verified) {
-                  const snap2 = await runStudioAction(() =>
-                    window.dramacut.toggleEffectsPoolAssetVerified(assetKey)
+                if (window.dramacut.updateEffectsPoolAssetMeta) {
+                  const snap = await runStudioAction(() =>
+                    window.dramacut.updateEffectsPoolAssetMeta!(assetKey, {
+                      tags: finalTags,
+                      verified: isVerified
+                    })
                   );
-                  if (!snap2 || snap2.issue) return;
+                  if (!snap || snap.issue) return;
+                } else {
+                  const snap1 = await runStudioAction(() =>
+                    window.dramacut.setEffectsPoolAssetTags(assetKey, finalTags)
+                  );
+                  if (!snap1 || snap1.issue) return;
+                  if (isVerified !== verified) {
+                    const snap2 = await runStudioAction(() =>
+                      window.dramacut.toggleEffectsPoolAssetVerified(assetKey)
+                    );
+                    if (!snap2 || snap2.issue) return;
+                  }
                 }
                 onClose();
               } finally {

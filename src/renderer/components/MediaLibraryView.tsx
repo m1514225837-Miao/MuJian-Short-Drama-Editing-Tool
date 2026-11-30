@@ -604,6 +604,31 @@ export const MediaLibraryView: React.FC = () => {
   const [newProjectFromLibName, setNewProjectFromLibName] = useState('');
   const [drawerNewTag, setDrawerNewTag] = useState('');
   const [galleryDropHover, setGalleryDropHover] = useState(false);
+  const [trashingFolderRelPath, setTrashingFolderRelPath] = useState<string | null>(null);
+
+  // Clear stuck external drop highlight if drag leaves window / is cancelled / Escape pressed (BUG-075)
+  useEffect(() => {
+    if (!galleryDropHover) return;
+    const clear = () => setGalleryDropHover(false);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') clear();
+    };
+    const onMove = (e: MouseEvent) => {
+      if (e.buttons === 0) clear();
+    };
+    window.addEventListener('dragend', clear);
+    window.addEventListener('drop', clear);
+    window.addEventListener('blur', clear);
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('mousemove', onMove);
+    return () => {
+      window.removeEventListener('dragend', clear);
+      window.removeEventListener('drop', clear);
+      window.removeEventListener('blur', clear);
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('mousemove', onMove);
+    };
+  }, [galleryDropHover]);
 
   // Modals & Context menu
   const [showTagManager, setShowTagManager] = useState(false);
@@ -817,8 +842,9 @@ export const MediaLibraryView: React.FC = () => {
   }, [section, sortBy, activeSnap]);
 
   // Enrich active files with resolved tags, cached thumb meta, verified status, and font metadata
-  // Only re-enrich on thumbRevision when thumb metadata actually affects tags (effects) or sort order (duration) (BUG-049)
-  const effectiveThumbRev = section === 'effects' || sortBy === 'duration' ? thumbRevision : 0;
+  // Only re-enrich on thumbRevision when thumb metadata actually affects active tag filtering or duration sorting (BUG-049)
+  const effectiveThumbRev =
+    sortBy === 'duration' || (section === 'effects' && selectedTags.length > 0) ? thumbRevision : 0;
   const enrichedEntries = useMemo(() => {
     if (!activeSnap) return [];
     return activeSnap.files.map((file) => {
@@ -925,12 +951,21 @@ export const MediaLibraryView: React.FC = () => {
     [enrichedEntries, inspectFilePath]
   );
 
-  // Virtualize large media galleries (5,000+ cards - BUG-049)
+  // Virtualize large media galleries (5,000+ cards - BUG-049) with responsive card aspect-ratio row height
+  const estimateGalleryRowHeight = useCallback(
+    (colWidth: number) => {
+      if (section === 'fonts') return 196;
+      if (section === 'effects') return Math.round(colWidth * 0.75 + 84);
+      return Math.round((colWidth * 4) / 3 + 68);
+    },
+    [section]
+  );
+
   const galleryVirtual = useVirtualGrid({
     itemCount: filteredEntries.length,
     minCardWidth: section === 'fonts' ? 236 : section === 'effects' ? 198 : 168,
     gap: 12,
-    estimateRowHeight: section === 'fonts' ? 190 : section === 'effects' ? 228 : 244,
+    estimateRowHeight: estimateGalleryRowHeight,
     overscanRows: 3,
     horizontalPadding: 28
   });
@@ -2050,8 +2085,10 @@ export const MediaLibraryView: React.FC = () => {
                     </button>
                     <button
                       title="移到废纸篓"
+                      disabled={trashingFolderRelPath !== null}
                       onClick={async (e) => {
                         e.stopPropagation();
+                        if (trashingFolderRelPath !== null) return;
                         if (section === 'fonts' && !hasMainFontsSection) {
                           void reportDirectError('主进程尚未更新，请重启应用以启用字体子分类目录管理。');
                           return;
@@ -2066,11 +2103,16 @@ export const MediaLibraryView: React.FC = () => {
                         if (!ok) {
                           return;
                         }
-                        const snap = await runStudioAction(() =>
-                          window.dramacut.trashMediaCategory(section, folder.relativePath)
-                        );
-                        if (snap && !snap.issue && selectedFolder === folder.relativePath) {
-                          setSelectedFolder('');
+                        setTrashingFolderRelPath(folder.relativePath);
+                        try {
+                          const snap = await runStudioAction(() =>
+                            window.dramacut.trashMediaCategory(section, folder.relativePath)
+                          );
+                          if (snap && !snap.issue && selectedFolder === folder.relativePath) {
+                            setSelectedFolder('');
+                          }
+                        } finally {
+                          setTrashingFolderRelPath(null);
                         }
                       }}
                       style={{ color: 'var(--text-tertiary)' }}
@@ -2808,6 +2850,10 @@ export const MediaLibraryView: React.FC = () => {
               } catch (err) {
                 await reportDirectError(err);
               }
+            } else if (files.length > 0) {
+              await reportDirectError(
+                '未能获取拖入文件的本地路径：请从系统文件管理器直接拖入本地文件或文件夹。'
+              );
             }
           }}
           style={{
@@ -3396,14 +3442,20 @@ export const MediaLibraryView: React.FC = () => {
         )}
 
         {/* SLIDE-OVER RIGHT INSPECTOR DRAWER (Plan B On-Demand Drawer) */}
-        {drawerOpen && inspectEntry && (
+        {drawerOpen && inspectEntry && (() => {
+          const galleryAvailW = Math.max(320, totalBodyW - resolvedLeftW - 8);
+          const responsiveDrawerW = Math.min(
+            350,
+            Math.max(240, Math.min(Math.round(galleryAvailW * 0.44), galleryAvailW - 210))
+          );
+          return (
           <aside
             style={{
               position: 'absolute',
               top: 0,
               right: 0,
               bottom: 0,
-              width: Math.min(350, Math.max(260, Math.round(totalBodyW * 0.29))),
+              width: responsiveDrawerW,
               zIndex: 25,
               background: 'var(--panel)',
               borderLeft: '1px solid var(--border)',
@@ -3415,7 +3467,8 @@ export const MediaLibraryView: React.FC = () => {
           >
             {renderInspectorPanel(inspectEntry, false)}
           </aside>
-        )}
+          );
+        })()}
         </div>
       </div>
 

@@ -93,6 +93,7 @@ import {
   anchorDisplayLabel,
   computeLayerDurationForSpeedChange,
   defaultEffectsPoolMeta,
+  defaultEffectsSubtitleConfig,
   effectsPoolAssetKey,
   evaluateLayerTransformAtTime,
   findLayerKeyframeNear,
@@ -128,8 +129,8 @@ import {
   saveSplitNum,
   useElementSize
 } from './SplitHandles';
-import { EffectsStage } from './EffectsStage';
-import { EffectsTimeline } from './EffectsTimeline';
+import { EffectsStage, type EffectsStageProps } from './EffectsStage';
+import { EffectsTimeline, type EffectsTimelineProps } from './EffectsTimeline';
 import {
   HighlightedText,
   MediaCover,
@@ -146,7 +147,8 @@ import {
 } from './EffectsFontComponents';
 import {
   EffectsSubtitleInspectorPanel,
-  EffectsSubtitleLeftPanel
+  EffectsSubtitleLeftPanel,
+  type EffectsSubtitleLeftPanelProps
 } from './EffectsSubtitlePanel';
 import { ImeInput } from './ImeFields';
 
@@ -333,10 +335,135 @@ const ScrubNumberPill: React.FC<ScrubNumberPillProps> = ({
   );
 };
 
+// Isolated 60 FPS playhead wrappers so EffectsWorkbench never re-renders on playback frames (BUG-049)
+const EffectsStageWithPlayhead: React.FC<Omit<EffectsStageProps, 'playhead'>> = (props) => {
+  const playhead = useStudioStore((s) => s.effectsRuntime.playhead);
+  return <EffectsStage {...props} playhead={playhead} />;
+};
+
+const EffectsTimelineWithPlayhead: React.FC<Omit<EffectsTimelineProps, 'playhead'>> = (props) => {
+  const playhead = useStudioStore((s) => s.effectsRuntime.playhead);
+  return <EffectsTimeline {...props} playhead={playhead} />;
+};
+
+const EffectsSubtitleLeftPanelWithPlayhead: React.FC<Omit<EffectsSubtitleLeftPanelProps, 'playhead'>> = (props) => {
+  const playhead = useStudioStore((s) => s.effectsRuntime.playhead);
+  return <EffectsSubtitleLeftPanel {...props} playhead={playhead} />;
+};
+
+const EffectsKeyframeControlsBar: React.FC<{
+  selectedLayer: EffectsLayer;
+  rng: { start: number; end: number; duration: number; outOfBounds: boolean };
+  onSeek: (t: number) => void;
+  onCommitLayerPatch: (layerID: string, patch: EffectsLayerOverride) => void;
+}> = React.memo(({ selectedLayer, rng, onSeek, onCommitLayerPatch }) => {
+  const playhead = useStudioStore((s) => s.effectsRuntime.playhead);
+  const localT = Math.max(
+    0,
+    Math.min(rng.duration, Number((playhead - rng.start).toFixed(2)))
+  );
+  const sortedKfs = sortLayerKeyframes(selectedLayer.keyframes);
+  const activeKf = findLayerKeyframeNear(sortedKfs, localT, 0.12);
+  const prevKf = [...sortedKfs].reverse().find((k) => k.time < localT - 0.12);
+  const nextKf = sortedKfs.find((k) => k.time > localT + 0.12);
+
+  const handleRecordKeyframe = () => {
+    const evaluated = evaluateLayerTransformAtTime(
+      { ...selectedLayer, enterAnim: 'none', exitAnim: 'none' },
+      rng,
+      rng.start + localT
+    );
+    const nextList = upsertLayerKeyframe(sortedKfs, {
+      time: localT,
+      x: evaluated.x,
+      y: evaluated.y,
+      width: evaluated.width,
+      height: evaluated.height,
+      scale: evaluated.scale,
+      opacity: evaluated.opacity
+    });
+    onCommitLayerPatch(selectedLayer.id, { keyframes: nextList });
+  };
+
+  return (
+    <div
+      style={{
+        paddingTop: 6,
+        borderTop: '1px solid var(--border)',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 5
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+        <button
+          className="dc-btn dc-btn-xs"
+          disabled={!prevKf}
+          title="跳到上一个关键帧"
+          onClick={() => {
+            if (prevKf) onSeek(Number((rng.start + prevKf.time).toFixed(2)));
+          }}
+        >
+          <ChevronLeft size={11} />
+        </button>
+        <button
+          className={`dc-btn dc-btn-xs ${activeKf ? 'dc-btn-primary' : ''}`}
+          style={{ flex: 1, maxWidth: 280 }}
+          disabled={rng.outOfBounds}
+          onClick={handleRecordKeyframe}
+          title="在当前播放头记录位置/缩放/透明度关键帧"
+        >
+          <Diamond size={10} />
+          {activeKf
+            ? `更新当前帧 (${localT.toFixed(1)}s)`
+            : `+ 当前帧打关键帧 (${localT.toFixed(1)}s)`}
+        </button>
+        <button
+          className="dc-btn dc-btn-xs"
+          disabled={!nextKf}
+          title="跳到下一个关键帧"
+          onClick={() => {
+            if (nextKf) onSeek(Number((rng.start + nextKf.time).toFixed(2)));
+          }}
+        >
+          <ChevronRight size={11} />
+        </button>
+      </div>
+
+      {sortedKfs.length > 0 && (
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 4 }}>
+          <button
+            className="dc-btn dc-btn-xs"
+            disabled={!activeKf}
+            onClick={() => {
+              const nextList = removeLayerKeyframeNear(sortedKfs, localT, 0.12);
+              onCommitLayerPatch(selectedLayer.id, { keyframes: nextList });
+            }}
+          >
+            删除当前关键帧
+          </button>
+          <button
+            className="dc-btn dc-btn-xs dc-btn-danger"
+            onClick={() => onCommitLayerPatch(selectedLayer.id, { keyframes: [] })}
+          >
+            清空全部关键帧
+          </button>
+        </div>
+      )}
+
+      <div style={{ fontSize: 10, color: 'var(--text-tertiary)', lineHeight: 1.4 }}>
+        提示：打下第 1 个关键帧后，移动播放头再拖拽画布位置或隐私打码框，将自动生成跟随轨迹关键帧。
+      </div>
+    </div>
+  );
+});
+
 export const EffectsWorkbench: React.FC = () => {
   const snapshot = useStudioStore((s) => s.snapshot);
   const systemPrefersDark = useStudioStore((s) => s.systemPrefersDark);
-  const effectsRuntime = useStudioStore((s) => s.effectsRuntime);
+  // Subscribe only to coarse runtime flags so 60 FPS playhead ticks never re-render EffectsWorkbench (BUG-049)
+  const effectsIsPlaying = useStudioStore((s) => s.effectsRuntime.isPlaying);
+  const effectsCompareOriginal = useStudioStore((s) => s.effectsRuntime.compareOriginal);
   const setEffectsRuntime = useStudioStore((s) => s.setEffectsRuntime);
   const effectsLayerClipboard = useStudioStore((s) => s.effectsLayerClipboard);
   const setEffectsLayerClipboard = useStudioStore((s) => s.setEffectsLayerClipboard);
@@ -381,6 +508,30 @@ export const EffectsWorkbench: React.FC = () => {
   const [seekSignal, setSeekSignal] = useState(0);
   const [draggingEffect, setDraggingEffect] = useState<EffectsDragPayload | null>(null);
   const [poolExternalHover, setPoolExternalHover] = useState(false);
+
+  // Clear stuck external drop highlight on drag cancel / blur / Escape / pointer release (BUG-075)
+  useEffect(() => {
+    if (!poolExternalHover) return;
+    const clear = () => setPoolExternalHover(false);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') clear();
+    };
+    const onMove = (e: MouseEvent) => {
+      if (e.buttons === 0) clear();
+    };
+    window.addEventListener('dragend', clear);
+    window.addEventListener('drop', clear);
+    window.addEventListener('blur', clear);
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('mousemove', onMove);
+    return () => {
+      window.removeEventListener('dragend', clear);
+      window.removeEventListener('drop', clear);
+      window.removeEventListener('blur', clear);
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('mousemove', onMove);
+    };
+  }, [poolExternalHover]);
   const [tagEditorTarget, setTagEditorTarget] = useState<{
     assetKey: string;
     fileName: string;
@@ -553,6 +704,14 @@ export const EffectsWorkbench: React.FC = () => {
     return getEffectiveLayerForVideo(selectedLayerRaw, baseItem);
   }, [selectedLayerRaw, baseItem]);
 
+  // Only read live playhead in EffectsWorkbench when paused on a keyframed layer (0 re-renders during 60 FPS playback - BUG-049)
+  const selectedLayerHasKeyframes = Boolean(
+    selectedLayer?.keyframes && selectedLayer.keyframes.length > 0
+  );
+  const spatialInspectorPlayhead = useStudioStore((s) =>
+    !s.effectsRuntime.isPlaying && selectedLayerHasKeyframes ? s.effectsRuntime.playhead : 0
+  );
+
   const baseDuration = useMemo(
     () => (baseItem ? getEffectiveVideoDuration(baseItem) : 1),
     [baseItem]
@@ -649,10 +808,10 @@ export const EffectsWorkbench: React.FC = () => {
 
   // Keep shuttleSpeed indicator consistent if playback stops externally (e.g. reached end of video)
   useEffect(() => {
-    if (!effectsRuntime.isPlaying && shuttleSpeed > 0) {
+    if (!effectsIsPlaying && shuttleSpeed > 0) {
       setShuttleSpeed(0);
     }
-  }, [effectsRuntime.isPlaying, shuttleSpeed]);
+  }, [effectsIsPlaying, shuttleSpeed]);
 
   const handleCopyLayer = useCallback(
     (layerID: string) => {
@@ -995,11 +1154,100 @@ export const EffectsWorkbench: React.FC = () => {
     }
   }, []);
 
+  // Leading + trailing coalesced IPC dispatch for subtitle config & V2 global sliders (BUG-045)
+  const pendingSubtitlePatchRef = useRef<Partial<EffectsSubtitleConfig> | null>(null);
+  const subtitlePatchTimerRef = useRef<number | null>(null);
+  const lastSubtitlePatchSentAtRef = useRef<number>(0);
+
+  const flushPendingSubtitlePatch = useCallback(() => {
+    if (subtitlePatchTimerRef.current !== null) {
+      window.clearTimeout(subtitlePatchTimerRef.current);
+      subtitlePatchTimerRef.current = null;
+    }
+    const pending = pendingSubtitlePatchRef.current;
+    if (!pending) return;
+    pendingSubtitlePatchRef.current = null;
+    lastSubtitlePatchSentAtRef.current = performance.now();
+    void runStudioAction(() => window.dramacut.updateEffectsSubtitleConfig(pending));
+  }, []);
+
+  const commitSubtitleConfigPatch = useCallback(
+    (patch: Partial<EffectsSubtitleConfig>) => {
+      pendingSubtitlePatchRef.current = pendingSubtitlePatchRef.current
+        ? { ...pendingSubtitlePatchRef.current, ...patch }
+        : { ...patch };
+      const elapsed = performance.now() - lastSubtitlePatchSentAtRef.current;
+      const THROTTLE_MS = 48;
+      if (elapsed >= THROTTLE_MS && subtitlePatchTimerRef.current === null) {
+        flushPendingSubtitlePatch();
+      } else if (subtitlePatchTimerRef.current === null) {
+        subtitlePatchTimerRef.current = window.setTimeout(
+          flushPendingSubtitlePatch,
+          Math.max(12, THROTTLE_MS - elapsed)
+        );
+      }
+    },
+    [flushPendingSubtitlePatch]
+  );
+
+  const pendingV2SettingsPatchRef = useRef<
+    Partial<{
+      originalVolume: number;
+      smartDucking: boolean;
+      duckingFloorRatio: number;
+      aspectFit: StitchAspectFitMode;
+      resolution: ExportResolution;
+    }> | null
+  >(null);
+  const v2SettingsPatchTimerRef = useRef<number | null>(null);
+  const lastV2SettingsPatchSentAtRef = useRef<number>(0);
+
+  const flushPendingV2SettingsPatch = useCallback(() => {
+    if (v2SettingsPatchTimerRef.current !== null) {
+      window.clearTimeout(v2SettingsPatchTimerRef.current);
+      v2SettingsPatchTimerRef.current = null;
+    }
+    const pending = pendingV2SettingsPatchRef.current;
+    if (!pending) return;
+    pendingV2SettingsPatchRef.current = null;
+    lastV2SettingsPatchSentAtRef.current = performance.now();
+    void runStudioAction(() => window.dramacut.updateEffectsV2Settings(pending));
+  }, []);
+
+  const commitV2SettingsPatch = useCallback(
+    (
+      patch: Partial<{
+        originalVolume: number;
+        smartDucking: boolean;
+        duckingFloorRatio: number;
+        aspectFit: StitchAspectFitMode;
+        resolution: ExportResolution;
+      }>
+    ) => {
+      pendingV2SettingsPatchRef.current = pendingV2SettingsPatchRef.current
+        ? { ...pendingV2SettingsPatchRef.current, ...patch }
+        : { ...patch };
+      const elapsed = performance.now() - lastV2SettingsPatchSentAtRef.current;
+      const THROTTLE_MS = 48;
+      if (elapsed >= THROTTLE_MS && v2SettingsPatchTimerRef.current === null) {
+        flushPendingV2SettingsPatch();
+      } else if (v2SettingsPatchTimerRef.current === null) {
+        v2SettingsPatchTimerRef.current = window.setTimeout(
+          flushPendingV2SettingsPatch,
+          Math.max(12, THROTTLE_MS - elapsed)
+        );
+      }
+    },
+    [flushPendingV2SettingsPatch]
+  );
+
   useEffect(() => {
     return () => {
       flushPendingLayerPatch();
+      flushPendingSubtitlePatch();
+      flushPendingV2SettingsPatch();
     };
-  }, [flushPendingLayerPatch]);
+  }, [flushPendingLayerPatch, flushPendingSubtitlePatch, flushPendingV2SettingsPatch]);
 
   if (!project || !snapshot || !fx) return null;
 
@@ -1151,7 +1399,7 @@ export const EffectsWorkbench: React.FC = () => {
     coords: { x: number; y: number }
   ) => {
     setDraggingEffect(null);
-    const t = Number(effectsRuntime.playhead.toFixed(2));
+    const t = Number(useStudioStore.getState().effectsRuntime.playhead.toFixed(2));
     if (payload.kind === 'mediaFile') {
       void runStudioAction(() =>
         window.dramacut.addEffectsLayerFromMediaFile(payload.file, t, {
@@ -1388,8 +1636,9 @@ export const EffectsWorkbench: React.FC = () => {
                           directories: false
                         });
                         if (paths.length > 0) {
+                          const curPlayhead = useStudioStore.getState().effectsRuntime.playhead;
                           await runStudioAction(() =>
-                            window.dramacut.addEffectsLayerFromLocalPaths(paths, effectsRuntime.playhead)
+                            window.dramacut.addEffectsLayerFromLocalPaths(paths, curPlayhead)
                           );
                         }
                       } catch (err) {
@@ -1450,7 +1699,7 @@ export const EffectsWorkbench: React.FC = () => {
                       void runStudioAction(() =>
                         window.dramacut.addEffectsBuiltinLayer('text', {
                           textVariant: 'title',
-                          startTime: effectsRuntime.playhead
+                          startTime: useStudioStore.getState().effectsRuntime.playhead
                         })
                       )
                     }
@@ -1517,7 +1766,7 @@ export const EffectsWorkbench: React.FC = () => {
                     onClick={() =>
                       void runStudioAction(() =>
                         window.dramacut.addEffectsBuiltinLayer('dynamicBanner', {
-                          startTime: effectsRuntime.playhead
+                          startTime: useStudioStore.getState().effectsRuntime.playhead
                         })
                       )
                     }
@@ -1551,7 +1800,7 @@ export const EffectsWorkbench: React.FC = () => {
                     onClick={() =>
                       void runStudioAction(() =>
                         window.dramacut.addEffectsBuiltinLayer('mosaicMask', {
-                          startTime: effectsRuntime.playhead,
+                          startTime: useStudioStore.getState().effectsRuntime.playhead,
                           scope: editScopeMode
                         })
                       )
@@ -1586,7 +1835,7 @@ export const EffectsWorkbench: React.FC = () => {
                     onClick={() =>
                       void runStudioAction(() =>
                         window.dramacut.addEffectsBuiltinLayer('audio', {
-                          startTime: effectsRuntime.playhead,
+                          startTime: useStudioStore.getState().effectsRuntime.playhead,
                           sfxSlot: '到账提示音'
                         })
                       )
@@ -1679,9 +1928,15 @@ export const EffectsWorkbench: React.FC = () => {
                     .map((f) => window.dramacut.getPathForDroppedFile(f))
                     .filter(Boolean);
                   if (paths.length > 0) {
+                    const curPlayhead = useStudioStore.getState().effectsRuntime.playhead;
                     await runStudioAction(() =>
-                      window.dramacut.addEffectsLayerFromLocalPaths(paths, effectsRuntime.playhead)
+                      window.dramacut.addEffectsLayerFromLocalPaths(paths, curPlayhead)
                     );
+                  } else if (files.length > 0) {
+                    const snap = await window.dramacut
+                      .setStatusMessage('未能获取拖入文件的本地路径：请从系统文件管理器直接拖入本地特效文件。')
+                      .catch(() => null);
+                    if (snap) useStudioStore.getState().setSnapshot(snap);
                   }
                 }}
                 style={{
@@ -1841,7 +2096,7 @@ export const EffectsWorkbench: React.FC = () => {
                                   void runStudioAction(() =>
                                     window.dramacut.addEffectsLayerFromMediaFile(
                                       entry.file,
-                                      effectsRuntime.playhead
+                                      useStudioStore.getState().effectsRuntime.playhead
                                     )
                                   )
                                 }
@@ -2149,11 +2404,10 @@ export const EffectsWorkbench: React.FC = () => {
 
           {/* TAB: Subtitle Track & Partial Subtitle Patching */}
           {leftTab === 'subtitles' && (
-            <EffectsSubtitleLeftPanel
+            <EffectsSubtitleLeftPanelWithPlayhead
               baseItem={baseItem}
               subtitleConfig={subtitleConfig}
               selectedCueID={selectedSubtitleCueID}
-              playhead={effectsRuntime.playhead}
               isTranscribing={isTranscribingBaseItem}
               voiceProviderLabel={snapshot.voiceSettings.provider}
               onSelectCue={handleSelectSubtitleCue}
@@ -2163,9 +2417,7 @@ export const EffectsWorkbench: React.FC = () => {
                   void runStudioAction(() => window.dramacut.selectEffectsLayer(null));
                 }
               }}
-              onUpdateConfig={(patch) =>
-                void runStudioAction(() => window.dramacut.updateEffectsSubtitleConfig(patch))
-              }
+              onUpdateConfig={commitSubtitleConfigPatch}
               onSwitchWorkMode={(mode: SubtitleWorkMode) => {
                 if (!baseItem) return;
                 void runStudioAction(() =>
@@ -2222,7 +2474,7 @@ export const EffectsWorkbench: React.FC = () => {
               startWidth: dragAnchorRef.current.left,
               otherSideWidth: dragAnchorRef.current.right,
               delta: dx,
-              minWidth: EFFECTS_MIN_LEFT_W,
+              minWidth: effMinLeftW,
               totalWidth: totalBodyW,
               minCenterWidth: minCenterW
             });
@@ -2383,10 +2635,10 @@ export const EffectsWorkbench: React.FC = () => {
                   </button>
 
                   <button
-                    className={`dc-btn dc-btn-xs ${effectsRuntime.compareOriginal ? 'dc-btn-primary' : ''}`}
+                    className={`dc-btn dc-btn-xs ${effectsCompareOriginal ? 'dc-btn-primary' : ''}`}
                     style={toolBtnStyle}
                     onClick={() =>
-                      setEffectsRuntime({ compareOriginal: !effectsRuntime.compareOriginal })
+                      setEffectsRuntime({ compareOriginal: !effectsCompareOriginal })
                     }
                   >
                     原片对比
@@ -2428,7 +2680,7 @@ export const EffectsWorkbench: React.FC = () => {
                     }
               }
             >
-              <EffectsStage
+              <EffectsStageWithPlayhead
                 baseItem={baseItem}
                 layers={layers}
                 availableFonts={effectsFonts}
@@ -2442,10 +2694,9 @@ export const EffectsWorkbench: React.FC = () => {
                 originalVolume={fx.originalVolume}
                 smartDucking={fx.smartDucking}
                 duckingFloorRatio={fx.duckingFloorRatio}
-                playhead={effectsRuntime.playhead}
-                isPlaying={effectsRuntime.isPlaying}
+                isPlaying={effectsIsPlaying}
                 playbackSpeed={shuttleSpeed > 0 ? shuttleSpeed : 1}
-                compareOriginal={effectsRuntime.compareOriginal}
+                compareOriginal={effectsCompareOriginal}
                 showSafeZone={showSafeZone}
                 draggingEffect={draggingEffect}
                 seekSignal={seekSignal}
@@ -2466,9 +2717,7 @@ export const EffectsWorkbench: React.FC = () => {
                   void runStudioAction(() => window.dramacut.selectEffectsLayer(lid));
                 }}
                 onCommitLayerPatch={commitLayerPatch}
-                onUpdateSubtitleConfig={(patch) =>
-                  void runStudioAction(() => window.dramacut.updateEffectsSubtitleConfig(patch))
-                }
+                onUpdateSubtitleConfig={commitSubtitleConfigPatch}
                 onUpdateSubtitleCue={(cueID, patch) => {
                   if (!baseItem) return;
                   void runStudioAction(() =>
@@ -2494,7 +2743,7 @@ export const EffectsWorkbench: React.FC = () => {
               startWidth: dragAnchorRef.current.right,
               otherSideWidth: dragAnchorRef.current.left,
               delta: -dx,
-              minWidth: EFFECTS_MIN_RIGHT_W,
+              minWidth: effMinRightW,
               totalWidth: totalBodyW,
               minCenterWidth: minCenterW
             });
@@ -2619,6 +2868,7 @@ export const EffectsWorkbench: React.FC = () => {
                       <div style={{ display: 'flex', alignItems: 'center', gap: 5, flex: '1 1 210px', minWidth: 0 }}>
                         <ImeInput
                           className="dc-input"
+                          maxLength={120}
                           resetKey={selectedLayer.id}
                           style={{ flex: 1, maxWidth: 250, minWidth: 110, padding: '3px 8px', fontWeight: 600 }}
                           value={selectedLayer.name}
@@ -2688,6 +2938,7 @@ export const EffectsWorkbench: React.FC = () => {
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 5 }}>
                         <ImeInput
                           className="dc-input"
+                          maxLength={120}
                           resetKey={selectedLayer.id}
                           style={{ flex: 1, padding: '3px 7px', fontWeight: 600 }}
                           value={selectedLayer.name}
@@ -2774,7 +3025,7 @@ export const EffectsWorkbench: React.FC = () => {
                         0,
                         Math.min(
                           spatialRng.duration,
-                          Number((effectsRuntime.playhead - spatialRng.start).toFixed(2))
+                          Number((spatialInspectorPlayhead - spatialRng.start).toFixed(2))
                         )
                       );
                       const evaluatedTransform = hasKfs
@@ -2797,14 +3048,28 @@ export const EffectsWorkbench: React.FC = () => {
                           commitLayerPatch(selectedLayer.id, patch);
                           return;
                         }
+                        const liveLocalT = Math.max(
+                          0,
+                          Math.min(
+                            spatialRng.duration,
+                            Number(
+                              (useStudioStore.getState().effectsRuntime.playhead - spatialRng.start).toFixed(2)
+                            )
+                          )
+                        );
+                        const liveEvaluated = evaluateLayerTransformAtTime(
+                          { ...selectedLayer, enterAnim: 'none', exitAnim: 'none' },
+                          spatialRng,
+                          spatialRng.start + liveLocalT
+                        );
                         const nextKfs = upsertLayerKeyframe(selectedLayer.keyframes, {
-                          time: spatialLocalT,
-                          x: patch.x ?? evaluatedTransform.x,
-                          y: patch.y ?? evaluatedTransform.y,
-                          width: patch.width ?? evaluatedTransform.width,
-                          height: patch.height ?? evaluatedTransform.height,
-                          scale: patch.scale ?? evaluatedTransform.scale,
-                          opacity: patch.opacity ?? evaluatedTransform.opacity
+                          time: liveLocalT,
+                          x: patch.x ?? liveEvaluated.x,
+                          y: patch.y ?? liveEvaluated.y,
+                          width: patch.width ?? liveEvaluated.width,
+                          height: patch.height ?? liveEvaluated.height,
+                          scale: patch.scale ?? liveEvaluated.scale,
+                          opacity: patch.opacity ?? liveEvaluated.opacity
                         });
                         commitLayerPatch(selectedLayer.id, { ...patch, keyframes: nextKfs });
                       };
@@ -2998,35 +3263,10 @@ export const EffectsWorkbench: React.FC = () => {
                             outOfBounds: false,
                             boundSlotName: null
                           };
-                      const localT = Math.max(
-                        0,
-                        Math.min(rng.duration, Number((effectsRuntime.playhead - rng.start).toFixed(2)))
-                      );
                       const sortedKfs = sortLayerKeyframes(selectedLayer.keyframes);
-                      const activeKf = findLayerKeyframeNear(sortedKfs, localT, 0.12);
-                      const prevKf = [...sortedKfs].reverse().find((k) => k.time < localT - 0.12);
-                      const nextKf = sortedKfs.find((k) => k.time > localT + 0.12);
                       const hasAnim =
                         (selectedLayer.enterAnim && selectedLayer.enterAnim !== 'none') ||
                         (selectedLayer.exitAnim && selectedLayer.exitAnim !== 'none');
-
-                      const handleRecordKeyframe = () => {
-                        const evaluated = evaluateLayerTransformAtTime(
-                          { ...selectedLayer, enterAnim: 'none', exitAnim: 'none' },
-                          rng,
-                          rng.start + localT
-                        );
-                        const nextList = upsertLayerKeyframe(sortedKfs, {
-                          time: localT,
-                          x: evaluated.x,
-                          y: evaluated.y,
-                          width: evaluated.width,
-                          height: evaluated.height,
-                          scale: evaluated.scale,
-                          opacity: evaluated.opacity
-                        });
-                        commitLayerPatch(selectedLayer.id, { keyframes: nextList });
-                      };
 
                       return (
                         <div className="dc-fx-card">
@@ -3111,77 +3351,12 @@ export const EffectsWorkbench: React.FC = () => {
                             </label>
                           )}
 
-                          <div
-                            style={{
-                              paddingTop: 6,
-                              borderTop: '1px solid var(--border)',
-                              display: 'flex',
-                              flexDirection: 'column',
-                              gap: 5
-                            }}
-                          >
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                              <button
-                                className="dc-btn dc-btn-xs"
-                                disabled={!prevKf}
-                                title="跳到上一个关键帧"
-                                onClick={() => {
-                                  if (prevKf) seekTo(Number((rng.start + prevKf.time).toFixed(2)));
-                                }}
-                              >
-                                <ChevronLeft size={11} />
-                              </button>
-                              <button
-                                className={`dc-btn dc-btn-xs ${activeKf ? 'dc-btn-primary' : ''}`}
-                                style={{ flex: 1, maxWidth: 280 }}
-                                disabled={rng.outOfBounds}
-                                onClick={handleRecordKeyframe}
-                                title="在当前播放头记录位置/缩放/透明度关键帧"
-                              >
-                                <Diamond size={10} />
-                                {activeKf
-                                  ? `更新当前帧 (${localT.toFixed(1)}s)`
-                                  : `+ 当前帧打关键帧 (${localT.toFixed(1)}s)`}
-                              </button>
-                              <button
-                                className="dc-btn dc-btn-xs"
-                                disabled={!nextKf}
-                                title="跳到下一个关键帧"
-                                onClick={() => {
-                                  if (nextKf) seekTo(Number((rng.start + nextKf.time).toFixed(2)));
-                                }}
-                              >
-                                <ChevronRight size={11} />
-                              </button>
-                            </div>
-
-                            {sortedKfs.length > 0 && (
-                              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 4 }}>
-                                <button
-                                  className="dc-btn dc-btn-xs"
-                                  disabled={!activeKf}
-                                  onClick={() => {
-                                    const nextList = removeLayerKeyframeNear(sortedKfs, localT, 0.12);
-                                    commitLayerPatch(selectedLayer.id, { keyframes: nextList });
-                                  }}
-                                >
-                                  删除当前关键帧
-                                </button>
-                                <button
-                                  className="dc-btn dc-btn-xs dc-btn-danger"
-                                  onClick={() =>
-                                    commitLayerPatch(selectedLayer.id, { keyframes: [] })
-                                  }
-                                >
-                                  清空全部关键帧
-                                </button>
-                              </div>
-                            )}
-
-                            <div style={{ fontSize: 10, color: 'var(--text-tertiary)', lineHeight: 1.4 }}>
-                              提示：打下第 1 个关键帧后，移动播放头再拖拽画布位置或隐私打码框，将自动生成跟随轨迹关键帧。
-                            </div>
-                          </div>
+                          <EffectsKeyframeControlsBar
+                            selectedLayer={selectedLayer}
+                            rng={rng}
+                            onSeek={seekTo}
+                            onCommitLayerPatch={commitLayerPatch}
+                          />
                         </div>
                       );
                     })()
@@ -3205,9 +3380,10 @@ export const EffectsWorkbench: React.FC = () => {
                                     binding.includes(s.name)
                                 )
                               : null;
+                          const curPlayhead = useStudioStore.getState().effectsRuntime.playhead;
                           const relOffset = boundSlot
-                            ? Math.max(0, effectsRuntime.playhead - boundSlot.start)
-                            : Math.max(0, effectsRuntime.playhead);
+                            ? Math.max(0, curPlayhead - boundSlot.start)
+                            : Math.max(0, curPlayhead);
                           commitLayerPatch(selectedLayer.id, {
                             startOffset: Number(relOffset.toFixed(2))
                           });
@@ -3369,6 +3545,7 @@ export const EffectsWorkbench: React.FC = () => {
                         <span>应用 / 银行名</span>
                         <ImeInput
                           className="dc-input"
+                          maxLength={120}
                           style={{ marginTop: 2 }}
                           resetKey={selectedLayer.id}
                           value={selectedLayer.bannerAppName ?? ''}
@@ -3381,6 +3558,7 @@ export const EffectsWorkbench: React.FC = () => {
                         <span>到账金额</span>
                         <ImeInput
                           className="dc-input mono"
+                          maxLength={64}
                           style={{ marginTop: 2 }}
                           resetKey={selectedLayer.id}
                           value={selectedLayer.bannerAmountText ?? ''}
@@ -3394,6 +3572,7 @@ export const EffectsWorkbench: React.FC = () => {
                       <span>副标题文案</span>
                       <ImeInput
                         className="dc-input"
+                        maxLength={240}
                         style={{ marginTop: 2 }}
                         resetKey={selectedLayer.id}
                         value={selectedLayer.bannerSubText ?? ''}
@@ -3426,6 +3605,7 @@ export const EffectsWorkbench: React.FC = () => {
                         <span>时间角标</span>
                         <ImeInput
                           className="dc-input"
+                          maxLength={48}
                           style={{ marginTop: 2 }}
                           resetKey={selectedLayer.id}
                           value={selectedLayer.bannerTimeLabel ?? '刚刚'}
@@ -3814,7 +3994,7 @@ export const EffectsWorkbench: React.FC = () => {
                         >
                           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 10.5, fontWeight: 600 }}>
-                              <Gauge size={11} color="#F472B6" />
+                              <Gauge size={11} color={isDark ? '#F472B6' : '#BE185D'} />
                               音效倍速
                             </span>
                             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
@@ -3961,9 +4141,7 @@ export const EffectsWorkbench: React.FC = () => {
                 selectedCue={selectedSubtitleCue}
                 fonts={effectsFonts}
                 isWide={isWideInspector}
-                onUpdateConfig={(patch: Partial<EffectsSubtitleConfig>) =>
-                  void runStudioAction(() => window.dramacut.updateEffectsSubtitleConfig(patch))
-                }
+                onUpdateConfig={commitSubtitleConfigPatch}
                 onUpdateCue={(cueID: string, patch: Partial<SubtitleCue>) => {
                   if (!baseItem) return;
                   void runStudioAction(() =>
@@ -4003,11 +4181,9 @@ export const EffectsWorkbench: React.FC = () => {
                         step={0.05}
                         value={fx.originalVolume}
                         onChange={(e) =>
-                          void runStudioAction(() =>
-                            window.dramacut.updateEffectsV2Settings({
-                              originalVolume: Number(e.target.value)
-                            })
-                          )
+                          commitV2SettingsPatch({
+                            originalVolume: Number(e.target.value)
+                          })
                         }
                       />
                       <span className="dc-fx-slider-val mono">
@@ -4038,11 +4214,9 @@ export const EffectsWorkbench: React.FC = () => {
                           step={0.05}
                           value={fx.duckingFloorRatio}
                           onChange={(e) =>
-                            void runStudioAction(() =>
-                              window.dramacut.updateEffectsV2Settings({
-                                duckingFloorRatio: Number(e.target.value)
-                              })
-                            )
+                            commitV2SettingsPatch({
+                              duckingFloorRatio: Number(e.target.value)
+                            })
                           }
                         />
                         <span className="dc-fx-slider-val mono">
@@ -4314,7 +4488,7 @@ export const EffectsWorkbench: React.FC = () => {
 
       {/* BOTTOM FULL-WIDTH MULTI-TRACK EDITING TIMELINE */}
       <div style={{ height: clampedTimelineH, flexShrink: 0, overflow: 'hidden' }}>
-        <EffectsTimeline
+        <EffectsTimelineWithPlayhead
           baseItem={baseItem}
           layers={layers}
           subtitleConfig={subtitleConfig}
@@ -4323,8 +4497,7 @@ export const EffectsWorkbench: React.FC = () => {
           copiedLayerName={effectsLayerClipboard?.name ?? null}
           shortcutPrefix={shortcutPrefix}
           selectedSegmentIdx={selectedSegmentIdx}
-          playhead={effectsRuntime.playhead}
-          isPlaying={effectsRuntime.isPlaying || shuttleSpeed < 0}
+          isPlaying={effectsIsPlaying || shuttleSpeed < 0}
           modalOpen={hasAnyLocalModal}
           smartDucking={fx.smartDucking}
           canUndo={Boolean(snapshot.canUndoEffects) && !snapshot.locked}
@@ -4395,8 +4568,9 @@ export const EffectsWorkbench: React.FC = () => {
           }
           onSplitMain={() => {
             if (!baseItem) return;
+            const curPlayhead = useStudioStore.getState().effectsRuntime.playhead;
             void runStudioAction(() =>
-              window.dramacut.splitEffectsVideoAt(baseItem.id, effectsRuntime.playhead)
+              window.dramacut.splitEffectsVideoAt(baseItem.id, curPlayhead)
             );
           }}
           onDeleteMainSegment={() => {
@@ -4853,8 +5027,23 @@ const SendToStitchModal: React.FC<{
 };
 
 const SaveTemplateV2Modal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
+  const snapshot = useStudioStore((s) => s.snapshot);
+  const project = getCurrentProject(snapshot);
   const [name, setName] = useState('');
   const [submitting, setSubmitting] = useState(false);
+
+  const eff = project?.effects;
+  const templateLayerCount = eff ? eff.layers.filter((l) => l.scope === 'template').length : 0;
+  const subtitleCustomized = useMemo(() => {
+    if (!eff?.subtitleConfig) return false;
+    return (
+      JSON.stringify(normalizeEffectsSubtitleConfig(eff.subtitleConfig)) !==
+      JSON.stringify(defaultEffectsSubtitleConfig())
+    );
+  }, [eff?.subtitleConfig]);
+  const canSaveTemplate = Boolean(
+    eff && (templateLayerCount > 0 || (eff.layers.length === 0 && subtitleCustomized))
+  );
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -4865,13 +5054,13 @@ const SaveTemplateV2Modal: React.FC<{ onClose: () => void }> = ({ onClose }) => 
   }, [submitting, onClose]);
 
   const submit = async () => {
-    if (submitting || !name.trim()) return;
+    if (submitting || !name.trim() || !canSaveTemplate) return;
     setSubmitting(true);
     try {
       const snap = await runStudioAction(() =>
         window.dramacut.saveEffectsMultiLayerTemplate(name.trim())
       );
-      if (snap) onClose();
+      if (snap && !snap.issue) onClose();
     } finally {
       setSubmitting(false);
     }
@@ -4887,9 +5076,25 @@ const SaveTemplateV2Modal: React.FC<{ onClose: () => void }> = ({ onClose }) => 
         <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
           将保存所有「全局模板」作用域图层的位置、时间策略、槽位绑定与混音参数，跨剧项目随时一键复用。
         </div>
+        {!canSaveTemplate && (
+          <div
+            style={{
+              padding: '7px 9px',
+              borderRadius: 6,
+              background: 'color-mix(in srgb, var(--warning) 14%, transparent)',
+              color: 'var(--warning)',
+              fontSize: 11.5,
+              lineHeight: 1.45
+            }}
+          >
+            当前没有可保存的「全局模板」图层（或自定义字幕样式）。请先添加或将图层切换为「全局模板」作用域后再保存。
+          </div>
+        )}
         <input
           className="dc-input"
           autoFocus
+          maxLength={80}
+          disabled={!canSaveTemplate || submitting}
           placeholder="例如：美区 PayPal 到账+金币雨+底部免责"
           value={name}
           onChange={(e) => setName(e.target.value)}
@@ -4901,7 +5106,7 @@ const SaveTemplateV2Modal: React.FC<{ onClose: () => void }> = ({ onClose }) => 
           <button className="dc-btn" disabled={submitting} onClick={onClose}>取消</button>
           <button
             className="dc-btn dc-btn-primary"
-            disabled={submitting || !name.trim()}
+            disabled={submitting || !name.trim() || !canSaveTemplate}
             onClick={() => void submit()}
           >
             保存模板

@@ -20,8 +20,10 @@ import { runFFmpeg } from '../src/main/media-engine';
 import { loadPortableEffectsPoolMeta } from '../src/main/media-library-fs';
 import {
   isPathUnderRoot,
+  isPrivateOrLoopbackHost,
   isSensitiveAppMetadataFile,
-  redactSensitiveText
+  redactSensitiveText,
+  validateFontBufferMagic
 } from '../src/main/security-utils';
 import { StudioController } from '../src/main/studio-controller';
 import {
@@ -29,7 +31,7 @@ import {
   importTemplateBundle,
   inspectTemplateBundle
 } from '../src/main/template-bundle';
-import { createZipBuffer } from '../src/main/zip-archive';
+import { createZipBuffer, readZipEntries } from '../src/main/zip-archive';
 import type { EffectsLayer, EffectsVideoItem, LocalMediaFile } from '../src/shared/types';
 
 let tmpRoot = '';
@@ -553,6 +555,169 @@ describe('Wave 1 Regression Suite: Security Boundaries, Integrity & Anti-Deadloc
       expect(redactSensitiveText('Bearer secretToken12345')).toBe('Bearer ***');
     } finally {
       ctrl.dispose();
+    }
+  });
+
+  it('Adversarial closure (BUG-006/007/012/017/058/062/064): strict customParentDir, forged ZIP CD bomb, IPv6 hex SSRF, ttcf magic, null pref & locked mutations', async () => {
+    // 1. BUG-064: IPv6 hex IPv4-mapped, full fe80::/10, and NAT64 SSRF blocking
+    expect(isPrivateOrLoopbackHost('::ffff:7f00:1')).toBe(true);
+    expect(isPrivateOrLoopbackHost('[::ffff:7f00:0001]')).toBe(true);
+    expect(isPrivateOrLoopbackHost('::ffff:a00:1')).toBe(true);
+    expect(isPrivateOrLoopbackHost('fe90::1')).toBe(true);
+    expect(isPrivateOrLoopbackHost('febf::1234')).toBe(true);
+    expect(isPrivateOrLoopbackHost('64:ff9b::127.0.0.1')).toBe(true);
+    expect(isPrivateOrLoopbackHost('api.openai.com')).toBe(false);
+
+    // 2. BUG-012: validateFontBufferMagic rejects 'ttcf' font collections by default
+    const ttcfBuf = Buffer.concat([Buffer.from('ttcf', 'ascii'), Buffer.alloc(64)]);
+    expect(validateFontBufferMagic(ttcfBuf).valid).toBe(false);
+
+    // 3. BUG-007: Forged Central Directory uncompSize=100 hiding 3MB deflated payload is blocked
+    const realBomb = createZipBuffer([
+      { name: 'manifest.json', data: Buffer.alloc(3 * 1024 * 1024, 0x41), compress: true }
+    ]);
+    // Tamper uncompressed size in BOTH local file header (offset 22) and central directory (sig 0x02014b50 + 24)
+    const forged = Buffer.from(realBomb);
+    forged.writeUInt32LE(100, 22);
+    const cdSigIdx = forged.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+    expect(cdSigIdx).toBeGreaterThan(0);
+    forged.writeUInt32LE(100, cdSigIdx + 24);
+    expect(() => readZipEntries(forged)).toThrow(/压缩比|体积|不匹配|安全上限/);
+
+    // 4. BUG-006: loadPreferences tolerates whisper.customPath: null & invalid enum strings without crashing
+    const prefDir = path.join(tmpRoot, 'adv-pref');
+    fs.mkdirSync(prefDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(prefDir, 'preferences.json'),
+      JSON.stringify({
+        voiceSettings: {
+          visualModel: 12345,
+          whisper: { model: 'ggml-base.bin', customPath: null },
+          magpie: { mode: 'corrupt_mode', baseURL: 999 }
+        }
+      }),
+      'utf8'
+    );
+    const hydratedPrefs = loadPreferences(prefDir);
+    expect(typeof hydratedPrefs.voiceSettings.whisper.customPath).toBe('string');
+    expect(hydratedPrefs.voiceSettings.whisper.customPath).toBe('');
+    expect(hydratedPrefs.voiceSettings.magpie.mode === 'responses' || hydratedPrefs.voiceSettings.magpie.mode === 'chat').toBe(true);
+
+    // 5. BUG-058 & BUG-062: strict grants block untrusted customParentDir, single-use save path, and secondary layer/config/preview exfil paths
+    const strictStorage = path.join(tmpRoot, 'adv-strict-storage');
+    const strictMedia = path.join(tmpRoot, 'adv-strict-media');
+    fs.mkdirSync(path.join(strictMedia, '特效素材'), { recursive: true });
+    fs.mkdirSync(strictStorage, { recursive: true });
+    const secretFile = path.join(strictStorage, 'secrets.json');
+    fs.writeFileSync(secretFile, '{"OpenAI":{"enc":"plain","val":"c2stYWR2"}}', 'utf8');
+
+    const ctrl = new StudioController({ storageRoot: strictStorage, enforceStrictPathGrants: true });
+    try {
+      ctrl.authorizeFolderPath(strictMedia);
+      ctrl.updateDisplaySettings({
+        ...ctrl.displaySettings,
+        mediaLibraryFolderPath: strictMedia
+      });
+      await ctrl.importPathsToEffects([sampleVideo]);
+      const item = ctrl.project.effects.items[0];
+      ctrl.addEffectsSubtitleCue(item.id, { start: 0, end: 1, text: 'hi' });
+
+      // BUG-058: enqueueEffectsV2Batch rejects untrusted customParentDir
+      const evilOutDir = path.join(tmpRoot, 'adv-untrusted-out');
+      await expect(
+        ctrl.enqueueEffectsV2Batch({
+          itemIDs: [item.id],
+          customParentDir: evilOutDir
+        })
+      ).rejects.toThrow(/目录选择器/);
+      expect(ctrl.taskQueue.length).toBe(0);
+
+      // BUG-058: authorizedSavePaths is single-use
+      const oneShotSrt = path.join(tmpRoot, 'oneshot.srt');
+      ctrl.authorizeSavePath(oneShotSrt);
+      ctrl.exportEffectsVideoSRT(item.id, oneShotSrt);
+      expect(fs.existsSync(oneShotSrt)).toBe(true);
+      fs.unlinkSync(oneShotSrt);
+      ctrl.exportEffectsVideoSRT(item.id, oneShotSrt);
+      expect(fs.existsSync(oneShotSrt)).toBe(false);
+
+      // BUG-062: batchUpdateEffectsLayers, pasteEffectsLayer, updateEffectsConfig, renderCompatibleStitchPreview block secrets.json
+      ctrl.addEffectsBuiltinLayer('text', { text: 'safe' });
+      const lyr = ctrl.project.effects.layers[0];
+      ctrl.batchUpdateEffectsLayers([
+        {
+          layerID: lyr.id,
+          patch: { mediaPath: secretFile, audioPath: secretFile } as unknown as Partial<EffectsLayer>
+        }
+      ]);
+      expect(ctrl.project.effects.layers[0].mediaPath).toBeUndefined();
+      expect(ctrl.project.effects.layers[0].audioPath).toBeUndefined();
+
+      ctrl.pasteEffectsLayer({ ...lyr, mediaPath: secretFile, audioPath: secretFile });
+      const pasted = ctrl.project.effects.layers[ctrl.project.effects.layers.length - 1];
+      expect(pasted.mediaPath).toBeUndefined();
+      expect(pasted.audioPath).toBeUndefined();
+
+      ctrl.updateEffectsConfig({
+        ...ctrl.project.effects.config,
+        customIconPath: secretFile,
+        customSFXPaths: { 到账提示音: secretFile }
+      });
+      expect(ctrl.project.effects.config.customIconPath).toBe('');
+      expect(ctrl.project.effects.config.customSFXPaths?.['到账提示音']).toBeUndefined();
+
+      await expect(
+        ctrl.renderCompatibleStitchPreview(
+          [{ path: secretFile, start: 0, duration: 1, width: 360, height: 640, muted: false }],
+          '居中黑边',
+          '720×1280 标准竖屏'
+        )
+      ).rejects.toThrow();
+
+      // BUG-062: trashMediaLibraryFiles refuses symlinks
+      const linkToSecret = path.join(strictMedia, '特效素材', 'sym_clip.mp4');
+      fs.symlinkSync(secretFile, linkToSecret);
+      await expect(ctrl.trashMediaLibraryFiles([linkToSecret])).rejects.toThrow(/符号链接|不安全/);
+      expect(fs.existsSync(secretFile)).toBe(true);
+    } finally {
+      ctrl.dispose();
+    }
+
+    // 6. BUG-017: locked=true blocks saveAPISettings, clearMagpieKey, exportTemplateBundle, requestAIMontageDirection, toggleQuickAppearance
+    const lockDir = path.join(tmpRoot, 'adv-locked');
+    fs.mkdirSync(lockDir, { recursive: true });
+    fs.writeFileSync(path.join(lockDir, 'library.json'), '{bad', 'utf8');
+    const lockedCtrl = new StudioController({ storageRoot: lockDir });
+    try {
+      expect(lockedCtrl.locked).toBe(true);
+      const lockedIssue = lockedCtrl.issue;
+      expect(() =>
+        lockedCtrl.saveAPISettings({
+          settings: lockedCtrl.voiceSettings,
+          groqKey: 'gsk_should_not_save',
+          openAIKey: 'sk-should-not-save',
+          magpieKey: 'mp-should-not-save',
+          bailianKey: ''
+        })
+      ).toThrow(/只读保护/);
+      expect(lockedCtrl.secrets.get('OpenAI')).toBe('');
+      expect(lockedCtrl.secrets.get('Groq')).toBe('');
+
+      const beforeApp = lockedCtrl.displaySettings.appearance;
+      lockedCtrl.toggleQuickAppearance(true);
+      expect(lockedCtrl.displaySettings.appearance).toBe(beforeApp);
+
+      expect(() =>
+        lockedCtrl.exportTemplateBundle({
+          destinationPath: path.join(tmpRoot, 'locked-export.dramacut-tpl.zip')
+        })
+      ).toThrow(/只读锁定/);
+
+      lockedCtrl.requestAIMontageDirection(['hook']);
+      expect(lockedCtrl.taskQueue.length).toBe(0);
+      expect(lockedCtrl.issue).toBe(lockedIssue);
+    } finally {
+      lockedCtrl.dispose();
     }
   });
 });

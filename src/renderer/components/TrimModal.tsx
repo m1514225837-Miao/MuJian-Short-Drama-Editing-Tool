@@ -142,6 +142,9 @@ export const TrimModal: React.FC = () => {
   const [loop, setLoop] = useState(false);
   const [speed, setSpeed] = useState<number>(1);
   const [submitting, setSubmitting] = useState(false);
+  const [fallbackSrc, setFallbackSrc] = useState<string | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const fallbackAttemptedRef = useRef(false);
 
   // Timeline viewport & editing tools
   const [viewMin, setViewMin] = useState(0);
@@ -293,6 +296,13 @@ export const TrimModal: React.FC = () => {
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [targetIdentityKey]);
+
+  // Reset fallback proxy state whenever the underlying video path changes (BUG-043)
+  useEffect(() => {
+    setFallbackSrc(null);
+    setPreviewError(null);
+    fallbackAttemptedRef.current = false;
+  }, [source?.path]);
 
   // Fetch high-resolution cached waveform when source changes
   useEffect(() => {
@@ -466,7 +476,12 @@ export const TrimModal: React.FC = () => {
             v.currentTime = startRef.current;
             playheadRef.current = startRef.current;
             setPlayhead(startRef.current);
-            if (v.paused) void v.play().catch(() => undefined);
+            if (v.paused) {
+              void v.play().catch(() => {
+                isPlayingRef.current = false;
+                setIsPlaying(false);
+              });
+            }
           } else {
             v.pause();
             v.currentTime = startRef.current;
@@ -574,9 +589,10 @@ export const TrimModal: React.FC = () => {
       setSubmitting(true);
       stopPlayback();
       try {
-        const cleanStart = roundTrimTime(Math.max(0, startRef.current));
+        const effMin = Math.min(TRIM_MIN_CLIP_DURATION, durationRef.current);
+        const cleanStart = roundTrimTime(Math.max(0, Math.min(startRef.current, Math.max(0, durationRef.current - effMin))));
         const cleanEnd = roundTrimTime(
-          Math.min(durationRef.current, Math.max(cleanStart + TRIM_MIN_CLIP_DURATION, endRef.current))
+          Math.min(durationRef.current, Math.max(cleanStart + effMin, endRef.current))
         );
         let snap = null;
         if (trimTarget.kind === 'timelineClip' && existingClip) {
@@ -659,7 +675,10 @@ export const TrimModal: React.FC = () => {
       if (isEditableKeyboardTarget(e.target)) return;
 
       if (e.code === 'Escape' || e.key === 'Escape') {
+        const st = useStudioStore.getState();
+        if (st.confirmDialog || st.snapshot?.issue || st.showSettingsModal) return;
         e.preventDefault();
+        if (submitting) return;
         if (guardAction) {
           setGuardAction(null);
         } else {
@@ -715,6 +734,7 @@ export const TrimModal: React.FC = () => {
     seekTo,
     startPlayback,
     stopPlayback,
+    submitting,
     targetIdentityKey,
     source,
     project
@@ -1049,26 +1069,28 @@ export const TrimModal: React.FC = () => {
     );
 
     if (draggingRef.current === 'in') {
+      const effMin = Math.min(TRIM_MIN_CLIP_DURATION, durationRef.current);
       const snapped = applyTrimMagneticSnap(rawT, segments, span, {
         enabled: snapEnabledRef.current && !altPressedRef.current,
         breathPad: breathPadRef.current,
         duration: durationRef.current
       });
       const nextIn = roundTrimTime(
-        clampTrimTime(snapped.time, 0, endRef.current - TRIM_MIN_CLIP_DURATION)
+        clampTrimTime(snapped.time, 0, Math.max(0, endRef.current - effMin))
       );
       setStart(nextIn);
       seekTo(nextIn);
       setSnapFeedback(snapped.label);
       setDragTooltip({ x: clampTrimTime(x - 38, 6, rect.width - 96), text: `In ${formatTrimClock(nextIn, true)}` });
     } else if (draggingRef.current === 'out') {
+      const effMin = Math.min(TRIM_MIN_CLIP_DURATION, durationRef.current);
       const snapped = applyTrimMagneticSnap(rawT, segments, span, {
         enabled: snapEnabledRef.current && !altPressedRef.current,
         breathPad: breathPadRef.current,
         duration: durationRef.current
       });
       const nextOut = roundTrimTime(
-        clampTrimTime(snapped.time, startRef.current + TRIM_MIN_CLIP_DURATION, durationRef.current)
+        clampTrimTime(snapped.time, Math.min(durationRef.current, startRef.current + effMin), durationRef.current)
       );
       setEnd(nextOut);
       // Real Out frame live scrubbing
@@ -1284,6 +1306,7 @@ export const TrimModal: React.FC = () => {
               </div>
             )}
             <button
+              disabled={submitting}
               onClick={requestClose}
               style={{
                 color: 'var(--text-secondary)',
@@ -1377,10 +1400,11 @@ export const TrimModal: React.FC = () => {
             >
               <video
                 ref={videoRef}
-                src={toMediaURL(source.path)}
+                src={fallbackSrc ?? toMediaURL(source.path)}
                 playsInline
                 preload="auto"
                 onLoadedMetadata={(e) => {
+                  setPreviewError(null);
                   e.currentTarget.playbackRate = speedRef.current;
                   const targetT = pendingSeekRef.current ?? playheadRef.current;
                   try {
@@ -1389,8 +1413,56 @@ export const TrimModal: React.FC = () => {
                     // ignore
                   }
                 }}
+                onError={() => {
+                  stopPlayback();
+                  if (!fallbackAttemptedRef.current && source?.path) {
+                    fallbackAttemptedRef.current = true;
+                    const originPath = source.path;
+                    void window.dramacut
+                      .resolvePlayableOverlayProxy(originPath, false)
+                      .then((resolved) => {
+                        if (source?.path !== originPath) return;
+                        if (resolved && resolved !== originPath) {
+                          setFallbackSrc(
+                            resolved.startsWith('dramacut-media://')
+                              ? resolved
+                              : toMediaURL(resolved)
+                          );
+                        } else {
+                          setPreviewError('当前视频编码暂无法在内置预览窗口播放（仍可通过时间轴与台词调整入出点）');
+                        }
+                      })
+                      .catch(() => {
+                        if (source?.path !== originPath) return;
+                        setPreviewError('当前视频编码暂无法在内置预览窗口播放（仍可通过时间轴与台词调整入出点）');
+                      });
+                  } else {
+                    setPreviewError('当前视频编码暂无法在内置预览窗口播放（仍可通过时间轴与台词调整入出点）');
+                  }
+                }}
                 style={{ width: '100%', height: '100%', objectFit: 'contain' }}
               />
+              {previewError && (
+                <div
+                  style={{
+                    position: 'absolute',
+                    inset: 12,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    textAlign: 'center',
+                    padding: 10,
+                    borderRadius: 6,
+                    background: 'rgba(9, 13, 22, 0.84)',
+                    color: '#F8FAFC',
+                    fontSize: 11,
+                    lineHeight: 1.5,
+                    pointerEvents: 'none'
+                  }}
+                >
+                  {previewError}
+                </div>
+              )}
 
               {/* Top-left frame status badge */}
               <div

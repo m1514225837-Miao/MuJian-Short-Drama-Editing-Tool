@@ -1059,8 +1059,11 @@ export const MyProjectsView: React.FC = () => {
       }
     }
     if (files.length > 0) {
-      void preloadMediaThumbMetaBatch(files);
+      const ac = new AbortController();
+      void preloadMediaThumbMetaBatch(files, ac.signal);
+      return () => ac.abort();
     }
+    return undefined;
   }, [visibleExports, activeProjectsList]);
 
   const selectBrowsingProject = useCallback(
@@ -1069,8 +1072,10 @@ export const MyProjectsView: React.FC = () => {
       setSelectedExportIDs(new Set());
       setExpModuleFilter('all');
       setExpReviewFilter('all');
+      setHideRejected(false);
       setExpSearch('');
-      setReviewingExportID((prev) => (prev ? proj.exports[0]?.id ?? null : null));
+      const firstVisible = proj.exports.find((e) => e.existsOnDisk !== false) ?? proj.exports[0];
+      setReviewingExportID((prev) => (prev ? firstVisible?.id ?? null : null));
     },
     []
   );
@@ -1435,15 +1440,19 @@ export const MyProjectsView: React.FC = () => {
     );
   };
 
-  const drawerAllowance = reviewingExportID ? 348 : 0;
+  const drawerAllowance = reviewingExportID
+    ? Math.max(264, Math.min(348, Math.round(winWidth * 0.28)))
+    : 0;
   const maxResponsiveSidebarW = Math.max(
     MIN_SIDEBAR_WIDTH,
-    Math.min(MAX_SIDEBAR_WIDTH, winWidth - 68 - drawerAllowance - 380)
+    Math.min(MAX_SIDEBAR_WIDTH, winWidth - 68 - 8 - drawerAllowance - 380)
   );
   const effectiveSidebarWidth = Math.max(
     MIN_SIDEBAR_WIDTH,
     Math.min(sidebarWidth, maxResponsiveSidebarW)
   );
+  const newProjectBlocked =
+    locked || Boolean(snapshot?.importPhase) || Boolean(snapshot?.pendingImportConflict);
 
   return (
     <div
@@ -1495,6 +1504,7 @@ export const MyProjectsView: React.FC = () => {
             <button
               type="button"
               className="dc-btn dc-btn-primary dc-btn-xs"
+              disabled={newProjectBlocked}
               onClick={() => setShowNewProjectModal(true)}
             >
               <Plus size={11} />
@@ -2817,7 +2827,7 @@ export const MyProjectsView: React.FC = () => {
 
                                             <button
                                               type="button"
-                                              disabled={locked}
+                                              disabled={locked || actionBusy}
                                               title="送去加特效"
                                               onClick={() => void handleSendToEffects([rec])}
                                               style={{
@@ -3156,7 +3166,7 @@ export const MyProjectsView: React.FC = () => {
                                     <button
                                       type="button"
                                       className="dc-btn dc-btn-xs"
-                                      disabled={!exists || locked}
+                                      disabled={!exists || locked || actionBusy}
                                       onClick={() => void handleSendToEffects([rec])}
                                     >
                                       <Wand2 size={11} />
@@ -3164,7 +3174,7 @@ export const MyProjectsView: React.FC = () => {
                                     </button>
                                     <SendToStitchMenuButton
                                       project={browsingProject}
-                                      disabled={!exists || locked}
+                                      disabled={!exists || locked || actionBusy}
                                       label="拼接"
                                       onSelectSlot={(slotID) =>
                                         void handleSendToStitch([rec], slotID)
@@ -3263,7 +3273,7 @@ export const MyProjectsView: React.FC = () => {
                   <button
                     type="button"
                     className="dc-btn dc-btn-xs dc-btn-primary"
-                    disabled={locked || selectedExistingExports.length === 0}
+                    disabled={locked || actionBusy || selectedExistingExports.length === 0}
                     onClick={() => void handleSendToEffects(selectedExistingExports)}
                   >
                     <Wand2 size={11} />
@@ -3271,7 +3281,7 @@ export const MyProjectsView: React.FC = () => {
                   </button>
                   <SendToStitchMenuButton
                     project={browsingProject}
-                    disabled={locked || selectedExistingExports.length === 0}
+                    disabled={locked || actionBusy || selectedExistingExports.length === 0}
                     label={`批量送拼接 (${selectedExistingExports.length})`}
                     className="dc-btn dc-btn-xs dc-btn-soft"
                     openUpward
@@ -3313,7 +3323,7 @@ export const MyProjectsView: React.FC = () => {
               visibleTotal={visibleExports.length}
               isDark={isDark}
               platform={platform}
-              locked={locked}
+              locked={locked || actionBusy}
               onNavigate={navigateReview}
               onClose={() => setReviewingExportID(null)}
               onPopout={() =>

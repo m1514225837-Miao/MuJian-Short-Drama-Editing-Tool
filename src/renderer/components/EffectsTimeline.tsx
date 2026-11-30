@@ -400,6 +400,13 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
   useEffect(() => {
     let cancelled = false;
     const audioOnly = layers.filter((l) => l.kind === 'audio');
+    const activeAudioKeys = new Set(
+      audioOnly.map(
+        (aLayer) =>
+          aLayer.audioPath?.trim() ||
+          `builtin:${aLayer.builtinSoundPack ?? '清脆金币收银风'}:${aLayer.builtinSFXSlot ?? '到账提示音'}`
+      )
+    );
     for (const aLayer of audioOnly) {
       const cacheKey =
         aLayer.audioPath?.trim() ||
@@ -433,13 +440,15 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
           if (!cancelled && Array.isArray(peaks) && peaks.length > 0) {
             setAudioWaveforms((prev) => {
               const MAX_WAVEFORMS = 24;
-              const keys = Object.keys(prev);
-              const next: Record<string, number[]> = {};
-              const startIdx = keys.length >= MAX_WAVEFORMS ? keys.length - MAX_WAVEFORMS + 1 : 0;
-              for (let i = startIdx; i < keys.length; i += 1) {
-                const k = keys[i];
-                if (k !== cacheKey) next[k] = prev[k];
+              const entries = Object.entries(prev).filter(([k]) => k !== cacheKey);
+              // Protect active audio layers from waveform cache eviction (BUG-057)
+              while (entries.length >= MAX_WAVEFORMS) {
+                const evictIdx = entries.findIndex(([k]) => !activeAudioKeys.has(k));
+                if (evictIdx < 0) break;
+                entries.splice(evictIdx, 1);
               }
+              const next: Record<string, number[]> = {};
+              for (const [k, v] of entries) next[k] = v;
               next[cacheKey] = peaks;
               return next;
             });
@@ -1874,7 +1883,7 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                 className="dc-btn dc-btn-xs"
                 disabled={!baseItem}
                 onClick={() => onAddMarker(playhead)}
-                style={{ color: '#F59E0B' }}
+                style={{ color: 'var(--fx-amber)' }}
                 title="在当前播放头打上节拍/爆点标记（快捷键 M，支持磁吸与双击编辑）"
               >
                 <Flag size={11} />
@@ -2095,6 +2104,14 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                     Math.min(100, (displayTime / Math.max(0.1, totalDuration)) * 100)
                   );
                   const mkColor = mk.color || '#F59E0B';
+                  const mkHex = mkColor.replace('#', '').trim();
+                  const mkTextColor = (() => {
+                    if (!/^[0-9a-fA-F]{6}$/.test(mkHex)) return '#090D16';
+                    const r = parseInt(mkHex.slice(0, 2), 16);
+                    const g = parseInt(mkHex.slice(2, 4), 16);
+                    const b = parseInt(mkHex.slice(4, 6), 16);
+                    return (0.299 * r + 0.587 * g + 0.114 * b) / 255 >= 0.55 ? '#090D16' : '#FFFFFF';
+                  })();
                   return (
                     <div
                       key={mk.id}
@@ -2127,7 +2144,7 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
                           height: 13,
                           borderRadius: 3,
                           background: mkColor,
-                          color: '#090D16',
+                          color: mkTextColor,
                           fontSize: 9,
                           fontWeight: 700,
                           lineHeight: '13px',

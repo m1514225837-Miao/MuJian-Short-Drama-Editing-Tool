@@ -644,6 +644,7 @@ export const EffectsSubtitleLeftPanel: React.FC<EffectsSubtitleLeftPanelProps> =
                 <ImeInput
                   className="dc-input"
                   resetKey={cue.id}
+                  maxLength={2000}
                   value={cue.text}
                   placeholder={
                     cue.coverOriginal ? '留空 = 仅擦除原字幕，输入文字 = 替换新字幕' : '输入字幕文字…'
@@ -679,6 +680,7 @@ export const EffectsSubtitleLeftPanel: React.FC<EffectsSubtitleLeftPanelProps> =
                   <ImeInput
                     className="dc-input"
                     resetKey={cue.id}
+                    maxLength={2000}
                     value={cue.translation ?? ''}
                     placeholder="输入第二语言 / 译文字幕…"
                     onClick={(e) => {
@@ -878,6 +880,7 @@ export const EffectsSubtitleInspectorPanel: React.FC<EffectsSubtitleInspectorPan
           <ImeTextarea
             className="dc-input"
             resetKey={selectedCue.id}
+            maxLength={2000}
             rows={2}
             value={selectedCue.text}
             placeholder="留空则仅遮盖擦除原字幕，输入文字即替换显示"
@@ -921,8 +924,8 @@ export const EffectsSubtitleInspectorPanel: React.FC<EffectsSubtitleInspectorPan
                 type="number"
                 className="dc-input mono"
                 step={0.05}
-                min={selectedCue.start + 0.15}
-                max={totalDur}
+                min={Math.min(selectedCue.end, selectedCue.start + 0.15)}
+                max={Math.max(totalDur, selectedCue.end, selectedCue.start + 0.15)}
                 value={endDraft}
                 onChange={(e) => setEndDraft(e.target.value)}
                 onBlur={commitEndDraft}

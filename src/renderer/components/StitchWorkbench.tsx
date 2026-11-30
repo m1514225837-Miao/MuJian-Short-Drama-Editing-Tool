@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowDown,
@@ -93,6 +93,106 @@ import {
 } from './StitchTemplateModals';
 import { TemplateBundleModal } from './TemplateBundleModal';
 
+function contrastTextForHex(hex: string): string {
+  const clean = hex.replace('#', '').trim();
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return '#FFFFFF';
+  const toLinear = (c: number) => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  const r = toLinear(parseInt(clean.slice(0, 2), 16));
+  const g = toLinear(parseInt(clean.slice(2, 4), 16));
+  const b = toLinear(parseInt(clean.slice(4, 6), 16));
+  const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  return lum > 0.179 ? '#071316' : '#FFFFFF';
+}
+
+// Isolated 60 FPS playhead clock & transport track so StitchWorkbench never re-renders on playback frames (BUG-049)
+const StitchPlayheadClock: React.FC<{ totalDuration: number }> = React.memo(({ totalDuration }) => {
+  const playhead = useStudioStore((s) => s.stitchPlayback.playhead);
+  return (
+    <span className="mono" style={{ fontSize: 11, color: 'var(--accent)' }}>
+      {clock(playhead)} / {clock(totalDuration)}
+    </span>
+  );
+});
+
+const StitchTransportTrack: React.FC<{
+  ranges: Array<{ id: string; slotName: string; itemName: string; start: number; end: number; color: string }>;
+  totalDuration: number;
+  hasSegments: boolean;
+  isPlaying: boolean;
+  onTogglePlay: () => void;
+  onSeek: (t: number, idx?: number) => void;
+}> = React.memo(({ ranges, totalDuration, hasSegments, isPlaying, onTogglePlay, onSeek }) => {
+  const playhead = useStudioStore((s) => s.stitchPlayback.playhead);
+  return (
+    <div
+      style={{
+        padding: '8px 10px',
+        borderRadius: 8,
+        background: 'var(--surface)',
+        border: '1px solid var(--border)',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 6
+      }}
+    >
+      <div style={{ display: 'flex', height: 18, borderRadius: 5, overflow: 'hidden', gap: 2, background: 'var(--card)' }}>
+        {ranges.map((r, i) => {
+          const pct =
+            totalDuration > 0
+              ? ((r.end - r.start) / totalDuration) * 100
+              : 100 / Math.max(1, ranges.length);
+          const isHere = playhead >= r.start && playhead < r.end;
+          return (
+            <button
+              key={r.id}
+              title={`${r.slotName} · ${r.itemName} (${(r.end - r.start).toFixed(1)}s)`}
+              onClick={() => onSeek(r.start, i)}
+              style={{
+                width: `${pct}%`,
+                height: '100%',
+                background: r.color,
+                opacity: isHere ? 1 : 0.65,
+                color: contrastTextForHex(r.color),
+                fontSize: 10,
+                fontWeight: 700,
+                padding: '0 4px',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap'
+              }}
+            >
+              {r.slotName}
+            </button>
+          );
+        })}
+      </div>
+
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <button
+          className="dc-btn dc-btn-primary dc-btn-xs"
+          disabled={!hasSegments}
+          onClick={onTogglePlay}
+        >
+          {isPlaying ? <Pause size={12} /> : <Play size={12} fill="currentColor" />}
+        </button>
+        <input
+          type="range"
+          className="dc-slider"
+          style={{ flex: 1, minWidth: 40 }}
+          min={0}
+          max={Math.max(0.1, totalDuration)}
+          step={0.05}
+          value={Math.min(totalDuration, playhead)}
+          onChange={(e) => onSeek(Number(e.target.value))}
+        />
+      </div>
+    </div>
+  );
+});
+
 export const StitchWorkbench: React.FC = () => {
   const snapshot = useStudioStore((s) => s.snapshot);
   const setActiveModule = useStudioStore((s) => s.setActiveModule);
@@ -101,7 +201,14 @@ export const StitchWorkbench: React.FC = () => {
   const setSelectedSlotID = useStudioStore((s) => s.setSelectedStitchSlotID);
   const selectedComboID = useStudioStore((s) => s.selectedStitchComboID);
   const setSelectedComboID = useStudioStore((s) => s.setSelectedStitchComboID);
-  const stitchPlayback = useStudioStore((s) => s.stitchPlayback);
+  // Subscribe only to coarse stitch playback fields so 60 FPS playhead ticks never re-render StitchWorkbench (BUG-049)
+  const stitchIsPlaying = useStudioStore((s) => s.stitchPlayback.isPlaying);
+  const stitchPlayToken = useStudioStore((s) => s.stitchPlayback.playToken);
+  const stitchSeekTime = useMemo(
+    () => useStudioStore.getState().stitchPlayback.playhead,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [stitchPlayToken]
+  );
   const setStitchPlaying = useStudioStore((s) => s.setStitchPlaying);
   const seekStitchPlayhead = useStudioStore((s) => s.seekStitchPlayhead);
   const setStitchPlayheadTick = useStudioStore((s) => s.setStitchPlayheadTick);
@@ -161,6 +268,30 @@ export const StitchWorkbench: React.FC = () => {
     | null
   >(null);
   const [dragOverSlotID, setDragOverSlotID] = useState<string | null>(null);
+
+  // Clear stuck slot drop highlight on drag cancel / window blur / Escape / pointer release (BUG-075)
+  useEffect(() => {
+    if (!dragOverSlotID) return;
+    const clear = () => setDragOverSlotID(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') clear();
+    };
+    const onMove = (e: MouseEvent) => {
+      if (e.buttons === 0) clear();
+    };
+    window.addEventListener('dragend', clear);
+    window.addEventListener('drop', clear);
+    window.addEventListener('blur', clear);
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('mousemove', onMove);
+    return () => {
+      window.removeEventListener('dragend', clear);
+      window.removeEventListener('drop', clear);
+      window.removeEventListener('blur', clear);
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('mousemove', onMove);
+    };
+  }, [dragOverSlotID]);
   const [showTemplateBundleModal, setShowTemplateBundleModal] = useState(false);
   const [sendingToEffectsComboID, setSendingToEffectsComboID] = useState<string | null>(null);
   const [batchExporting, setBatchExporting] = useState(false);
@@ -559,12 +690,32 @@ export const StitchWorkbench: React.FC = () => {
     e.preventDefault();
     e.stopPropagation();
     setDragOverSlotID(null);
+    if (
+      snapshot?.locked ||
+      stitchTrimTarget ||
+      stitchMontagePickerSlotID ||
+      stitchLibraryPickerSlotID ||
+      stitchExportPickerSlotID ||
+      stitchSaveToPoolTarget ||
+      stitchSharedPoolImportOpen ||
+      showTemplateBundleModal ||
+      templateEditorState ||
+      pendingTemplateSwitch
+    ) {
+      return;
+    }
     const droppedFiles = Array.from(e.dataTransfer.files);
     if (droppedFiles.length === 0) return;
     const paths = droppedFiles
       .map((f) => window.dramacut.getPathForDroppedFile(f))
       .filter(Boolean);
-    if (paths.length === 0) return;
+    if (paths.length === 0) {
+      const snap = await window.dramacut
+        .setStatusMessage('未能获取拖入文件的本地路径：请从系统文件管理器直接拖入本地视频文件。')
+        .catch(() => null);
+      if (snap) useStudioStore.getState().setSnapshot(snap);
+      return;
+    }
     setSelectedSlotID(slot.id);
     await runStudioAction(() => window.dramacut.importPathsToStitchSlot(paths, slot.id));
   };
@@ -1135,7 +1286,7 @@ export const StitchWorkbench: React.FC = () => {
                       justifyContent: 'center',
                       flexShrink: 0,
                       background: isReady ? color : 'var(--card)',
-                      color: isReady ? '#FFFFFF' : isSelected ? color : 'var(--text-secondary)',
+                      color: isReady ? contrastTextForHex(color) : isSelected ? color : 'var(--text-secondary)',
                       border:
                         isReady || isSelected
                           ? `1.5px solid ${color}`
@@ -1779,9 +1930,7 @@ export const StitchWorkbench: React.FC = () => {
               {isTightVideoFit ? <Maximize2 size={11} /> : <Minimize2 size={11} />}
               {isTightVideoFit ? '还原比例' : '紧贴视频'}
             </button>
-            <span className="mono" style={{ fontSize: 11, color: 'var(--accent)' }}>
-              {clock(stitchPlayback.playhead)} / {clock(activePlayerData.totalDuration)}
-            </span>
+            <StitchPlayheadClock totalDuration={activePlayerData.totalDuration} />
           </div>
         </div>
 
@@ -1824,9 +1973,9 @@ export const StitchWorkbench: React.FC = () => {
           >
             <SequencePlayer
               segments={activePlayerData.segments}
-              isPlaying={stitchPlayback.isPlaying}
-              seekTime={stitchPlayback.playhead}
-              seekToken={stitchPlayback.playToken}
+              isPlaying={stitchIsPlaying}
+              seekTime={stitchSeekTime}
+              seekToken={stitchPlayToken}
               aspectBlurBackdrop={stitch.aspectFit === '模糊填充'}
               emptyText="请先向左侧槽位导入片段，再点击右侧「生成拼装组合」预览"
               onPlayheadUpdate={(t, idx) => setStitchPlayheadTick(t, idx)}
@@ -1844,70 +1993,14 @@ export const StitchWorkbench: React.FC = () => {
         </div>
 
         {/* Color-Coded Segment Track */}
-        <div
-          style={{
-            padding: '8px 10px',
-            borderRadius: 8,
-            background: 'var(--surface)',
-            border: '1px solid var(--border)',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 6
-          }}
-        >
-          <div style={{ display: 'flex', height: 18, borderRadius: 5, overflow: 'hidden', gap: 2, background: 'var(--card)' }}>
-            {activePlayerData.ranges.map((r, i) => {
-              const pct =
-                activePlayerData.totalDuration > 0
-                  ? ((r.end - r.start) / activePlayerData.totalDuration) * 100
-                  : 100 / Math.max(1, activePlayerData.ranges.length);
-              const isHere =
-                stitchPlayback.playhead >= r.start && stitchPlayback.playhead < r.end;
-              return (
-                <button
-                  key={r.id}
-                  title={`${r.slotName} · ${r.itemName} (${(r.end - r.start).toFixed(1)}s)`}
-                  onClick={() => seekStitchPlayhead(r.start, i)}
-                  style={{
-                    width: `${pct}%`,
-                    height: '100%',
-                    background: r.color,
-                    opacity: isHere ? 1 : 0.65,
-                    color: '#071316',
-                    fontSize: 10,
-                    fontWeight: 700,
-                    padding: '0 4px',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    whiteSpace: 'nowrap'
-                  }}
-                >
-                  {r.slotName}
-                </button>
-              );
-            })}
-          </div>
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <button
-              className="dc-btn dc-btn-primary dc-btn-xs"
-              disabled={activePlayerData.segments.length === 0}
-              onClick={() => setStitchPlaying(!stitchPlayback.isPlaying)}
-            >
-              {stitchPlayback.isPlaying ? <Pause size={12} /> : <Play size={12} fill="currentColor" />}
-            </button>
-            <input
-              type="range"
-              className="dc-slider"
-              style={{ flex: 1, minWidth: 40 }}
-              min={0}
-              max={Math.max(0.1, activePlayerData.totalDuration)}
-              step={0.05}
-              value={Math.min(activePlayerData.totalDuration, stitchPlayback.playhead)}
-              onChange={(e) => seekStitchPlayhead(Number(e.target.value))}
-            />
-          </div>
-        </div>
+        <StitchTransportTrack
+          ranges={activePlayerData.ranges}
+          totalDuration={activePlayerData.totalDuration}
+          hasSegments={activePlayerData.segments.length > 0}
+          isPlaying={stitchIsPlaying}
+          onTogglePlay={() => setStitchPlaying(!stitchIsPlaying)}
+          onSeek={seekStitchPlayhead}
+        />
       </div>
 
       <VerticalSplitHandle
@@ -2334,6 +2427,7 @@ export const StitchWorkbench: React.FC = () => {
                 <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
                   <input
                     className="dc-input"
+                    maxLength={64}
                     style={{ flex: 1, fontSize: 11, padding: '3px 7px' }}
                     placeholder={`批次名（默认：${defaultBatch}）`}
                     value={customBatchName}
@@ -2530,11 +2624,48 @@ const StitchTrimModal: React.FC<{ slotID: string; itemID: string; onClose: () =>
   const [trimEnd, setTrimEnd] = useState(eff.end);
   const [submitting, setSubmitting] = useState(false);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const pendingSeekRef = useRef<number | null>(null);
+
+  const resolvePreviewTarget = useCallback(
+    (localTime: number): { path: string; seek: number } | null => {
+      if (!item || !project) return null;
+      const payload = item.payload;
+      if (payload.kind === 'videoFile') {
+        return { path: payload.path, seek: Math.max(0, localTime) };
+      }
+      // Walk multi-clip montage payload so seeking across clip boundaries switches to the right source clip (BUG-042)
+      let cursor = 0;
+      const clips = payload.clips ?? [];
+      for (let i = 0; i < clips.length; i += 1) {
+        const clip = clips[i];
+        const len = Math.max(0.05, clip.pick.end - clip.pick.start);
+        const isLast = i === clips.length - 1;
+        if (localTime <= cursor + len || isLast) {
+          const offset = Math.max(0, Math.min(len, localTime - cursor));
+          const srcPath =
+            project.sources.find((s) => s.id === clip.source)?.path ??
+            payload.sourceRefs.find((r) => r.id === clip.source)?.path ??
+            payload.sourceRefs[0]?.path;
+          if (!srcPath) return null;
+          return { path: srcPath, seek: clip.pick.start + offset };
+        }
+        cursor += len;
+      }
+      return null;
+    },
+    [item, project]
+  );
+
+  const initialTarget = resolvePreviewTarget(eff.start);
+  const [activePreviewPath, setActivePreviewPath] = useState<string>(initialTarget?.path ?? '');
 
   useEffect(() => {
     setTrimStart(eff.start);
     setTrimEnd(eff.end);
     setSubmitting(false);
+    const tgt = resolvePreviewTarget(eff.start);
+    setActivePreviewPath(tgt?.path ?? '');
+    pendingSeekRef.current = tgt?.seek ?? null;
   }, [slotID, itemID]);
 
   useEffect(() => {
@@ -2548,18 +2679,22 @@ const StitchTrimModal: React.FC<{ slotID: string; itemID: string; onClose: () =>
   if (!item || !project) return null;
 
   const isDraftTrimmed = trimStart > 0.05 || trimEnd < rawDur - 0.05;
-  const payload = item.payload;
-  const videoPath =
-    payload.kind === 'videoFile'
-      ? payload.path
-      : project.sources.find((s) => s.id === payload.clips[0]?.source)?.path ??
-        payload.sourceRefs[0]?.path;
 
-  const safeSeekTrimVideo = (t: number) => {
+  const safeSeekTrimVideo = (localTime: number) => {
+    const target = resolvePreviewTarget(localTime);
+    if (!target || !Number.isFinite(target.seek)) return;
+    pendingSeekRef.current = target.seek;
+    if (target.path !== activePreviewPath) {
+      setActivePreviewPath(target.path);
+      return;
+    }
     const v = videoRef.current;
-    if (!v || !Number.isFinite(t)) return;
+    if (!v) return;
     try {
-      const clamped = Number.isFinite(v.duration) && v.duration > 0 ? Math.max(0, Math.min(v.duration, t)) : Math.max(0, t);
+      const clamped =
+        Number.isFinite(v.duration) && v.duration > 0
+          ? Math.max(0, Math.min(v.duration, target.seek))
+          : Math.max(0, target.seek);
       v.currentTime = clamped;
     } catch {
       // ignore unready media seek errors
@@ -2574,22 +2709,24 @@ const StitchTrimModal: React.FC<{ slotID: string; itemID: string; onClose: () =>
           <button disabled={submitting} onClick={onClose}><X size={16} /></button>
         </div>
 
-        {videoPath && (
+        {activePreviewPath && (
           <div style={{ height: 260, background: '#05070B', borderRadius: 8, overflow: 'hidden' }}>
             <video
               ref={videoRef}
-              src={toMediaURL(videoPath)}
+              src={toMediaURL(activePreviewPath)}
               controls
-              onLoadedMetadata={() => {
-                // Seek to existing trimStart on open (BUG-042)
-                if (trimStart > 0.02) {
-                  safeSeekTrimVideo(
-                    payload.kind === 'montage' && payload.clips[0]
-                      ? payload.clips[0].pick.start + trimStart
-                      : trimStart
-                  );
-                } else if (payload.kind === 'montage' && payload.clips[0]) {
-                  safeSeekTrimVideo(payload.clips[0].pick.start);
+              onLoadedMetadata={(e) => {
+                const targetSeek = pendingSeekRef.current ?? resolvePreviewTarget(trimStart)?.seek ?? 0;
+                if (Number.isFinite(targetSeek)) {
+                  try {
+                    const dur = e.currentTarget.duration;
+                    e.currentTarget.currentTime =
+                      Number.isFinite(dur) && dur > 0
+                        ? Math.max(0, Math.min(dur, targetSeek))
+                        : Math.max(0, targetSeek);
+                  } catch {
+                    // ignore unready media seek errors
+                  }
                 }
               }}
               style={{ width: '100%', height: '100%', objectFit: 'contain' }}
@@ -2612,9 +2749,7 @@ const StitchTrimModal: React.FC<{ slotID: string; itemID: string; onClose: () =>
                 const rawVal = Number(e.target.value);
                 const v = rawVal <= 0.02 ? 0 : rawVal;
                 setTrimStart(v);
-                safeSeekTrimVideo(
-                  payload.kind === 'montage' && payload.clips[0] ? payload.clips[0].pick.start + v : v
-                );
+                safeSeekTrimVideo(v);
               }}
             />
           </label>
@@ -2632,9 +2767,7 @@ const StitchTrimModal: React.FC<{ slotID: string; itemID: string; onClose: () =>
                 const rawVal = Number(e.target.value);
                 const v = rawDur - rawVal <= 0.02 ? rawDur : rawVal;
                 setTrimEnd(v);
-                safeSeekTrimVideo(
-                  payload.kind === 'montage' && payload.clips[0] ? payload.clips[0].pick.start + v : v
-                );
+                safeSeekTrimVideo(v);
               }}
             />
           </label>
@@ -2647,7 +2780,7 @@ const StitchTrimModal: React.FC<{ slotID: string; itemID: string; onClose: () =>
             onClick={() => {
               setTrimStart(0);
               setTrimEnd(rawDur);
-              safeSeekTrimVideo(payload.kind === 'montage' && payload.clips[0] ? payload.clips[0].pick.start : 0);
+              safeSeekTrimVideo(0);
             }}
           >
             还原完整时长
@@ -2712,11 +2845,11 @@ const StitchMontagePickerModal: React.FC<{ slotID: string; onClose: () => void }
   const selected = entries.filter((e) => picked[e.id]);
 
   return (
-    <div className="dc-modal-backdrop" onClick={onClose}>
+    <div className="dc-modal-backdrop" onClick={() => { if (!submitting) onClose(); }}>
       <div className="dc-modal" onClick={(e) => e.stopPropagation()} style={{ width: 460, padding: 16, gap: 12 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <strong style={{ fontSize: 14 }}>从混剪台导入方案（免重复渲染）</strong>
-          <button onClick={onClose}><X size={16} /></button>
+          <button disabled={submitting} onClick={onClose}><X size={16} /></button>
         </div>
         <div style={{ maxHeight: 280, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6 }}>
           {entries.length === 0 ? (
@@ -2809,11 +2942,11 @@ const StitchExportPickerModal: React.FC<{ slotID: string; exports: ExportRecord[
 
   const selected = exports.filter((e) => picked[e.id]);
   return (
-    <div className="dc-modal-backdrop" onClick={onClose}>
+    <div className="dc-modal-backdrop" onClick={() => { if (!submitting) onClose(); }}>
       <div className="dc-modal" onClick={(e) => e.stopPropagation()} style={{ width: 460, padding: 16, gap: 12 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <strong style={{ fontSize: 14 }}>导入本剧已导出成品</strong>
-          <button onClick={onClose}><X size={16} /></button>
+          <button disabled={submitting} onClick={onClose}><X size={16} /></button>
         </div>
         <div style={{ maxHeight: 280, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6 }}>
           {exports.map((ex) => (
@@ -3186,13 +3319,22 @@ const StitchAssetPickerModal: React.FC<{
                         slotID
                       )
                     );
-                    if (!snap || snap.issue) allOk = false;
+                    if (!snap || snap.issue) {
+                      allOk = false;
+                    } else {
+                      // Clear already-imported pool picks so retry never duplicates them (BUG-042)
+                      setPickedPool({});
+                    }
                   }
                   if (selectedFiles.length > 0) {
                     const snap = await runStudioAction(() =>
                       window.dramacut.importMediaFilesToStitchSlot(selectedFiles, slotID)
                     );
-                    if (!snap || snap.issue) allOk = false;
+                    if (!snap || snap.issue) {
+                      allOk = false;
+                    } else {
+                      setPickedLib({});
+                    }
                   }
                   if (allOk) onClose();
                 } finally {

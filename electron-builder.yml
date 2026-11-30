@@ -30,6 +30,11 @@ mac:
   category: public.app-category.video
   icon: resources/icons/icon.icns
   darkModeSupport: true
+  extendInfo:
+    NSDesktopFolderUsageDescription: 幕剪需要访问您的桌面文件夹以导入短剧素材或导出成片。
+    NSDocumentsFolderUsageDescription: 幕剪需要访问您的文稿文件夹以读取项目素材或保存导出成片。
+    NSDownloadsFolderUsageDescription: 幕剪需要访问您的下载文件夹以导入已下载的视频或特效素材。
+    NSRemovableVolumesUsageDescription: 幕剪需要访问外接移动硬盘或 U 盘以读写短剧素材库与成品文件。
   extraResources:
     - from: resources/runtime/darwin-${arch}
       to: runtime
@@ -72,4 +77,8 @@ linux:
         - x64
 nsis:
   oneClick: false
+  perMachine: false
   allowToChangeInstallationDirectory: true
+  deleteAppDataOnUninstall: false
+  createDesktopShortcut: true
+  createStartMenuShortcut: true

@@ -863,10 +863,29 @@ function setupApplicationMenu(): void {
           label: '重新加载界面',
           accelerator: 'CmdOrCtrl+R',
           click: () => {
-            if (mainWindow && !mainWindow.isDestroyed()) {
-              rendererCrashTimestamps.length = 0;
-              loadRendererEntry(mainWindow);
+            if (!mainWindow || mainWindow.isDestroyed()) return;
+            const activeCount = studio?.getActiveBackgroundWorkCount() ?? 0;
+            if (app.isPackaged && activeCount > 0) {
+              void dialog
+                .showMessageBox(mainWindow, {
+                  type: 'warning',
+                  title: '仍有后台任务正在运行',
+                  message: `当前有 ${activeCount} 个任务正在后台执行，重新加载界面会中止正在进行的特效离屏渲染。`,
+                  detail: '确定要现在重新加载界面吗？',
+                  buttons: ['取消', '仍要重新加载'],
+                  defaultId: 0,
+                  cancelId: 0
+                })
+                .then((res) => {
+                  if (res.response === 1 && mainWindow && !mainWindow.isDestroyed()) {
+                    rendererCrashTimestamps.length = 0;
+                    loadRendererEntry(mainWindow);
+                  }
+                });
+              return;
             }
+            rendererCrashTimestamps.length = 0;
+            loadRendererEntry(mainWindow);
           }
         },
         ...(!app.isPackaged
@@ -1938,6 +1957,7 @@ if (!gotSingleInstanceLock) {
     registerMediaProtocol();
     studio = new StudioController({
       enforceStrictPathGrants: true,
+      deferHeavyStartupIO: true,
       layerPNGRenderer: rendererLayerPNGRenderer,
       subtitlePNGRenderer: rendererSubtitlePNGRenderer,
       onStateChanged: (snapshot) => {
@@ -1974,6 +1994,9 @@ if (!gotSingleInstanceLock) {
     registerIPC(studio);
     initTrayAndLifecycle();
     createWindow();
+    setImmediate(() => {
+      void studio?.runDeferredStartupAsync();
+    });
 
     // Sync window background & renderer when OS light/dark theme flips dynamically (DESK-011)
     nativeTheme.on('updated', () => {

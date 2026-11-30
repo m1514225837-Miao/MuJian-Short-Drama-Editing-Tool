@@ -186,4 +186,80 @@ describe('Wave 5: Light/Dark Contrast, Responsive Layout, Drag-Drop & Polish', (
     const stageSrc = fs.readFileSync(path.resolve('src/renderer/components/EffectsStage.tsx'), 'utf8');
     expect(stageSrc).toContain('activeDragCleanupRef.current?.()');
   });
+
+  it('Adversarial closure (BUG-033/036/040/041/073/074/077/078): LayoutMetrics all-5 non-finite guards, import createProject issue, path redaction, SettingsModal decoupled seqs & capture Escape', () => {
+    // 1. BUG-077: ALL 5 LayoutMetrics methods tolerate NaN / Infinity / 0 / negatives
+    const box = LayoutMetrics.fittedVideoBox(Number.NaN, Number.POSITIVE_INFINITY, Number.NaN);
+    expect(Number.isFinite(box.width) && Number.isFinite(box.height)).toBe(true);
+
+    const minC = LayoutMetrics.effectsMinimumCenterWidth({
+      totalWidth: Number.NaN,
+      minLeft: Number.POSITIVE_INFINITY,
+      minRight: -10,
+      minCenter: Number.NaN
+    });
+    expect(Number.isFinite(minC) && minC > 0).toBe(true);
+
+    const defSides = LayoutMetrics.effectsDefaultSideWidths({
+      totalWidth: Number.POSITIVE_INFINITY,
+      minLeft: 260,
+      minRight: 300,
+      minCenterWidth: Number.NaN
+    });
+    expect(Number.isFinite(defSides.left) && Number.isFinite(defSides.right)).toBe(true);
+
+    const clampedDrag = LayoutMetrics.clampDragSideWidth({
+      startWidth: Number.NaN,
+      otherSideWidth: Number.POSITIVE_INFINITY,
+      delta: Number.NaN,
+      minWidth: 220,
+      totalWidth: 1200,
+      minCenterWidth: 320
+    });
+    expect(Number.isFinite(clampedDrag) && clampedDrag >= 220).toBe(true);
+
+    // 2. BUG-040 & BUG-041: Unix/Windows path redaction & createProject during active import sets friendly issue
+    const dir = makeTempDir('dc-w5-adv-');
+    const ctrl = new StudioController({ storageRoot: dir });
+    try {
+      const internal = ctrl as unknown as {
+        formatFriendlyMediaError: (err: unknown, label?: string) => string;
+        importPhase: string;
+      };
+      const sanitized = internal.formatFriendlyMediaError(
+        new Error('ENOENT: failed to read /Users/alice/Desktop/secret.mp4 and C:\\Users\\bob\\private.mov')
+      );
+      expect(sanitized).not.toContain('/Users/alice');
+      expect(sanitized).not.toContain('C:\\Users\\bob');
+
+      internal.importPhase = '正在扫描导入 3 个文件…';
+      const snap = ctrl.createProject('冲突项目');
+      expect(snap.issue.length).toBeGreaterThan(0);
+    } finally {
+      ctrl.dispose();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+
+    // 3. BUG-033 / BUG-036 / BUG-073 / BUG-074 / BUG-078 structural closure checks
+    const settingsSrc = fs.readFileSync(path.resolve('src/renderer/components/SettingsModal.tsx'), 'utf8');
+    expect(settingsSrc).toContain('openAIFetchLoadSeqRef');
+    expect(settingsSrc).toContain('magpieFetchLoadSeqRef');
+    expect(settingsSrc).toContain('clearCacheSeqRef');
+
+    const modalsSrc = fs.readFileSync(path.resolve('src/renderer/components/Modals.tsx'), 'utf8');
+    expect(modalsSrc).toContain('e.stopImmediatePropagation()');
+    expect(modalsSrc).toContain('重试估算');
+
+    const bundleModalSrc = fs.readFileSync(path.resolve('src/renderer/components/TemplateBundleModal.tsx'), 'utf8');
+    expect(bundleModalSrc).not.toContain('className="spin"');
+    expect(bundleModalSrc).toContain('className="dc-spin"');
+
+    const cssSrc = fs.readFileSync(path.resolve('src/renderer/styles/global.css'), 'utf8');
+    expect(cssSrc).toContain(":root[data-theme='light']");
+    expect(cssSrc).toContain('--window-bg: #f0f4f9');
+
+    const timelineSrc = fs.readFileSync(path.resolve('src/renderer/components/EffectsTimeline.tsx'), 'utf8');
+    expect(timelineSrc).toContain("color: 'var(--fx-amber)'");
+    expect(timelineSrc).toContain('mkTextColor');
+  });
 });

@@ -294,10 +294,12 @@ export function hasDangerousBundleOrExecExtension(filePath: string): boolean {
 const SENSITIVE_APP_FILENAMES = new Set([
   'secrets.json',
   'secrets.json.bak',
+  '.keychain-migrated.json',
   'library.json',
   'library.json.bak',
   'preferences.json',
   'preferences.json.bak',
+  'window-state.json',
   '.dramacut-tags.json',
   '.dramacut-fonts.json',
   '.dramacut_effects_initialized',
@@ -309,6 +311,13 @@ export function isSensitiveAppMetadataFile(filePath: string): boolean {
   if (!base) return false;
   if (SENSITIVE_APP_FILENAMES.has(base)) return true;
   if (base.startsWith('.dramacut')) return true;
+  if (
+    base.startsWith('secrets.json.') ||
+    base.startsWith('library.json.') ||
+    base.startsWith('preferences.json.')
+  ) {
+    return true;
+  }
   if (base.endsWith('.tmp') && base.includes('.dramacut')) return true;
   return false;
 }

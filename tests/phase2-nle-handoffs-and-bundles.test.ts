@@ -350,10 +350,11 @@ describe('Phase 2: CapCut/PR NLE Upgrades, Bidirectional Handoffs & Portable Tea
     fs.mkdirSync(fontDir, { recursive: true });
 
     const fxAssetPath = path.join(fxAssetDir, 'paypal_badge.png');
-    const pngBytes = Buffer.concat([
-      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-      crypto.randomBytes(512)
-    ]);
+    // Valid 1x1 transparent PNG (so image magic + IHDR dimension validation passes - BUG-001)
+    const pngBytes = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+      'base64'
+    );
     fs.writeFileSync(fxAssetPath, pngBytes);
 
     const fontPath = path.join(fontDir, 'TeamBold.ttf');

@@ -1283,6 +1283,7 @@ export interface Project {
 }
 
 export interface Library {
+  schemaVersion?: number;
   projects: Project[];
   current: number;
   sharedStitchPool: SharedStitchPresetItem[];

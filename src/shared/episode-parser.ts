@@ -365,11 +365,12 @@ export const LayoutMetrics = {
     minCenter?: number;
     splitterWidth?: number;
   }): number {
-    const minLeft = params.minLeft ?? 300;
-    const minRight = params.minRight ?? 320;
-    const minCenter = params.minCenter ?? 296;
-    const splitterWidth = params.splitterWidth ?? 8;
-    const maxPossibleCenter = Math.max(240, params.totalWidth - minLeft - minRight - splitterWidth * 2);
+    const minLeft = Number.isFinite(params.minLeft) ? Math.max(0, params.minLeft!) : 300;
+    const minRight = Number.isFinite(params.minRight) ? Math.max(0, params.minRight!) : 320;
+    const minCenter = Number.isFinite(params.minCenter) ? Math.max(240, params.minCenter!) : 296;
+    const splitterWidth = Number.isFinite(params.splitterWidth) ? Math.max(0, params.splitterWidth!) : 8;
+    const totalW = Number.isFinite(params.totalWidth) ? Math.max(0, params.totalWidth) : minLeft + minRight + minCenter + splitterWidth * 2;
+    const maxPossibleCenter = Math.max(240, totalW - minLeft - minRight - splitterWidth * 2);
     return Math.min(maxPossibleCenter, Math.max(240, minCenter));
   },
 
@@ -380,20 +381,22 @@ export const LayoutMetrics = {
     minCenterWidth: number;
     splitterWidth?: number;
   }): { left: number; right: number } {
-    const minLeft = params.minLeft ?? 300;
-    const minRight = params.minRight ?? 320;
-    const splitterWidth = params.splitterWidth ?? 8;
+    const minLeft = Number.isFinite(params.minLeft) ? Math.max(0, params.minLeft!) : 300;
+    const minRight = Number.isFinite(params.minRight) ? Math.max(0, params.minRight!) : 320;
+    const splitterWidth = Number.isFinite(params.splitterWidth) ? Math.max(0, params.splitterWidth!) : 8;
+    const minCenter = Number.isFinite(params.minCenterWidth) ? Math.max(240, params.minCenterWidth) : 296;
+    const totalW = Number.isFinite(params.totalWidth) ? Math.max(0, params.totalWidth) : minLeft + minRight + minCenter + splitterWidth * 2;
     const targetCenter = Math.max(
-      params.minCenterWidth,
-      Math.round(Math.max(326, Math.min(440, params.totalWidth * 0.24)))
+      minCenter,
+      Math.round(Math.max(326, Math.min(440, totalW * 0.24)))
     );
     const maxBudget = Math.max(
       minLeft + minRight,
-      Math.floor(params.totalWidth - params.minCenterWidth - splitterWidth * 2)
+      Math.floor(totalW - minCenter - splitterWidth * 2)
     );
     const targetBudget = Math.max(
       minLeft + minRight,
-      Math.floor(params.totalWidth - targetCenter - splitterWidth * 2)
+      Math.floor(totalW - targetCenter - splitterWidth * 2)
     );
     const desiredRight = Math.min(580, Math.max(440, Math.round(targetBudget * 0.44)));
     const desiredLeft = Math.max(480, targetBudget - desiredRight);

@@ -360,5 +360,146 @@ describe('Wave 2 Regression Suite: Render Engine, Dedup & Cross-Platform (BUG-01
       fs.readFileSync(path.resolve(__dirname, '../package.json'), 'utf8')
     );
     expect(pkgJson.devDependencies.resedit).toBeTruthy();
+
+    // BUG-072: package-lock.json root devDependencies is synced with package.json
+    const pkgLock = JSON.parse(
+      fs.readFileSync(path.resolve(__dirname, '../package-lock.json'), 'utf8')
+    );
+    expect(pkgLock.packages?.['']?.devDependencies?.resedit).toBe(pkgJson.devDependencies.resedit);
+
+    // BUG-071: electron-builder.yml disables auto identity & after-pack-common avoids broken --deep --identifier
+    expect(builderYml).toContain('identity: null');
+    const afterPackSrc = fs.readFileSync(
+      path.resolve(__dirname, '../scripts/after-pack-common.cjs'),
+      'utf8'
+    );
+    expect(afterPackSrc).not.toContain("'--deep'");
+    expect(afterPackSrc).not.toContain("'--identifier'");
+    const afterPackMod = require(path.resolve(__dirname, '../scripts/after-pack-common.cjs'));
+    expect(typeof afterPackMod).toBe('function');
   });
+
+  it('Adversarial closure (BUG-016/020/021): real FFmpeg dynamic scale+opacity normal/screen export, dual 0.05s stitch render, and importStitchComboToEffects offline cleanup', async () => {
+    // 1. BUG-021 REAL FFmpeg regression: dynamic scale (0.3 -> 3.5x) + dynamic opacity (1.0 -> 0.2) in BOTH normal & screen blend modes must NOT SIGSEGV
+    const item: EffectsVideoItem = {
+      id: 'V-DYN',
+      path: clip44k,
+      name: 'base',
+      duration: 2.0,
+      width: 360,
+      height: 640,
+      audioTrack: 0,
+      sourceBadge: '本地',
+      selectedForBatch: true,
+      customEvents: null,
+      subtitleCues: []
+    };
+    const makeDynLayer = (blendMode: '透明通道直叠' | '黑底去黑（滤色）'): EffectsLayer => ({
+      id: `L-DYN-${blendMode === '黑底去黑（滤色）' ? 'screen' : 'normal'}`,
+      name: `dyn_${blendMode === '黑底去黑（滤色）' ? 'screen' : 'normal'}`,
+      kind: 'media',
+      visible: true,
+      locked: false,
+      zIndex: 1,
+      scope: 'template',
+      slotBinding: '',
+      anchor: 'center',
+      x: 50,
+      y: 50,
+      width: 28,
+      height: 28,
+      scale: 0.3,
+      opacity: 1,
+      blendMode,
+      timingMode: 'fromStart',
+      startOffset: 0,
+      duration: 1.4,
+      playbackMode: '单次播放（播完消失）',
+      mediaPath: clip44k,
+      mediaKind: 'video',
+      mediaDuration: 2.0,
+      keyframes: [
+        { id: 'k1', time: 0, x: 50, y: 50, width: 28, height: 28, scale: 0.3, opacity: 1.0 },
+        { id: 'k2', time: 1.2, x: 50, y: 50, width: 28, height: 28, scale: 3.5, opacity: 0.2 }
+      ]
+    });
+
+    for (const [tag, mode] of [
+      ['normal', '透明通道直叠'],
+      ['screen', '黑底去黑（滤色）']
+    ] as const) {
+      const outDyn = path.join(tmpRoot, `b21-real-dyn-${tag}.mp4`);
+      await exportEffectsV2MultiLayer({
+        videoItem: item,
+        layers: [makeDynLayer(mode)],
+        originalVolume: 1,
+        smartDucking: false,
+        duckingFloorRatio: 0.68,
+        resolution: '720×1280 标准竖屏',
+        aspectFit: '居中黑边',
+        destination: outDyn
+      });
+      expect(fs.existsSync(outDyn)).toBe(true);
+      const probed = await inspectVideo(outDyn);
+      expect(probed.width).toBe(720);
+      expect(probed.height).toBe(1280);
+      expect(probed.duration).toBeGreaterThan(1.5);
+    }
+
+    // 2. BUG-020 REAL FFmpeg render of dual 0.05s cross-seam slices
+    const crossOut = path.join(tmpRoot, 'b20-dual-005s.mp4');
+    await renderStitchBatch({
+      tasks: [
+        {
+          destination: crossOut,
+          slices: [
+            { path: clip3s, start: 2.95, duration: 0.05, width: 360, height: 640, muted: false, audioTrack: 0 },
+            { path: clip3s, start: 0.0, duration: 0.05, width: 360, height: 640, muted: false, audioTrack: 0 }
+          ]
+        }
+      ],
+      resolution: '720×1280 标准竖屏',
+      aspectFit: '居中黑边',
+      normalizeAudio: false
+    });
+    expect(fs.existsSync(crossOut)).toBe(true);
+    const crossProbe = await inspectVideo(crossOut);
+    expect(crossProbe.duration).toBeGreaterThan(0.05);
+
+    // 3. BUG-016: offline combo failure cleans up stitchToEffectsInFlight map (zero permanent lock leak)
+    const b16ErrStorage = path.join(tmpRoot, 'b16-err-storage');
+    const ctrl = new StudioController({ storageRoot: b16ErrStorage });
+    try {
+      const slot0 = ctrl.project.stitch.slots[0];
+      for (let i = ctrl.project.stitch.slots.length - 1; i >= 1; i--) {
+        ctrl.removeStitchSlot(ctrl.project.stitch.slots[i].id);
+      }
+      slot0.items.push({
+        id: 'OFFLINE-ITEM',
+        name: 'missing.mp4',
+        sourceBadge: '本地',
+        payload: {
+          kind: 'videoFile',
+          path: path.join(tmpRoot, 'does-not-exist-offline.mp4'),
+          rawDuration: 2,
+          width: 360,
+          height: 640,
+          audioTrack: 0
+        },
+        trimStart: 0,
+        trimEnd: 2,
+        muted: false,
+        enabled: true
+      });
+      ctrl.regenerateStitchCombinations();
+      const comboId = ctrl.project.stitch.combinations[0].id;
+      await expect(ctrl.importStitchComboToEffects(comboId)).rejects.toThrow(/离线/);
+      const inFlight = (
+        ctrl as unknown as { stitchToEffectsInFlight: Map<string, Promise<unknown>> }
+      ).stitchToEffectsInFlight;
+      expect(inFlight.size).toBe(0);
+    } finally {
+      ctrl.dispose();
+    }
+  }, 60_000);
 });

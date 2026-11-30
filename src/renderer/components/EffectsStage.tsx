@@ -342,21 +342,24 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
 
   useEffect(() => {
     const MAX_STAGE_PROXY_MAP = 60;
-    const putProxy = (prev: Record<string, string>, pathKey: string, url: string): Record<string, string> => {
-      if (prev[pathKey] === url) return prev;
-      const keys = Object.keys(prev);
-      const next: Record<string, string> = {};
-      const startIdx = keys.length >= MAX_STAGE_PROXY_MAP ? keys.length - MAX_STAGE_PROXY_MAP + 1 : 0;
-      for (let i = startIdx; i < keys.length; i += 1) {
-        const k = keys[i];
-        if (k !== pathKey) next[k] = prev[k];
-      }
-      next[pathKey] = url;
-      return next;
-    };
     const videoLayers = visualLayersSorted.filter(
       (l) => l.visible && l.kind === 'media' && l.mediaKind === 'video' && l.mediaPath
     );
+    const activeVideoPaths = new Set(videoLayers.map((l) => l.mediaPath!));
+    const putProxy = (prev: Record<string, string>, pathKey: string, url: string): Record<string, string> => {
+      if (prev[pathKey] === url) return prev;
+      const entries = Object.entries(prev).filter(([k]) => k !== pathKey);
+      // Never evict paths referenced by currently active layers (BUG-057)
+      while (entries.length >= MAX_STAGE_PROXY_MAP) {
+        const evictIdx = entries.findIndex(([k]) => !activeVideoPaths.has(k));
+        if (evictIdx < 0) break;
+        entries.splice(evictIdx, 1);
+      }
+      const next: Record<string, string> = {};
+      for (const [k, v] of entries) next[k] = v;
+      next[pathKey] = url;
+      return next;
+    };
     const deduped = new Map<string, boolean>();
     for (const l of videoLayers) {
       const p = l.mediaPath!;
@@ -427,18 +430,26 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
     }
   }, [imageLayerSignature, proxyResetTick]);
 
+  const releaseStageAudio = useCallback((audio: HTMLAudioElement) => {
+    try {
+      audio.onended = null;
+      audio.onerror = null;
+      audio.pause();
+      audio.removeAttribute('src');
+      audio.load();
+    } catch {
+      // ignore media release errors
+    }
+  }, []);
+
   const stopAllActiveAudio = useCallback(() => {
     audioSessionTokenRef.current += 1;
     for (const { audio } of activeAudioMapRef.current.values()) {
-      try {
-        audio.pause();
-      } catch {
-        // ignore
-      }
+      releaseStageAudio(audio);
     }
     activeAudioMapRef.current.clear();
     audioTriggersPlayedRef.current.clear();
-  }, []);
+  }, [releaseStageAudio]);
 
   useEffect(() => {
     if (!isPlaying) {
@@ -606,11 +617,7 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
         }
         const prevEntry = activeAudioMapRef.current.get(layer.id);
         if (prevEntry) {
-          try {
-            prevEntry.audio.pause();
-          } catch {
-            // ignore
-          }
+          releaseStageAudio(prevEntry.audio);
         }
         const targetOffset = Math.max(0, startOffsetSec * rate);
         if (targetOffset > 0.04) {
@@ -618,7 +625,7 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
             try {
               const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : null;
               if (dur != null && targetOffset >= dur - 0.04) {
-                audio.pause();
+                releaseStageAudio(audio);
                 if (activeAudioMapRef.current.get(layer.id)?.audio === audio) {
                   activeAudioMapRef.current.delete(layer.id);
                 }
@@ -637,6 +644,13 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
         }
         activeAudioMapRef.current.set(layer.id, { audio, end: endTime });
         audio.onended = () => {
+          releaseStageAudio(audio);
+          if (activeAudioMapRef.current.get(layer.id)?.audio === audio) {
+            activeAudioMapRef.current.delete(layer.id);
+          }
+        };
+        audio.onerror = () => {
+          releaseStageAudio(audio);
           if (activeAudioMapRef.current.get(layer.id)?.audio === audio) {
             activeAudioMapRef.current.delete(layer.id);
           }
@@ -646,7 +660,7 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
         // ignore audio preview error
       }
     },
-    []
+    [releaseStageAudio]
   );
 
   const subtitleConfig = useMemo(
@@ -809,11 +823,7 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
       // Stop any SFX whose layer was removed, hidden, or playhead moved past its range
       for (const [id, entry] of Array.from(activeAudioMapRef.current.entries())) {
         if (!st.isPlaying || !activeAudioIDs.has(id) || currentT > entry.end + 0.05) {
-          try {
-            entry.audio.pause();
-          } catch {
-            // ignore
-          }
+          releaseStageAudio(entry.audio);
           activeAudioMapRef.current.delete(id);
           audioTriggersPlayedRef.current.delete(id);
         }

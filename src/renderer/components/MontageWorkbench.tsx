@@ -76,6 +76,45 @@ import { SequencePlayer, type SequenceSegment } from './SequencePlayer';
 import { subscribeRendererMediaCacheCleared } from './MediaCover';
 import { clipThumbCache, clipThumbKey } from '../utils/clipThumbCache';
 
+function contrastTextForHex(hex: string): string {
+  const clean = hex.replace('#', '').trim();
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return '#FFFFFF';
+  const toLinear = (c: number) => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  const r = toLinear(parseInt(clean.slice(0, 2), 16));
+  const g = toLinear(parseInt(clean.slice(2, 4), 16));
+  const b = toLinear(parseInt(clean.slice(4, 6), 16));
+  const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  return lum > 0.179 ? '#090D16' : '#FFFFFF';
+}
+
+// Isolated 60 FPS playhead readout + scrubber so MontageWorkbench never re-renders on playback frames (BUG-049)
+const MontagePlayheadScrubber: React.FC<{
+  totalPlayerDuration: number;
+  onSeek: (t: number) => void;
+}> = React.memo(({ totalPlayerDuration, onSeek }) => {
+  const playhead = useStudioStore((s) => s.montagePlayback.playhead);
+  return (
+    <>
+      <span className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)', minWidth: 88, flexShrink: 0 }}>
+        {clock(playhead)} / {clock(totalPlayerDuration)}
+      </span>
+      <input
+        type="range"
+        className="dc-slider"
+        style={{ flex: 1, minWidth: 40 }}
+        min={0}
+        max={Math.max(0.1, totalPlayerDuration)}
+        step={0.05}
+        value={Math.min(totalPlayerDuration, playhead)}
+        onChange={(e) => onSeek(Number(e.target.value))}
+      />
+    </>
+  );
+});
+
 function isSourceAnalyzed(src: Source): boolean {
   return (
     src.segments.length > 0 ||
@@ -98,7 +137,14 @@ export const MontageWorkbench: React.FC = () => {
   const activeTimelineClipID = useStudioStore((s) => s.activeTimelineClipID);
   const setActiveTimelineClipID = useStudioStore((s) => s.setActiveTimelineClipID);
 
-  const montagePlayback = useStudioStore((s) => s.montagePlayback);
+  // Subscribe only to coarse playback fields so 60 FPS playhead ticks never re-render MontageWorkbench (BUG-049)
+  const montageMode = useStudioStore((s) => s.montagePlayback.mode);
+  const montageSourceID = useStudioStore((s) => s.montagePlayback.sourceID);
+  const montageFrom = useStudioStore((s) => s.montagePlayback.from);
+  const montageTo = useStudioStore((s) => s.montagePlayback.to);
+  const montageClipIndex = useStudioStore((s) => s.montagePlayback.clipIndex);
+  const montageIsPlaying = useStudioStore((s) => s.montagePlayback.isPlaying);
+  const montagePlayToken = useStudioStore((s) => s.montagePlayback.playToken);
   const playSourceRange = useStudioStore((s) => s.playSourceRange);
   const playTimelineFromIndex = useStudioStore((s) => s.playTimelineFromIndex);
   const setMontagePlaying = useStudioStore((s) => s.setMontagePlaying);
@@ -176,16 +222,16 @@ export const MontageWorkbench: React.FC = () => {
 
   const activeVideoSource = useMemo(() => {
     if (!project) return null;
-    if (montagePlayback.mode === 'timeline' && project.clips.length > 0) {
-      const clip = project.clips[montagePlayback.clipIndex] ?? project.clips[0];
+    if (montageMode === 'timeline' && project.clips.length > 0) {
+      const clip = project.clips[montageClipIndex] ?? project.clips[0];
       const match = clip ? project.sources.find((s) => s.id === clip.source) : null;
       if (match) return match;
-    } else if (montagePlayback.mode === 'pick' && montagePlayback.sourceID) {
-      const match = project.sources.find((s) => s.id === montagePlayback.sourceID);
+    } else if (montageMode === 'pick' && montageSourceID) {
+      const match = project.sources.find((s) => s.id === montageSourceID);
       if (match) return match;
     }
     return focusSource;
-  }, [project, montagePlayback.mode, montagePlayback.clipIndex, montagePlayback.sourceID, focusSource]);
+  }, [project, montageMode, montageClipIndex, montageSourceID, focusSource]);
 
   const [liveVideoSize, setLiveVideoSize] = useState<{ sourceID: string | null; w: number; h: number } | null>(null);
   const [stitchPushMenu, setStitchPushMenu] = useState<{
@@ -194,6 +240,11 @@ export const MontageWorkbench: React.FC = () => {
     title: string;
     clips: Clip[];
   } | null>(null);
+
+  // Dismiss stale stitch-push popover when switching projects (BUG-044)
+  useEffect(() => {
+    setStitchPushMenu(null);
+  }, [project?.id]);
 
   useEffect(() => {
     if (!stitchPushMenu) return;
@@ -390,11 +441,12 @@ export const MontageWorkbench: React.FC = () => {
 
   // Drive SequencePlayer seek whenever store playback triggers a new playToken
   useEffect(() => {
-    if (montagePlayback.playToken === 0) return;
-    const nextSeek = montagePlayback.mode === 'pick' ? 0 : Math.max(0, montagePlayback.playhead);
+    if (montagePlayToken === 0) return;
+    const pb = useStudioStore.getState().montagePlayback;
+    const nextSeek = pb.mode === 'pick' ? 0 : Math.max(0, pb.playhead);
     setSeekTarget(nextSeek);
     setSeekToken((n) => n + 1);
-  }, [montagePlayback.playToken]);
+  }, [montagePlayToken]);
 
   // Dismiss version history popover on outside click or Escape
   useEffect(() => {
@@ -589,7 +641,7 @@ export const MontageWorkbench: React.FC = () => {
     if (!project) return [];
     const byID = new Map(project.sources.map((s) => [s.id, s]));
 
-    if (montagePlayback.mode === 'timeline' && project.clips.length > 0) {
+    if (montageMode === 'timeline' && project.clips.length > 0) {
       return project.clips
         .map((c): SequenceSegment | null => {
           const src = byID.get(c.source);
@@ -605,15 +657,15 @@ export const MontageWorkbench: React.FC = () => {
         .filter((x): x is SequenceSegment => x !== null);
     }
 
-    if (montagePlayback.mode === 'pick' && montagePlayback.sourceID) {
-      const src = byID.get(montagePlayback.sourceID);
+    if (montageMode === 'pick' && montageSourceID) {
+      const src = byID.get(montageSourceID);
       if (src) {
         return [
           {
             id: `pick-${src.id}`,
             path: src.path,
-            start: montagePlayback.from,
-            end: montagePlayback.to,
+            start: montageFrom,
+            end: montageTo,
             muted: false
           }
         ];
@@ -632,7 +684,7 @@ export const MontageWorkbench: React.FC = () => {
       ];
     }
     return [];
-  }, [project, montagePlayback.mode, montagePlayback.sourceID, montagePlayback.from, montagePlayback.to, focusSource]);
+  }, [project, montageMode, montageSourceID, montageFrom, montageTo, focusSource]);
 
   const totalPlayerDuration = useMemo(
     () => playerSegments.reduce((sum, s) => sum + Math.max(0.1, s.end - s.start), 0),
@@ -700,11 +752,44 @@ export const MontageWorkbench: React.FC = () => {
     return out;
   }, [project, checkedDialogues]);
 
+  const highlightsVirtual = useVirtualList({
+    itemCount: displayedHighlights.length,
+    estimateItemHeight: 98,
+    overscan: 6
+  });
+
   const dialogueVirtual = useVirtualList({
     itemCount: filteredDialogues.length,
     estimateItemHeight: 62,
     overscan: 8
   });
+
+  const translationLangMeta = useMemo(() => {
+    const presetCodes = new Set<string>(TranslationTarget.presets.map((p) => p.code));
+    const cachedExtraCodes = new Set<string>();
+    if (project) {
+      for (const s of project.sources) {
+        for (const seg of s.segments) {
+          for (const code of Object.keys(seg.translations ?? {})) {
+            const norm = TranslationTarget.normalizedCode(code);
+            if (norm && norm !== '__custom__' && !presetCodes.has(norm)) {
+              cachedExtraCodes.add(norm);
+            }
+          }
+        }
+      }
+    }
+    const curTarget =
+      project?.translationTarget && project.translationTarget !== '__custom__'
+        ? project.translationTarget
+        : 'zh';
+    if (!presetCodes.has(curTarget)) cachedExtraCodes.add(curTarget);
+    return {
+      cachedExtraCodes: Array.from(cachedExtraCodes),
+      curTarget,
+      isPresetTarget: presetCodes.has(curTarget)
+    };
+  }, [project?.sources, project?.translationTarget]);
 
   if (!project || !snapshot) return null;
 
@@ -1189,13 +1274,22 @@ export const MontageWorkbench: React.FC = () => {
           </div>
 
           {lowerTab === 'highlights' ? (
-            <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <div
+              ref={highlightsVirtual.containerRef}
+              style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 8, display: 'flex', flexDirection: 'column', gap: 6 }}
+            >
               {displayedHighlights.length === 0 ? (
                 <div style={{ padding: 20, textAlign: 'center', color: 'var(--text-tertiary)', fontSize: 12 }}>
                   暂无 AI 高光候选，请点击右上角「开始分析」或使用监视器标记 `[ / ]` 手动剪辑
                 </div>
               ) : (
-                displayedHighlights.map(({ source, clip, index }) => {
+                <>
+                  {highlightsVirtual.topSpacerPx > 0 && (
+                    <div style={{ height: highlightsVirtual.topSpacerPx, flexShrink: 0 }} />
+                  )}
+                  {displayedHighlights
+                    .slice(highlightsVirtual.startIndex, highlightsVirtual.endIndex)
+                    .map(({ source, clip, index }) => {
                   const color = roleColor(clip.pick.role, palette);
                   return (
                     <div
@@ -1216,7 +1310,7 @@ export const MontageWorkbench: React.FC = () => {
                         <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
                           <span
                             className="dc-badge"
-                            style={{ background: color, color: '#fff', fontSize: 10 }}
+                            style={{ background: color, color: contrastTextForHex(color), fontSize: 10 }}
                           >
                             {NARRATIVE_ROLE_LABELS[clip.pick.role]}
                           </span>
@@ -1269,7 +1363,11 @@ export const MontageWorkbench: React.FC = () => {
                       </div>
                     </div>
                   );
-                })
+                })}
+                  {highlightsVirtual.bottomSpacerPx > 0 && (
+                    <div style={{ height: highlightsVirtual.bottomSpacerPx, flexShrink: 0 }} />
+                  )}
+                </>
               )}
             </div>
           ) : (
@@ -1306,24 +1404,7 @@ export const MontageWorkbench: React.FC = () => {
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 4, flexWrap: 'wrap' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
                     {(() => {
-                      const presetCodes = new Set<string>(TranslationTarget.presets.map((p) => p.code));
-                      const cachedExtraCodes = new Set<string>();
-                      for (const s of project.sources) {
-                        for (const seg of s.segments) {
-                          for (const code of Object.keys(seg.translations ?? {})) {
-                            const norm = TranslationTarget.normalizedCode(code);
-                            if (norm && norm !== '__custom__' && !presetCodes.has(norm)) {
-                              cachedExtraCodes.add(norm);
-                            }
-                          }
-                        }
-                      }
-                      const curTarget =
-                        project.translationTarget && project.translationTarget !== '__custom__'
-                          ? project.translationTarget
-                          : 'zh';
-                      if (!presetCodes.has(curTarget)) cachedExtraCodes.add(curTarget);
-                      const isPresetTarget = presetCodes.has(curTarget);
+                      const { cachedExtraCodes, curTarget, isPresetTarget } = translationLangMeta;
                       return (
                         <select
                           className="dc-select"
@@ -1593,9 +1674,9 @@ export const MontageWorkbench: React.FC = () => {
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', rowGap: 4, columnGap: 6 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: '1 1 130px' }}>
             <span className="dc-badge" style={{ background: 'var(--card)', color: 'var(--accent)', flexShrink: 0 }}>
-              {montagePlayback.mode === 'timeline'
-                ? `时间线连播 (${montagePlayback.clipIndex + 1}/${Math.max(1, project.clips.length)})`
-                : montagePlayback.mode === 'pick'
+              {montageMode === 'timeline'
+                ? `时间线连播 (${montageClipIndex + 1}/${Math.max(1, project.clips.length)})`
+                : montageMode === 'pick'
                   ? '高光单段试看'
                   : '原片监视'}
             </span>
@@ -1630,12 +1711,13 @@ export const MontageWorkbench: React.FC = () => {
               disabled={!focusSource}
               onClick={() => {
                 if (!focusSource) return;
+                const pb = useStudioStore.getState().montagePlayback;
                 const currentSrcTime =
-                  montagePlayback.mode === 'pick'
-                    ? montagePlayback.from + montagePlayback.playhead
-                    : montagePlayback.mode === 'timeline'
+                  pb.mode === 'pick'
+                    ? pb.from + pb.playhead
+                    : pb.mode === 'timeline'
                       ? 0
-                      : montagePlayback.playhead;
+                      : pb.playhead;
                 const a = Math.max(0, currentSrcTime - 2);
                 const b = Math.min(focusSource.duration, a + 6);
                 setTrimTarget({
@@ -1693,7 +1775,7 @@ export const MontageWorkbench: React.FC = () => {
           >
             <SequencePlayer
               segments={playerSegments}
-              isPlaying={montagePlayback.isPlaying}
+              isPlaying={montageIsPlaying}
               seekTime={seekTarget}
               seekToken={seekToken}
               emptyText="导入剧情素材后，可在此实时播放原片或 0 秒无缝连播时间线"
@@ -1707,11 +1789,33 @@ export const MontageWorkbench: React.FC = () => {
                 );
               }}
               onRequestFallbackProxy={async () => {
-                if (montagePlayback.mode === 'timeline' && project.clips.length > 0) {
+                if (montageMode === 'timeline' && project.clips.length > 0) {
                   return window.dramacut.renderCompatibleTimelinePreview(
                     project.clips,
                     snapshot.displaySettings.exportResolution
                   );
+                }
+                if (montageMode === 'pick' && activeVideoSource) {
+                  const pickClip: Clip = {
+                    id: 'preview-pick',
+                    source: activeVideoSource.id,
+                    audio: activeVideoSource.audio ?? null,
+                    pick: {
+                      start: montageFrom,
+                      end: Math.max(montageFrom + 0.1, montageTo),
+                      kind: '试看',
+                      reason: '',
+                      score: 0,
+                      role: 'climax'
+                    }
+                  };
+                  return window.dramacut.renderCompatibleTimelinePreview(
+                    [pickClip],
+                    snapshot.displaySettings.exportResolution
+                  );
+                }
+                if (activeVideoSource?.path) {
+                  return window.dramacut.resolvePlayableOverlayProxy(activeVideoSource.path, false);
                 }
                 return null;
               }}
@@ -1735,25 +1839,14 @@ export const MontageWorkbench: React.FC = () => {
             <button
               className="dc-btn dc-btn-primary dc-btn-xs"
               disabled={playerSegments.length === 0}
-              onClick={() => setMontagePlaying(!montagePlayback.isPlaying)}
+              onClick={() => setMontagePlaying(!montageIsPlaying)}
             >
-              {montagePlayback.isPlaying ? <Pause size={12} /> : <Play size={12} fill="currentColor" />}
+              {montageIsPlaying ? <Pause size={12} /> : <Play size={12} fill="currentColor" />}
             </button>
 
-            <span className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)', minWidth: 88, flexShrink: 0 }}>
-              {clock(montagePlayback.playhead)} / {clock(totalPlayerDuration)}
-            </span>
-
-            <input
-              type="range"
-              className="dc-slider"
-              style={{ flex: 1, minWidth: 40 }}
-              min={0}
-              max={Math.max(0.1, totalPlayerDuration)}
-              step={0.05}
-              value={Math.min(totalPlayerDuration, montagePlayback.playhead)}
-              onChange={(e) => {
-                const t = Number(e.target.value);
+            <MontagePlayheadScrubber
+              totalPlayerDuration={totalPlayerDuration}
+              onSeek={(t) => {
                 setSeekTarget(t);
                 setSeekToken((n) => n + 1);
                 setMontagePlayhead(t);
@@ -2817,6 +2910,7 @@ const BatchExportModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
 
           <input
             className="dc-input"
+            maxLength={64}
             style={{ fontSize: 11.5 }}
             placeholder={`批次文件夹名（默认：${defaultBatchName}）`}
             value={customBatchName}
@@ -2929,7 +3023,7 @@ const EditEpisodeModal: React.FC<{ sourceID: string; onClose: () => void }> = ({
           </select>
         </label>
 
-        {(source.through > 0 || source.visualThrough > 0) && (
+        {(source.through > 0 || source.visualThrough > 0 || (source.highlights?.length ?? 0) > 0 || source.segments.length > 0) && (
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, color: 'var(--warning)' }}>
             <AlertTriangle size={13} />
             若修改音轨或语言并清空旧转录，需重新执行分析
@@ -2952,7 +3046,7 @@ const EditEpisodeModal: React.FC<{ sourceID: string; onClose: () => void }> = ({
               const changedAudioOrLang = changedAudio || changedLang;
               if (
                 changedAudioOrLang &&
-                (source.through > 0 || source.visualThrough > 0)
+                (source.through > 0 || source.visualThrough > 0 || (source.highlights?.length ?? 0) > 0 || source.segments.length > 0)
               ) {
                 const ok = await requestConfirm({
                   title: '确认修改音轨或识别语言',

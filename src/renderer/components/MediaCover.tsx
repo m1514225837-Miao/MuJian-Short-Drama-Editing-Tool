@@ -73,11 +73,32 @@ function observeCoverVisibility(el: Element, onVisible: () => void): () => void 
 }
 
 function setProxyCacheEntry(key: string, proxyPath: string): void {
-  if (playableProxyCache.size >= MAX_PROXY_CACHE && !playableProxyCache.has(key)) {
+  if (playableProxyCache.has(key)) {
+    playableProxyCache.delete(key);
+  } else if (playableProxyCache.size >= MAX_PROXY_CACHE) {
     const oldest = playableProxyCache.keys().next().value;
     if (oldest !== undefined) playableProxyCache.delete(oldest);
   }
   playableProxyCache.set(key, proxyPath);
+}
+
+function touchThumbCache(key: string): MediaAssetThumbMeta | undefined {
+  const existing = thumbCache.get(key);
+  if (existing !== undefined) {
+    // True LRU recency refresh on cache hit (BUG-057)
+    thumbCache.delete(key);
+    thumbCache.set(key, existing);
+  }
+  return existing;
+}
+
+function touchProxyCache(key: string): string | undefined {
+  const existing = playableProxyCache.get(key);
+  if (existing !== undefined) {
+    playableProxyCache.delete(key);
+    playableProxyCache.set(key, existing);
+  }
+  return existing;
 }
 
 export function subscribeRendererMediaCacheCleared(listener: () => void): () => void {
@@ -110,7 +131,7 @@ export function mediaThumbCacheKey(
 export function getCachedMediaThumbMeta(
   file: Pick<LocalMediaFile, 'path' | 'fileSizeBytes' | 'modifiedAt'>
 ): MediaAssetThumbMeta | undefined {
-  return thumbCache.get(mediaThumbCacheKey(file));
+  return touchThumbCache(mediaThumbCacheKey(file));
 }
 
 export function subscribeMediaThumbCache(listener: () => void): () => void {
@@ -136,7 +157,7 @@ export async function loadMediaThumbMeta(
   file: Pick<LocalMediaFile, 'path' | 'fileSizeBytes' | 'modifiedAt'>
 ): Promise<MediaAssetThumbMeta | null> {
   const key = mediaThumbCacheKey(file);
-  const existing = thumbCache.get(key);
+  const existing = touchThumbCache(key);
   if (existing) return existing;
   if (thumbFailedKeys.has(key)) return null;
 
@@ -216,7 +237,7 @@ export function useMediaThumbMeta(
   useEffect(() => subscribeRendererMediaCacheCleared(() => setResetTick((n) => n + 1)), []);
 
   useEffect(() => {
-    const hit = thumbCache.get(key) ?? null;
+    const hit = touchThumbCache(key) ?? null;
     setMeta(hit);
     setFailed(thumbFailedKeys.has(key));
     if (!enabled || hit || thumbFailedKeys.has(key)) return;
@@ -273,28 +294,50 @@ function notifyAudioListeners(): void {
   for (const fn of audioStateListeners) fn();
 }
 
+function releaseAudioElement(audio: HTMLAudioElement | null): void {
+  if (!audio) return;
+  try {
+    audio.onended = null;
+    audio.onerror = null;
+    audio.pause();
+    audio.removeAttribute('src');
+    audio.load();
+  } catch {
+    // ignore media release errors
+  }
+}
+
 function toggleInlineAudioAudition(filePath: string): void {
   if (sharedAuditionAudio && sharedAuditionPath === filePath && !sharedAuditionAudio.paused) {
-    sharedAuditionAudio.pause();
-    sharedAuditionAudio.currentTime = 0;
+    releaseAudioElement(sharedAuditionAudio);
+    sharedAuditionAudio = null;
     sharedAuditionPath = '';
     notifyAudioListeners();
     return;
   }
   if (sharedAuditionAudio) {
-    sharedAuditionAudio.pause();
+    releaseAudioElement(sharedAuditionAudio);
+    sharedAuditionAudio = null;
   }
   const audio = new Audio(toMediaURL(filePath));
   audio.volume = 0.85;
   sharedAuditionAudio = audio;
   sharedAuditionPath = filePath;
   audio.onended = () => {
+    if (sharedAuditionAudio === audio) {
+      releaseAudioElement(audio);
+      sharedAuditionAudio = null;
+    }
     if (sharedAuditionPath === filePath) {
       sharedAuditionPath = '';
       notifyAudioListeners();
     }
   };
   audio.onerror = () => {
+    if (sharedAuditionAudio === audio) {
+      releaseAudioElement(audio);
+      sharedAuditionAudio = null;
+    }
     if (sharedAuditionPath === filePath) {
       sharedAuditionPath = '';
       notifyAudioListeners();
@@ -302,6 +345,10 @@ function toggleInlineAudioAudition(filePath: string): void {
   };
   notifyAudioListeners();
   void audio.play().catch(() => {
+    if (sharedAuditionAudio === audio) {
+      releaseAudioElement(audio);
+      sharedAuditionAudio = null;
+    }
     if (sharedAuditionPath === filePath) {
       sharedAuditionPath = '';
       notifyAudioListeners();
@@ -435,7 +482,7 @@ export const MediaCover: React.FC<MediaCoverProps> = ({
 
       if (needsAlphaProxy) {
         const proxyKey = mediaThumbCacheKey(file);
-        const cachedProxy = playableProxyCache.get(proxyKey);
+        const cachedProxy = touchProxyCache(proxyKey);
         if (cachedProxy) {
           src = toMediaURL(cachedProxy);
         } else {

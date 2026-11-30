@@ -4,9 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { StudioController } from '../src/main/studio-controller';
 import { LibraryPersistenceScheduler } from '../src/main/persistence-manager';
-import { pruneStalePreviewCache } from '../src/main/cache-manager';
+import { pruneOrphanEffectsAssets, pruneStalePreviewCache } from '../src/main/cache-manager';
 import { getOverlayProxyCacheFolder } from '../src/main/effects-export';
-import { scanUnifiedMediaLibrary } from '../src/main/media-library-fs';
+import { scanUnifiedMediaLibrary, scanUnifiedMediaLibraryAsync } from '../src/main/media-library-fs';
+import { scanEffectsFontsFromSection } from '../src/main/effects-fonts';
 import {
   getActiveSubtitleCueAtTime,
   defaultEffectsSubtitleConfig
@@ -369,5 +370,101 @@ describe('Wave 3: Performance, Memory Governance & Cache Reclamation', () => {
       fs.rmSync(storageRoot, { recursive: true, force: true });
       fs.rmSync(staleWhisperDir, { recursive: true, force: true });
     }
+  });
+
+  it('Adversarial closure (BUG-046/048/049/055): stable mediaPathRevision, async scanner, orphan EffectsAssets pruning & 60 FPS playhead isolation', async () => {
+    // 1. BUG-046: unrelated status updates / slider edits must NOT bump mediaPathRevision
+    const dir = makeTempDir('dc-w3-adv-');
+    const ctrl = new StudioController({ storageRoot: dir });
+    try {
+      const internal = ctrl as unknown as { mediaPathRevision: number };
+      ctrl.addEffectsBuiltinLayer('text', { text: 'drag' });
+      const layerId = ctrl.project.effects.layers[0].id;
+      const revBefore = internal.mediaPathRevision;
+      ctrl.setStatusMessage('进度更新');
+      ctrl.updateEffectsLayer(layerId, { opacity: 0.7 });
+      ctrl.updateEffectsLayer(layerId, { opacity: 0.5 });
+      expect(internal.mediaPathRevision).toBe(revBefore);
+    } finally {
+      ctrl.dispose();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+
+    // 2. BUG-048: async scanner + scanEffectsFontsFromSection match sync scan
+    const libRoot = makeTempDir('dc-w3-asyncscan-');
+    try {
+      fs.mkdirSync(path.join(libRoot, '剧情素材', 'S1'), { recursive: true });
+      fs.mkdirSync(path.join(libRoot, '特效素材', 'FX1'), { recursive: true });
+      fs.mkdirSync(path.join(libRoot, '字体', '粗体'), { recursive: true });
+      fs.writeFileSync(path.join(libRoot, '剧情素材', 'S1', 'ep1.mp4'), 'vid');
+      fs.writeFileSync(path.join(libRoot, '特效素材', 'FX1', 'glow.mov'), 'mov');
+      fs.writeFileSync(
+        path.join(libRoot, '字体', '粗体', 'bold.ttf'),
+        Buffer.concat([Buffer.from([0x00, 0x01, 0x00, 0x00]), Buffer.alloc(64)])
+      );
+      const syncSnap = scanUnifiedMediaLibrary(libRoot);
+      const asyncSnap = await scanUnifiedMediaLibraryAsync(libRoot);
+      expect(asyncSnap.drama.files.length).toBe(syncSnap.drama.files.length);
+      expect(asyncSnap.effects.files.length).toBe(syncSnap.effects.files.length);
+      expect(asyncSnap.fonts.files.length).toBe(syncSnap.fonts.files.length);
+      const fontSnap = scanEffectsFontsFromSection(libRoot, asyncSnap.fonts);
+      expect(fontSnap.fonts.length).toBe(1);
+    } finally {
+      fs.rmSync(libRoot, { recursive: true, force: true });
+    }
+
+    // 3. BUG-055: pruneOrphanEffectsAssets deletes stale unreferenced files but preserves active ones
+    const orphanDir = makeTempDir('dc-w3-orphan-');
+    try {
+      const assetsDir = path.join(orphanDir, 'EffectsAssets');
+      fs.mkdirSync(assetsDir, { recursive: true });
+      const activeFile = path.join(assetsDir, 'referenced.png');
+      const orphanFile = path.join(assetsDir, 'orphan.png');
+      fs.writeFileSync(activeFile, 'keep');
+      fs.writeFileSync(orphanFile, 'drop');
+      const old = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+      fs.utimesSync(activeFile, old, old);
+      fs.utimesSync(orphanFile, old, old);
+      const pruned = pruneOrphanEffectsAssets({
+        storageRoot: orphanDir,
+        referencedPaths: new Set([activeFile]),
+        gracePeriodMs: 24 * 60 * 60 * 1000
+      });
+      expect(pruned.deletedFiles).toBe(1);
+      expect(fs.existsSync(activeFile)).toBe(true);
+      expect(fs.existsSync(orphanFile)).toBe(false);
+    } finally {
+      fs.rmSync(orphanDir, { recursive: true, force: true });
+    }
+
+    // 4. BUG-049: RefCallback virtualizer + 60 FPS playhead isolation in all 3 giant workbenches
+    const virtualHookSrc = fs.readFileSync(
+      path.resolve('src/renderer/hooks/useVirtualWindow.ts'),
+      'utf8'
+    );
+    expect(virtualHookSrc).toContain('React.RefCallback<HTMLDivElement>');
+    expect(virtualHookSrc).toContain('typeof estimateRowHeight');
+
+    const montageSrc = fs.readFileSync(
+      path.resolve('src/renderer/components/MontageWorkbench.tsx'),
+      'utf8'
+    );
+    expect(montageSrc).not.toContain('useStudioStore((s) => s.montagePlayback);');
+    expect(montageSrc).toContain('MontagePlayheadScrubber');
+
+    const stitchSrc = fs.readFileSync(
+      path.resolve('src/renderer/components/StitchWorkbench.tsx'),
+      'utf8'
+    );
+    expect(stitchSrc).not.toContain('useStudioStore((s) => s.stitchPlayback);');
+    expect(stitchSrc).toContain('StitchTransportTrack');
+
+    const effectsSrc = fs.readFileSync(
+      path.resolve('src/renderer/components/EffectsWorkbench.tsx'),
+      'utf8'
+    );
+    expect(effectsSrc).not.toContain('useStudioStore((s) => s.effectsRuntime);');
+    expect(effectsSrc).toContain('EffectsStageWithPlayhead');
+    expect(effectsSrc).toContain('EffectsTimelineWithPlayhead');
   });
 });

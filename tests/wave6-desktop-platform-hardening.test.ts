@@ -3,11 +3,19 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  CURRENT_LIBRARY_SCHEMA_VERSION,
+  CURRENT_PREFERENCES_SCHEMA_VERSION,
   SecretsStore,
   backupCorruptLibraryAndReset,
   loadLibraryFromDisk,
-  savePreferences
+  loadPreferencesWithMeta,
+  savePreferences,
+  serializeLibraryForDisk
 } from '../src/main/disk-and-secrets';
+import {
+  EFFECTS_INITIALIZED_MARKER,
+  ensureStandardMediaLibraryStructure
+} from '../src/main/media-library-fs';
 import { StudioController } from '../src/main/studio-controller';
 import {
   assertWritableExportDir,
@@ -631,5 +639,206 @@ describe('Wave 6 Desktop Hardening — Wave 2 (P1 High-Frequency Defects)', () =
     expect(fs.existsSync(orphanRenderDir)).toBe(false);
     expect(fs.existsSync(liveLib)).toBe(true);
     expect(fs.existsSync(liveBak)).toBe(true);
+  });
+});
+
+describe('Wave 6 Desktop Hardening — Wave 3 (Cold-Start, Schema Versioning, Preset Sync & Packaging)', () => {
+  it('DESK-015: defers heavy cold-start media scan via runDeferredStartupAsync and persists macOS Keychain migration marker', async () => {
+    const base = makeTempDir('dramacut-desk015-');
+    const storageRoot = path.join(base, 'storage');
+    const mediaRoot = path.join(base, 'media');
+    const effectsDir = path.join(mediaRoot, '特效素材', '贴纸');
+    fs.mkdirSync(storageRoot, { recursive: true });
+    fs.mkdirSync(effectsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(effectsDir, 'fast-boot.png'),
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    );
+
+    const bootstrap = new StudioController({ storageRoot });
+    savePreferences(
+      {
+        voiceSettings: bootstrap.voiceSettings,
+        displaySettings: { ...bootstrap.displaySettings, mediaLibraryFolderPath: mediaRoot },
+        mediaImportOperation: '复制（保留原件）'
+      },
+      storageRoot
+    );
+    bootstrap.dispose();
+
+    // Deferred mode skips synchronous media tree scan in constructor
+    const ctrl = new StudioController({ storageRoot, deferHeavyStartupIO: true });
+    try {
+      expect(ctrl.scanningMediaLibrary).toBe(true);
+      expect(ctrl.mediaLibrarySnapshot.effects.files).toHaveLength(0);
+
+      await ctrl.runDeferredStartupAsync();
+      expect(ctrl.scanningMediaLibrary).toBe(false);
+      expect(ctrl.mediaLibrarySnapshot.effects.files.some((f) => f.fileName === 'fast-boot.png')).toBe(
+        true
+      );
+    } finally {
+      ctrl.dispose();
+    }
+
+    // One-time macOS Keychain migration marker eliminates repeated cold-start spawns
+    if (process.platform === 'darwin') {
+      const prevDisable = process.env.DRAMACUT_DISABLE_KEYCHAIN_FALLBACK;
+      delete process.env.DRAMACUT_DISABLE_KEYCHAIN_FALLBACK;
+      try {
+        const secRoot = makeTempDir('dramacut-desk015-sec-');
+        const store1 = new SecretsStore(secRoot);
+        store1.getAvailability();
+        expect(fs.existsSync(path.join(secRoot, '.keychain-migrated.json'))).toBe(true);
+
+        // Second cold start reads the persisted marker -> 0 /usr/bin/security spawns!
+        const store2 = new SecretsStore(secRoot);
+        store2.getAvailability();
+        expect(store2.getKeychainProbeCount()).toBe(0);
+      } finally {
+        if (prevDisable !== undefined) {
+          process.env.DRAMACUT_DISABLE_KEYCHAIN_FALLBACK = prevDisable;
+        }
+      }
+    }
+  });
+
+  it('DESK-016: versions library/preferences schemas, writes pre-migration backups, blocks future-version downgrade, and syncs bundled presets incrementally', () => {
+    // 1. Legacy unversioned library.json -> creates .pre-v2.bak & stamps schemaVersion on serialize
+    const libRoot = makeTempDir('dramacut-desk016-lib-');
+    const legacyLib = { projects: [], current: 0 };
+    fs.writeFileSync(path.join(libRoot, 'library.json'), JSON.stringify(legacyLib), 'utf8');
+    const loadedLegacy = loadLibraryFromDisk(libRoot);
+    expect(loadedLegacy.locked).toBe(false);
+    expect(loadedLegacy.library.schemaVersion).toBe(CURRENT_LIBRARY_SCHEMA_VERSION);
+    expect(
+      fs.existsSync(path.join(libRoot, `library.json.pre-v${CURRENT_LIBRARY_SCHEMA_VERSION}.bak`))
+    ).toBe(true);
+
+    const serialized = JSON.parse(serializeLibraryForDisk(loadedLegacy.library)) as {
+      schemaVersion?: number;
+    };
+    expect(serialized.schemaVersion).toBe(CURRENT_LIBRARY_SCHEMA_VERSION);
+
+    // 2. Future schemaVersion (> current) -> locks read-only & refuses downgrade overwrite from older .bak
+    const futureRoot = makeTempDir('dramacut-desk016-future-');
+    fs.writeFileSync(
+      path.join(futureRoot, 'library.json'),
+      JSON.stringify({ schemaVersion: CURRENT_LIBRARY_SCHEMA_VERSION + 10, projects: [], current: 0 }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(futureRoot, 'library.json.bak'),
+      JSON.stringify({ schemaVersion: 1, projects: [], current: 0 }),
+      'utf8'
+    );
+    const loadedFuture = loadLibraryFromDisk(futureRoot);
+    expect(loadedFuture.locked).toBe(true);
+    expect(loadedFuture.issue).toContain('更新版本');
+
+    // 3. Incremental bundled presets sync respects user deletions while delivering new v2 presets
+    const presetBase = makeTempDir('dramacut-desk016-presets-');
+    const bundled = path.join(presetBase, 'bundled');
+    const userMedia = path.join(presetBase, 'user-media');
+    const bundledStickerDir = path.join(bundled, '特效素材', '贴纸');
+    fs.mkdirSync(bundledStickerDir, { recursive: true });
+    const pngHeader = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    fs.writeFileSync(path.join(bundledStickerDir, 'v1_preset.png'), pngHeader);
+
+    // First launch copies v1_preset.png and writes structured v2 manifest
+    const r1 = ensureStandardMediaLibraryStructure(userMedia, { bundledPresetsRootOverride: bundled });
+    expect(r1.copiedCount).toBe(1);
+    const userV1Path = path.join(userMedia, '特效素材', '贴纸', 'v1_preset.png');
+    expect(fs.existsSync(userV1Path)).toBe(true);
+
+    const markerPath = path.join(userMedia, '特效素材', EFFECTS_INITIALIZED_MARKER);
+    const manifest1 = JSON.parse(fs.readFileSync(markerPath, 'utf8')) as {
+      version: number;
+      syncedFiles: string[];
+    };
+    expect(manifest1.version).toBe(2);
+    expect(manifest1.syncedFiles).toContain('特效素材/贴纸/v1_preset.png');
+
+    // User deletes v1_preset.png, and an app update ships v2_new_preset.png
+    fs.unlinkSync(userV1Path);
+    fs.writeFileSync(path.join(bundledStickerDir, 'v2_new_preset.png'), pngHeader);
+
+    const r2 = ensureStandardMediaLibraryStructure(userMedia, { bundledPresetsRootOverride: bundled });
+    expect(r2.copiedCount).toBe(1);
+    expect(fs.existsSync(userV1Path)).toBe(false); // user deletion respected!
+    expect(fs.existsSync(path.join(userMedia, '特效素材', '贴纸', 'v2_new_preset.png'))).toBe(true);
+  });
+
+  it('DESK-017: self-heals corrupt preferences.json from .bak, saves .corrupt backup, and surfaces user notice', () => {
+    const root = makeTempDir('dramacut-desk017-');
+    const bootstrap = new StudioController({ storageRoot: root });
+    const basePrefs = {
+      voiceSettings: bootstrap.voiceSettings,
+      displaySettings: { ...bootstrap.displaySettings, appearance: '白天模式' as const },
+      mediaImportOperation: '复制（保留原件）' as const
+    };
+    bootstrap.dispose();
+
+    // Two saves create both preferences.json (v2) and valid preferences.json.bak
+    savePreferences(basePrefs, root);
+    savePreferences(
+      {
+        ...basePrefs,
+        displaySettings: { ...basePrefs.displaySettings, includeProjectNameInExport: true }
+      },
+      root
+    );
+    const savedRaw = JSON.parse(fs.readFileSync(path.join(root, 'preferences.json'), 'utf8')) as {
+      schemaVersion?: number;
+    };
+    expect(savedRaw.schemaVersion).toBe(CURRENT_PREFERENCES_SCHEMA_VERSION);
+
+    // Corrupt primary preferences.json
+    fs.writeFileSync(path.join(root, 'preferences.json'), '{"displaySettings":', 'utf8');
+
+    const res = loadPreferencesWithMeta(root);
+    expect(res.prefs.displaySettings.appearance).toBe('白天模式');
+    expect(res.notice).toContain('preferences.json');
+    expect(res.notice).toContain('恢复');
+    expect(res.corruptBackupPath && fs.existsSync(res.corruptBackupPath)).toBe(true);
+
+    // Primary preferences.json on disk is self-healed to valid JSON
+    const healed = JSON.parse(fs.readFileSync(path.join(root, 'preferences.json'), 'utf8')) as {
+      displaySettings?: { appearance?: string };
+    };
+    expect(healed.displaySettings?.appearance).toBe('白天模式');
+  });
+
+  it('DESK-019 / DESK-021 / DESK-022 / DESK-023: enforces reload guard, audio release, macOS permissions & NSIS safe install options', () => {
+    const rootDir = path.resolve(__dirname, '..');
+
+    const builderYml = fs.readFileSync(path.join(rootDir, 'electron-builder.yml'), 'utf8');
+    expect(builderYml).toContain('NSDesktopFolderUsageDescription');
+    expect(builderYml).toContain('NSDocumentsFolderUsageDescription');
+    expect(builderYml).toContain('NSDownloadsFolderUsageDescription');
+    expect(builderYml).toContain('NSRemovableVolumesUsageDescription');
+    expect(builderYml).toContain('perMachine: false');
+    expect(builderYml).toContain('deleteAppDataOnUninstall: false');
+    expect(builderYml).toContain('createDesktopShortcut: true');
+    expect(builderYml).toContain('createStartMenuShortcut: true');
+
+    const mainSrc = fs.readFileSync(path.join(rootDir, 'src/main/index.ts'), 'utf8');
+    expect(mainSrc).toContain('deferHeavyStartupIO: true');
+    expect(mainSrc).toContain('runDeferredStartupAsync()');
+    expect(mainSrc).toContain('仍要重新加载');
+
+    const mediaCoverSrc = fs.readFileSync(
+      path.join(rootDir, 'src/renderer/components/MediaCover.tsx'),
+      'utf8'
+    );
+    expect(mediaCoverSrc).toContain("audio.removeAttribute('src')");
+    expect(mediaCoverSrc).toContain('audio.load()');
+
+    const effectsStageSrc = fs.readFileSync(
+      path.join(rootDir, 'src/renderer/components/EffectsStage.tsx'),
+      'utf8'
+    );
+    expect(effectsStageSrc).toContain("audio.removeAttribute('src')");
+    expect(effectsStageSrc).toContain('releaseStageAudio');
   });
 });

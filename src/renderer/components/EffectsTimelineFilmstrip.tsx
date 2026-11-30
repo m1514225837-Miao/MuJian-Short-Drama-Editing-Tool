@@ -40,7 +40,11 @@ export function useVideoFilmstrip(filePath: string | null | undefined, frameCoun
       return;
     }
     if (filmstripCache.has(key)) {
-      setInfo(filmstripCache.get(key) ?? null);
+      const hit = filmstripCache.get(key) ?? null;
+      // True LRU recency refresh on cache hit (BUG-057)
+      filmstripCache.delete(key);
+      filmstripCache.set(key, hit);
+      setInfo(hit);
       return;
     }
     let cancelled = false;

@@ -363,7 +363,7 @@ export function readZipEntries(buf: Buffer, options?: ZipReadOptions): ZipReadEn
         data = zlib.inflateRawSync(compressed, { maxOutputLength: strictMaxOut });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        if (/maxOutputLength|ERR_BUFFER_TOO_LARGE|length/i.test(msg)) {
+        if (/maxOutputLength|ERR_BUFFER_TOO_LARGE|larger than|length/i.test(msg)) {
           throw new Error(`ZIP 条目实际解压体积超出声明或安全上限（疑似压缩炸弹）：${cleanName}`);
         }
         throw err;

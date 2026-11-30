@@ -746,12 +746,38 @@ function hydrateProject(raw: Record<string, unknown>): Project {
   };
 }
 
-function parseLibraryFileStrict(filePath: string): Library {
+export const CURRENT_LIBRARY_SCHEMA_VERSION = 2;
+export const CURRENT_PREFERENCES_SCHEMA_VERSION = 2;
+
+export class FutureSchemaVersionError extends Error {
+  readonly fileName: string;
+  readonly foundVersion: number;
+  readonly supportedVersion: number;
+
+  constructor(fileName: string, foundVersion: number, supportedVersion: number) {
+    super(
+      `检测到 ${fileName} 由更新版本的幕剪生成（数据版本 v${foundVersion}，当前版本最高支持 v${supportedVersion}）。为防止降级覆盖导致数据丢失，已进入只读保护模式，请升级至最新版本后打开。`
+    );
+    this.name = 'FutureSchemaVersionError';
+    this.fileName = fileName;
+    this.foundVersion = foundVersion;
+    this.supportedVersion = supportedVersion;
+  }
+}
+
+function parseLibraryFileStrict(filePath: string): { library: Library; sourceSchemaVersion: number } {
   const parsed: unknown = readJsonFileStripBom(filePath);
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('library.json 顶层结构损坏。');
   }
   const raw = parsed as Record<string, unknown>;
+  const rawSchema =
+    typeof raw.schemaVersion === 'number' && Number.isFinite(raw.schemaVersion)
+      ? Math.trunc(raw.schemaVersion)
+      : 1;
+  if (rawSchema > CURRENT_LIBRARY_SCHEMA_VERSION) {
+    throw new FutureSchemaVersionError('library.json', rawSchema, CURRENT_LIBRARY_SCHEMA_VERSION);
+  }
   if (raw.projects !== undefined && !Array.isArray(raw.projects)) {
     throw new Error('projects 字段格式损坏。');
   }
@@ -870,16 +896,30 @@ function parseLibraryFileStrict(filePath: string): Library {
   });
 
   return {
-    projects,
-    current,
-    sharedStitchPool: sharedPool,
-    sharedStitchTemplates,
-    sharedEffectsPresets: sharedPresets,
-    sharedEffectsTemplates: sharedTemplates,
-    sharedTextStylePresets,
-    sharedAnalysisPromptPresets,
-    effectsPoolMeta
+    library: {
+      schemaVersion: CURRENT_LIBRARY_SCHEMA_VERSION,
+      projects,
+      current,
+      sharedStitchPool: sharedPool,
+      sharedStitchTemplates,
+      sharedEffectsPresets: sharedPresets,
+      sharedEffectsTemplates: sharedTemplates,
+      sharedTextStylePresets,
+      sharedAnalysisPromptPresets,
+      effectsPoolMeta
+    },
+    sourceSchemaVersion: rawSchema
   };
+}
+
+function ensurePreMigrationBackup(filePath: string, targetVersion: number): void {
+  const preBak = `${filePath}.pre-v${targetVersion}.bak`;
+  if (fs.existsSync(preBak) || !fs.existsSync(filePath)) return;
+  try {
+    fs.copyFileSync(filePath, preBak);
+  } catch {
+    // non-fatal pre-migration snapshot failure
+  }
 }
 
 export function loadLibraryFromDisk(storageRoot = getStorageRoot()): {
@@ -892,7 +932,7 @@ export function loadLibraryFromDisk(storageRoot = getStorageRoot()): {
   if (!fs.existsSync(filePath)) {
     if (fs.existsSync(backupPath)) {
       try {
-        const recovered = parseLibraryFileStrict(backupPath);
+        const { library: recovered } = parseLibraryFileStrict(backupPath);
         try {
           writeFileAtomicSync(filePath, serializeLibraryForDisk(recovered));
         } catch {
@@ -903,22 +943,37 @@ export function loadLibraryFromDisk(storageRoot = getStorageRoot()): {
           locked: false,
           issue: '主项目库文件缺失，已自动从最近备份（library.json.bak）恢复。'
         };
-      } catch {
+      } catch (err) {
+        if (err instanceof FutureSchemaVersionError) {
+          return { library: createDefaultLibrary(), locked: true, issue: err.message };
+        }
         // fall through to default library
       }
     }
     return { library: createDefaultLibrary(), locked: false, issue: '' };
   }
   try {
+    const { library, sourceSchemaVersion } = parseLibraryFileStrict(filePath);
+    if (sourceSchemaVersion < CURRENT_LIBRARY_SCHEMA_VERSION) {
+      ensurePreMigrationBackup(filePath, CURRENT_LIBRARY_SCHEMA_VERSION);
+    }
     return {
-      library: parseLibraryFileStrict(filePath),
+      library,
       locked: false,
       issue: ''
     };
   } catch (err) {
+    if (err instanceof FutureSchemaVersionError) {
+      // Never overwrite a newer schema library with an older backup
+      return {
+        library: createDefaultLibrary(),
+        locked: true,
+        issue: err.message
+      };
+    }
     if (fs.existsSync(backupPath)) {
       try {
-        const recovered = parseLibraryFileStrict(backupPath);
+        const { library: recovered } = parseLibraryFileStrict(backupPath);
         try {
           fs.copyFileSync(filePath, `${filePath}.corrupt-${Date.now()}`);
         } catch {
@@ -997,6 +1052,7 @@ export function backupCorruptLibraryAndReset(storageRoot = getStorageRoot()): {
 export function serializeLibraryForDisk(library: Library): string {
   const serialized: Library = {
     ...library,
+    schemaVersion: CURRENT_LIBRARY_SCHEMA_VERSION,
     projects: library.projects.map((p) => ({
       ...p,
       createdAt: encodeSwiftDate(p.createdAt),
@@ -1102,6 +1158,7 @@ export function thumbnailPath(sourceHash: string, second: number, storageRoot = 
 // ============================================================================
 
 export interface PersistedPreferences {
+  schemaVersion?: number;
   voiceSettings: VoiceSettings;
   displaySettings: DisplaySettings;
   mediaImportOperation: MediaImportFileOperation;
@@ -1157,16 +1214,37 @@ export function defaultDisplaySettings(): DisplaySettings {
   };
 }
 
-export function loadPreferences(storageRoot = getStorageRoot()): PersistedPreferences {
+export interface LoadedPreferencesResult {
+  prefs: PersistedPreferences;
+  notice: string;
+  corruptBackupPath?: string;
+}
+
+export function loadPreferencesWithMeta(storageRoot = getStorageRoot()): LoadedPreferencesResult {
   const filePath = path.join(storageRoot, 'preferences.json');
   const backupPath = `${filePath}.bak`;
   const defVoice = defaultVoiceSettings();
   const defDisplay = defaultDisplaySettings();
-  const parsePrefsFile = (candidate: string): PersistedPreferences => {
-    const raw = readJsonFileStripBom(candidate) as Partial<PersistedPreferences>;
+  const defaultPrefs: PersistedPreferences = {
+    schemaVersion: CURRENT_PREFERENCES_SCHEMA_VERSION,
+    voiceSettings: defVoice,
+    displaySettings: defDisplay,
+    mediaImportOperation: '复制（保留原件）'
+  };
+
+  const parsePrefsFile = (
+    candidate: string
+  ): { prefs: PersistedPreferences; sourceSchemaVersion: number } => {
+    const raw = readJsonFileStripBom(candidate) as Partial<PersistedPreferences> & {
+      schemaVersion?: unknown;
+    };
     if (!isPlainObject(raw)) {
       throw new Error('preferences.json 结构损坏');
     }
+    const sourceSchemaVersion =
+      typeof raw.schemaVersion === 'number' && Number.isFinite(raw.schemaVersion)
+        ? Math.trunc(raw.schemaVersion)
+        : 1;
     const v = isPlainObject(raw.voiceSettings)
       ? (raw.voiceSettings as Partial<VoiceSettings>)
       : undefined;
@@ -1191,7 +1269,10 @@ export function loadPreferences(storageRoot = getStorageRoot()): PersistedPrefer
     const rawMagpie = isPlainObject(v?.magpie) ? (v.magpie as Record<string, unknown>) : {};
     const strOr = (val: unknown, fb: string): string => (typeof val === 'string' ? val : fb);
     return {
-      voiceSettings: {
+      sourceSchemaVersion,
+      prefs: {
+        schemaVersion: CURRENT_PREFERENCES_SCHEMA_VERSION,
+        voiceSettings: {
         ...defVoice,
         ...(v ?? {}),
         openAI: {
@@ -1258,24 +1339,92 @@ export function loadPreferences(storageRoot = getStorageRoot()): PersistedPrefer
         includeProjectNameInExport: Boolean(d?.includeProjectNameInExport ?? false),
         exportConcurrency: normalizeExportConcurrencySetting(d?.exportConcurrency)
       },
-      // Media library imports are locked to safe copy mode (preserve original files)
-      mediaImportOperation: '复制（保留原件）'
+        // Media library imports are locked to safe copy mode (preserve original files)
+        mediaImportOperation: '复制（保留原件）'
+      }
     };
   };
 
-  for (const candidate of [filePath, backupPath]) {
-    if (!fs.existsSync(candidate)) continue;
+  const mainExists = fs.existsSync(filePath);
+  if (mainExists) {
     try {
-      return parsePrefsFile(candidate);
+      const { prefs, sourceSchemaVersion } = parsePrefsFile(filePath);
+      if (sourceSchemaVersion < CURRENT_PREFERENCES_SCHEMA_VERSION) {
+        ensurePreMigrationBackup(filePath, CURRENT_PREFERENCES_SCHEMA_VERSION);
+      }
+      if (sourceSchemaVersion > CURRENT_PREFERENCES_SCHEMA_VERSION) {
+        return {
+          prefs,
+          notice: `检测到偏好设置由更新版本的幕剪生成（v${sourceSchemaVersion}，当前支持 v${CURRENT_PREFERENCES_SCHEMA_VERSION}），部分新版本选项将在升级后完整生效。`
+        };
+      }
+      return { prefs, notice: '' };
     } catch {
-      // try next candidate
+      // DESK-017: Preserve corrupt copy, self-heal from .bak if valid, or reset cleanly & notify user
+      const corruptCopy = `${filePath}.corrupt-${Date.now()}`;
+      let savedCorrupt: string | undefined;
+      try {
+        fs.copyFileSync(filePath, corruptCopy);
+        savedCorrupt = corruptCopy;
+      } catch {
+        // best-effort forensic backup
+      }
+      if (fs.existsSync(backupPath)) {
+        try {
+          const { prefs } = parsePrefsFile(backupPath);
+          try {
+            writeFileAtomicSync(filePath, JSON.stringify(prefs, null, 2));
+          } catch {
+            // non-fatal self-heal write
+          }
+          return {
+            prefs,
+            corruptBackupPath: savedCorrupt,
+            notice: `检测到偏好设置文件（preferences.json）损坏，已自动从最近备份恢复${
+              savedCorrupt ? `（原损坏文件已备份为 ${path.basename(savedCorrupt)}）` : ''
+            }。`
+          };
+        } catch {
+          // backup is also unusable
+        }
+      }
+      try {
+        writeFileAtomicSync(filePath, JSON.stringify(defaultPrefs, null, 2));
+      } catch {
+        // non-fatal reset write
+      }
+      return {
+        prefs: defaultPrefs,
+        corruptBackupPath: savedCorrupt,
+        notice: `检测到偏好设置文件（preferences.json）损坏且无可用备份，已恢复默认偏好设置${
+          savedCorrupt ? `（原损坏文件已备份为 ${path.basename(savedCorrupt)}）` : ''
+        }。`
+      };
     }
   }
-  return {
-    voiceSettings: defVoice,
-    displaySettings: defDisplay,
-    mediaImportOperation: '复制（保留原件）'
-  };
+
+  if (fs.existsSync(backupPath)) {
+    try {
+      const { prefs } = parsePrefsFile(backupPath);
+      try {
+        writeFileAtomicSync(filePath, JSON.stringify(prefs, null, 2));
+      } catch {
+        // non-fatal restore write
+      }
+      return {
+        prefs,
+        notice: '主偏好设置文件（preferences.json）缺失，已自动从最近备份恢复。'
+      };
+    } catch {
+      // ignore invalid backup when main file doesn't exist
+    }
+  }
+
+  return { prefs: defaultPrefs, notice: '' };
+}
+
+export function loadPreferences(storageRoot = getStorageRoot()): PersistedPreferences {
+  return loadPreferencesWithMeta(storageRoot).prefs;
 }
 
 export function savePreferences(prefs: PersistedPreferences, storageRoot = getStorageRoot()): void {
@@ -1283,11 +1432,16 @@ export function savePreferences(prefs: PersistedPreferences, storageRoot = getSt
   const filePath = path.join(storageRoot, 'preferences.json');
   const normalized: PersistedPreferences = {
     ...prefs,
+    schemaVersion: CURRENT_PREFERENCES_SCHEMA_VERSION,
     mediaImportOperation: '复制（保留原件）'
   };
   if (fs.existsSync(filePath)) {
     try {
-      fs.copyFileSync(filePath, `${filePath}.bak`);
+      // Only refresh .bak when existing preferences.json is valid JSON
+      const existing: unknown = readJsonFileStripBom(filePath);
+      if (isPlainObject(existing)) {
+        fs.copyFileSync(filePath, `${filePath}.bak`);
+      }
     } catch {
       // non-fatal backup failure
     }
@@ -1320,11 +1474,60 @@ export class SecretsStore {
   private cache = new Map<string, string>();
   private readonly filePath: string;
   private readonly backupPath: string;
+  private readonly keychainMarkerPath: string;
+  private checkedKeychainAccounts: Set<string> | null = null;
   private keychainUnavailable = false;
+  private keychainProbeCount = 0;
 
   constructor(storageRoot = getStorageRoot()) {
     this.filePath = path.join(storageRoot, 'secrets.json');
     this.backupPath = `${this.filePath}.bak`;
+    this.keychainMarkerPath = path.join(storageRoot, '.keychain-migrated.json');
+  }
+
+  getKeychainProbeCount(): number {
+    return this.keychainProbeCount;
+  }
+
+  private getCheckedKeychainAccounts(): Set<string> {
+    if (this.checkedKeychainAccounts) return this.checkedKeychainAccounts;
+    const set = new Set<string>();
+    try {
+      if (fs.existsSync(this.keychainMarkerPath)) {
+        const parsed = readJsonFileStripBom(this.keychainMarkerPath) as {
+          checkedAccounts?: unknown;
+        };
+        if (Array.isArray(parsed?.checkedAccounts)) {
+          for (const item of parsed.checkedAccounts) {
+            if (typeof item === 'string' && item.trim()) set.add(item.trim());
+          }
+        }
+      }
+    } catch {
+      // ignore corrupt marker; will regenerate cleanly
+    }
+    this.checkedKeychainAccounts = set;
+    return set;
+  }
+
+  private markKeychainAccountChecked(account: string): void {
+    const checked = this.getCheckedKeychainAccounts();
+    if (checked.has(account)) return;
+    checked.add(account);
+    try {
+      fs.mkdirSync(path.dirname(this.keychainMarkerPath), { recursive: true });
+      writeFileAtomicSync(
+        this.keychainMarkerPath,
+        JSON.stringify(
+          { checkedAccounts: Array.from(checked).sort(), updatedAt: Date.now() },
+          null,
+          2
+        ),
+        { mode: 0o600 }
+      );
+    } catch {
+      // non-fatal marker write failure on read-only directory
+    }
   }
 
   private parseSecretsFileStrict(targetPath: string): Record<string, StoredSecretEntry> {
@@ -1495,26 +1698,40 @@ export class SecretsStore {
       return decoded;
     }
 
-    // Read-only migration from macOS Keychain if user already saved keys in legacy Mac app.
-    // Cache negative results per-account (including exit 44 not-found) and persist marker so
-    // main thread is never stalled repeatedly (BUG-067).
+    // One-time read-only migration from macOS Keychain if user already saved keys in legacy Mac app.
+    // Persists `.keychain-migrated.json` per checked account so subsequent cold starts NEVER
+    // synchronously spawn `/usr/bin/security` and stall the main thread (BUG-067 / DESK-015).
     if (
       process.platform === 'darwin' &&
       !this.keychainUnavailable &&
-      !process.env.DRAMACUT_DISABLE_KEYCHAIN_FALLBACK
+      !process.env.DRAMACUT_DISABLE_KEYCHAIN_FALLBACK &&
+      !this.getCheckedKeychainAccounts().has(account)
     ) {
+      this.keychainProbeCount += 1;
       try {
         const out = execFileSync(
           '/usr/bin/security',
           ['find-generic-password', '-s', SECRETS_SERVICE, '-a', account, '-w'],
           { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 400 }
         ).trim();
+        this.markKeychainAccountChecked(account);
+        if (out) {
+          // Persist migrated legacy key into secrets.json so future reads come straight from local store
+          try {
+            this.set(account, out);
+          } catch {
+            // non-fatal import write
+          }
+        }
         this.cache.set(account, out);
         return out;
       } catch (err) {
         const code = (err as NodeJS.ErrnoException | undefined)?.code;
         if (code === 'ENOENT' || code === 'ETIMEDOUT' || code === 'EACCES') {
           this.keychainUnavailable = true;
+        } else {
+          // Exit code 44 (not found in Keychain): persist marker so we never re-probe on future cold starts
+          this.markKeychainAccountChecked(account);
         }
       }
     }

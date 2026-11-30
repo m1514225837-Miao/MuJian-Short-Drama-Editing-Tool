@@ -682,40 +682,88 @@ export async function scanUnifiedMediaLibraryAsync(
   return { rootPath: stdRoot, rootExists, effects, drama, fonts, allVideosForStitch };
 }
 
-function copyPresetTree(srcDir: string, dstDir: string, allowedKinds: Set<MediaAssetKind>): number {
-  if (!fs.existsSync(srcDir) || !fs.statSync(srcDir).isDirectory()) return 0;
-  fs.mkdirSync(dstDir, { recursive: true });
-  let failedCount = 0;
+interface PresetInitManifest {
+  version: number;
+  syncedFiles: string[];
+  updatedAt: number;
+}
+
+function readPresetInitManifest(markerPath: string): {
+  exists: boolean;
+  isStructured: boolean;
+  syncedFiles: Set<string>;
+} {
+  if (!fs.existsSync(markerPath)) {
+    return { exists: false, isStructured: false, syncedFiles: new Set() };
+  }
+  try {
+    const raw = fs.readFileSync(markerPath, 'utf8').replace(/^\uFEFF/, '').trim();
+    if (raw.startsWith('{')) {
+      const parsed = JSON.parse(raw) as Partial<PresetInitManifest>;
+      if (parsed && typeof parsed === 'object' && Array.isArray(parsed.syncedFiles)) {
+        const set = new Set<string>();
+        for (const item of parsed.syncedFiles) {
+          if (typeof item === 'string' && item.trim()) set.add(item.trim());
+        }
+        return { exists: true, isStructured: true, syncedFiles: set };
+      }
+    }
+  } catch {
+    // Legacy plain-text marker ("initialized\n") or unreadable marker -> upgrade smoothly
+  }
+  return { exists: true, isStructured: false, syncedFiles: new Set() };
+}
+
+function collectBundledPresetEntries(
+  srcDir: string,
+  sectionKey: string,
+  allowedKinds: Set<MediaAssetKind>,
+  relPrefix = ''
+): Array<{ key: string; src: string; relPath: string }> {
+  if (!fs.existsSync(srcDir) || !fs.statSync(srcDir).isDirectory()) return [];
+  const results: Array<{ key: string; src: string; relPath: string }> = [];
   for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
     if (entry.name.startsWith('.')) continue;
     const lower = entry.name.toLowerCase();
     if (lower.endsWith('.txt') || lower.endsWith('.md')) continue;
     const src = path.join(srcDir, entry.name);
-    const dst = path.join(dstDir, entry.name);
+    const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
     if (entry.isDirectory()) {
-      failedCount += copyPresetTree(src, dst, allowedKinds);
+      results.push(...collectBundledPresetEntries(src, sectionKey, allowedKinds, relPath));
     } else if (entry.isFile()) {
       const kind = assetKindFromPath(src);
-      if (kind && allowedKinds.has(kind) && !fs.existsSync(dst)) {
-        const tmp = path.join(dstDir, `.preset-${crypto.randomUUID()}.tmp`);
-        try {
-          fs.copyFileSync(src, tmp);
-          renameFileWithRetrySync(tmp, dst);
-        } catch {
-          failedCount += 1;
-          try {
-            if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
-          } catch {
-            // ignore cleanup error
-          }
-        }
+      if (kind && allowedKinds.has(kind)) {
+        results.push({ key: `${sectionKey}/${relPath}`, src, relPath });
       }
     }
   }
-  return failedCount;
+  return results;
 }
 
-export function ensureStandardMediaLibraryStructure(rootPath: string): void {
+function writePresetInitManifest(markerPath: string, effectsDir: string, syncedFiles: Set<string>): void {
+  const payload: PresetInitManifest = {
+    version: 2,
+    syncedFiles: Array.from(syncedFiles).sort(),
+    updatedAt: Date.now()
+  };
+  const tmp = path.join(effectsDir, `.marker.${crypto.randomUUID()}.tmp`);
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf8');
+    renameFileWithRetrySync(tmp, markerPath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+}
+
+export function ensureStandardMediaLibraryStructure(
+  rootPath: string,
+  options?: { bundledPresetsRootOverride?: string | null }
+): { copiedCount: number; upgradedManifest: boolean } {
   const stdRoot = path.resolve(rootPath);
   const dramaDir = path.join(stdRoot, sectionFolderName('drama'));
   const effectsDir = path.join(stdRoot, sectionFolderName('effects'));
@@ -725,45 +773,99 @@ export function ensureStandardMediaLibraryStructure(rootPath: string): void {
   fs.mkdirSync(fontsDir, { recursive: true });
 
   const marker = path.join(effectsDir, EFFECTS_INITIALIZED_MARKER);
-  if (!fs.existsSync(marker)) {
+  const manifest = readPresetInitManifest(marker);
+
+  if (!manifest.exists) {
     for (const cat of DEFAULT_EFFECTS_CATEGORIES) {
       fs.mkdirSync(path.join(effectsDir, cat), { recursive: true });
     }
-    let failedCopies = 0;
-    const bundledRoot = resolveBundledPresetsRoot();
-    if (bundledRoot) {
-      failedCopies += copyPresetTree(
-        path.join(bundledRoot, '特效素材'),
-        effectsDir,
-        sectionAllowedKinds('effects')
-      );
-      failedCopies += copyPresetTree(
-        path.join(bundledRoot, '剧情素材'),
-        dramaDir,
-        sectionAllowedKinds('drama')
-      );
-      failedCopies += copyPresetTree(
-        path.join(bundledRoot, '字体'),
-        fontsDir,
-        sectionAllowedKinds('fonts')
-      );
-    }
-    // Only write initialization marker when every bundled preset copied cleanly (BUG-079)
-    if (failedCopies === 0) {
-      const tmp = path.join(effectsDir, `.marker.${crypto.randomUUID()}.tmp`);
-      try {
-        fs.writeFileSync(tmp, 'initialized\n', 'utf8');
-        renameFileWithRetrySync(tmp, marker);
-      } catch (err) {
-        try {
-          if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
-        } catch {
-          // ignore cleanup error
+  }
+
+  const bundledRoot =
+    options?.bundledPresetsRootOverride !== undefined
+      ? options.bundledPresetsRootOverride
+      : resolveBundledPresetsRoot();
+
+  const sections: Array<{
+    sectionKey: string;
+    srcDir: string;
+    dstDir: string;
+    allowedKinds: Set<MediaAssetKind>;
+  }> = bundledRoot
+    ? [
+        {
+          sectionKey: '特效素材',
+          srcDir: path.join(bundledRoot, '特效素材'),
+          dstDir: effectsDir,
+          allowedKinds: sectionAllowedKinds('effects')
+        },
+        {
+          sectionKey: '剧情素材',
+          srcDir: path.join(bundledRoot, '剧情素材'),
+          dstDir: dramaDir,
+          allowedKinds: sectionAllowedKinds('drama')
+        },
+        {
+          sectionKey: '字体',
+          srcDir: path.join(bundledRoot, '字体'),
+          dstDir: fontsDir,
+          allowedKinds: sectionAllowedKinds('fonts')
         }
-        throw err;
+      ]
+    : [];
+
+  const allEntries: Array<{ key: string; src: string; dst: string }> = [];
+  for (const sec of sections) {
+    const items = collectBundledPresetEntries(sec.srcDir, sec.sectionKey, sec.allowedKinds);
+    for (const item of items) {
+      allEntries.push({
+        key: item.key,
+        src: item.src,
+        dst: path.join(sec.dstDir, ...item.relPath.split('/'))
+      });
+    }
+  }
+
+  const pendingEntries = allEntries.filter((e) => !manifest.syncedFiles.has(e.key));
+  // Fast exit when manifest v2 is already up-to-date and no new bundled presets exist (DESK-016)
+  if (manifest.exists && manifest.isStructured && pendingEntries.length === 0) {
+    return { copiedCount: 0, upgradedManifest: false };
+  }
+
+  let copiedCount = 0;
+  let failedCopies = 0;
+  const nextSynced = new Set(manifest.syncedFiles);
+
+  for (const entry of pendingEntries) {
+    if (fs.existsSync(entry.dst)) {
+      // Never overwrite user's existing file; mark as synced
+      nextSynced.add(entry.key);
+      continue;
+    }
+    const dstDir = path.dirname(entry.dst);
+    const tmp = path.join(dstDir, `.preset-${crypto.randomUUID()}.tmp`);
+    try {
+      fs.mkdirSync(dstDir, { recursive: true });
+      fs.copyFileSync(entry.src, tmp);
+      renameFileWithRetrySync(tmp, entry.dst);
+      nextSynced.add(entry.key);
+      copiedCount += 1;
+    } catch {
+      failedCopies += 1;
+      try {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+      } catch {
+        // ignore cleanup error
       }
     }
   }
+
+  // Only update manifest when every pending bundled preset copied cleanly (BUG-079 / DESK-016)
+  if (failedCopies === 0) {
+    writePresetInitManifest(marker, effectsDir, nextSynced);
+    return { copiedCount, upgradedManifest: !manifest.isStructured || pendingEntries.length > 0 };
+  }
+  return { copiedCount, upgradedManifest: false };
 }
 
 // ============================================================================

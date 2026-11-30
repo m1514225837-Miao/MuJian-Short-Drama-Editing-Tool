@@ -310,6 +310,7 @@ export const TemplateBundleModal: React.FC<TemplateBundleModalProps> = ({
                 </span>
                 <input
                   className="dc-input"
+                  maxLength={120}
                   value={bundleName}
                   onChange={(e) => setBundleName(e.target.value)}
                   placeholder="例如：美区高转化到账特效套装_v2"
@@ -569,7 +570,7 @@ export const TemplateBundleModal: React.FC<TemplateBundleModalProps> = ({
 
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <button className="dc-btn dc-btn-primary" disabled={busy} onClick={() => void handlePickImportZip()}>
-                  {busy && !inspectReport ? <Loader2 size={13} className="spin" /> : <FileArchive size={13} />}
+                  {busy && !inspectReport ? <Loader2 size={13} className="dc-spin" /> : <FileArchive size={13} />}
                   选择模板包 (.dramacut-tpl.zip)
                 </button>
                 {pickedZipPath && (
@@ -691,7 +692,7 @@ export const TemplateBundleModal: React.FC<TemplateBundleModalProps> = ({
         </div>
 
         <div className="dc-modal-footer">
-          <button className="dc-btn" onClick={onClose}>
+          <button className="dc-btn" disabled={busy} onClick={onClose}>
             关闭
           </button>
           {tab === 'export' ? (
@@ -700,7 +701,7 @@ export const TemplateBundleModal: React.FC<TemplateBundleModalProps> = ({
               disabled={busy || totalSelectedCount === 0}
               onClick={() => void handleExport()}
             >
-              {busy ? <Loader2 size={13} className="spin" /> : <Upload size={13} />}
+              {busy ? <Loader2 size={13} className="dc-spin" /> : <Upload size={13} />}
               打包导出模板包
             </button>
           ) : (
@@ -709,7 +710,7 @@ export const TemplateBundleModal: React.FC<TemplateBundleModalProps> = ({
               disabled={busy || !inspectReport}
               onClick={() => void handleImport()}
             >
-              {busy ? <Loader2 size={13} className="spin" /> : <Download size={13} />}
+              {busy ? <Loader2 size={13} className="dc-spin" /> : <Download size={13} />}
               一键导入到本地库
             </button>
           )}

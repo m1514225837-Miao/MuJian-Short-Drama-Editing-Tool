@@ -70,9 +70,13 @@ export const TopBar: React.FC = () => {
   const currentProjectHasTask = Boolean(
     project && snapshot?.taskQueue.some((t) => t.projectID === project.id)
   );
+  const isProjectAnalyzing = Boolean(
+    project &&
+      snapshot?.taskQueue.some((t) => t.projectID === project.id && t.payload.kind === 'analyze')
+  );
 
   const handleImportMedia = async () => {
-    if (importingClick || locked) return;
+    if (importingClick || busyProjectSwitch) return;
     setImportingClick(true);
     try {
       const paths = await window.dramacut.pickFilesOrFolders({
@@ -342,14 +346,20 @@ export const TopBar: React.FC = () => {
           AI 接口设置
         </button>
 
-        <button className="dc-btn" onClick={() => void handleImportMedia()} title={`导入素材 (${modKey}I)`}>
+        <button
+          className="dc-btn"
+          disabled={importingClick || busyProjectSwitch}
+          onClick={() => void handleImportMedia()}
+          title={`导入素材 (${modKey}I)`}
+        >
           <FolderPlus size={13} />
           导入素材
         </button>
 
         <button
           className="dc-btn dc-btn-primary"
-          disabled={!project || project.sources.length === 0}
+          disabled={!project || project.sources.length === 0 || locked || isProjectAnalyzing}
+          title={isProjectAnalyzing ? '当前项目正在分析中' : undefined}
           onClick={() => setShowAnalysisModal(true)}
         >
           <Play size={13} fill="currentColor" />

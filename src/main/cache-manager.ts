@@ -30,7 +30,7 @@ const PREVIEW_VIDEO_RE = /^preview-(stitch|timeline)-.+\.mp4$/i;
 const CACHE_TMP_FILE_RE = /\.tmp(?:\.[^./\\]+)?$/i;
 const HIDDEN_PROXY_TMP_RE = /^\.[0-9a-f-]{8,}\.(?:webm|mp4)$/i;
 // Orphan atomic-write temp files left in storageRoot root after kill -9 / power loss (DESK-014)
-const ROOT_ATOMIC_TMP_RE = /^\.(?:library|preferences|secrets|window-state)\.json\.[A-Za-z0-9._-]+\.tmp$/i;
+const ROOT_ATOMIC_TMP_RE = /^\.(?:library|preferences|secrets|window-state|\.keychain-migrated)\.json\.[A-Za-z0-9._-]+\.tmp$/i;
 // Include dramacut-whisper-* temp work directories alongside render/stitch/fxv2 (BUG-056 / DESK-014)
 const OS_TMP_WORK_DIR_RE = /^dramacut-(?:render|stitch|fxv2|whisper)-[A-Za-z0-9_-]{4,}$/i;
 const ACTIVE_TMP_PROTECT_MS = 10 * 60 * 1000; // 10 minutes

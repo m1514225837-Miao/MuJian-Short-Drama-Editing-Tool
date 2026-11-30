@@ -217,7 +217,7 @@ import {
   computeFastHash,
   createDefaultProject,
   loadLibraryFromDisk,
-  loadPreferences,
+  loadPreferencesWithMeta,
   matchesFileHash,
   normalizeExportConcurrencySetting,
   savePreferences,
@@ -766,6 +766,8 @@ export class StudioController {
   private mediaProtocolTrustedRoots: string[] = [];
   private mediaProtocolAllowedFiles = new Set<string>();
   private lastMediaRootMtimeSig = '';
+  private startupCachePruneTimer: NodeJS.Timeout | null = null;
+  private deferredStartupStarted = false;
   layerPNGRenderer?: EffectsLayerPNGRenderer | null;
   subtitlePNGRenderer?: EffectsSubtitlePNGRenderer | null;
 
@@ -781,6 +783,7 @@ export class StudioController {
     persistDebounceMs?: number;
     progressThrottleMs?: number;
     enforceStrictPathGrants?: boolean;
+    deferHeavyStartupIO?: boolean;
   }) {
     this.storageRoot = options?.storageRoot ?? getStorageRoot();
     this.enforceStrictPathGrants = Boolean(options?.enforceStrictPathGrants);
@@ -836,42 +839,71 @@ export class StudioController {
       progressThrottleMs: options?.progressThrottleMs ?? 200
     });
 
-    const prefs = loadPreferences(this.storageRoot);
-    this.voiceSettings = prefs.voiceSettings;
-    this.displaySettings = prefs.displaySettings;
+    const prefsLoaded = loadPreferencesWithMeta(this.storageRoot);
+    this.voiceSettings = prefsLoaded.prefs.voiceSettings;
+    this.displaySettings = prefsLoaded.prefs.displaySettings;
     this.mediaImportOperation = '复制（保留原件）';
+    if (prefsLoaded.notice) {
+      this.issue = [this.issue, prefsLoaded.notice].filter(Boolean).join('\n');
+    }
 
-    // Ensure default media library structure on first launch (case-normalized on Windows — BUG-079 / DESK-007)
     const medRoot = this.displaySettings.mediaLibraryFolderPath;
-    if (
-      normalizePathForCompare(medRoot) === normalizePathForCompare(getDefaultMediaLibraryFolderPath()) ||
-      fs.existsSync(medRoot)
-    ) {
-      try {
-        ensureStandardMediaLibraryStructure(medRoot);
-      } catch (err) {
-        const permWarn = this.formatMediaLibraryPermissionWarning(medRoot, err);
-        if (permWarn) {
-          this.issue = [this.issue, permWarn].filter(Boolean).join('\n');
+    if (options?.deferHeavyStartupIO) {
+      // Cold-start fast path (DESK-015): avoid blocking BrowserWindow creation on full media tree & /tmp walks
+      const rootExists = fs.existsSync(medRoot);
+      const makeEmptySection = (section: MediaLibrarySection): import('../shared/types').SectionMediaSnapshot => ({
+        section,
+        rootPath: path.join(medRoot, sectionFolderName(section)),
+        rootExists,
+        folders: [],
+        files: []
+      });
+      this.mediaLibrarySnapshot = {
+        rootPath: medRoot,
+        rootExists,
+        effects: makeEmptySection('effects'),
+        drama: makeEmptySection('drama'),
+        fonts: makeEmptySection('fonts'),
+        allVideosForStitch: makeEmptySection('drama')
+      };
+      this.effectsFontsSnapshot = {
+        rootPath: path.join(medRoot, sectionFolderName('fonts')),
+        rootExists,
+        fonts: []
+      };
+      this.scanningMediaLibrary = true;
+    } else {
+      // Synchronous initialization path (used by tests & CLI harnesses)
+      if (
+        normalizePathForCompare(medRoot) === normalizePathForCompare(getDefaultMediaLibraryFolderPath()) ||
+        fs.existsSync(medRoot)
+      ) {
+        try {
+          ensureStandardMediaLibraryStructure(medRoot);
+        } catch (err) {
+          const permWarn = this.formatMediaLibraryPermissionWarning(medRoot, err);
+          if (permWarn) {
+            this.issue = [this.issue, permWarn].filter(Boolean).join('\n');
+          }
         }
       }
-    }
-    this.mediaLibrarySnapshot = scanUnifiedMediaLibrary(medRoot);
-    this.effectsFontsSnapshot = scanEffectsFontsFromSection(medRoot, this.mediaLibrarySnapshot.fonts);
-    this.lastMediaRootMtimeSig = this.computeMediaRootMtimeSignature(medRoot);
-    this.syncPortableEffectsPoolMeta(medRoot);
-    this.startWatchingMediaLibrary();
+      this.mediaLibrarySnapshot = scanUnifiedMediaLibrary(medRoot);
+      this.effectsFontsSnapshot = scanEffectsFontsFromSection(medRoot, this.mediaLibrarySnapshot.fonts);
+      this.lastMediaRootMtimeSig = this.computeMediaRootMtimeSignature(medRoot);
+      this.syncPortableEffectsPoolMeta(medRoot);
+      this.startWatchingMediaLibrary();
 
-    // Automatically prune stale preview videos & crash/kill-9 temp residue on cold launch (DESK-014)
-    try {
-      pruneStalePreviewCache({
-        storageRoot: this.storageRoot,
-        includeOsTemp: true,
-        staleTmpMaxAgeMs: 60_000,
-        staleOsTmpMaxAgeMs: 60_000
-      });
-    } catch {
-      // non-fatal startup maintenance
+      // Automatically prune stale preview videos & crash/kill-9 temp residue on cold launch (DESK-014)
+      try {
+        pruneStalePreviewCache({
+          storageRoot: this.storageRoot,
+          includeOsTemp: true,
+          staleTmpMaxAgeMs: 60_000,
+          staleOsTmpMaxAgeMs: 60_000
+        });
+      } catch {
+        // non-fatal startup maintenance
+      }
     }
 
     // Warm up hardware encoder probe & schedule orphan EffectsAssets GC asynchronously (BUG-055)
@@ -974,8 +1006,69 @@ export class StudioController {
     this.emitState();
   }
 
+  /**
+   * Executes deferred cold-start I/O (preset incremental sync, chunked async media scan,
+   * watcher startup, and delayed crash-residue cleanup) after BrowserWindow creation (DESK-015).
+   */
+  async runDeferredStartupAsync(): Promise<void> {
+    if (this.disposed || this.deferredStartupStarted) return;
+    this.deferredStartupStarted = true;
+    const medRoot = this.displaySettings.mediaLibraryFolderPath;
+    this.scanningMediaLibrary = true;
+    try {
+      if (
+        normalizePathForCompare(medRoot) === normalizePathForCompare(getDefaultMediaLibraryFolderPath()) ||
+        fs.existsSync(medRoot)
+      ) {
+        try {
+          ensureStandardMediaLibraryStructure(medRoot);
+        } catch (err) {
+          const permWarn = this.formatMediaLibraryPermissionWarning(medRoot, err);
+          if (permWarn) {
+            this.issue = [this.issue, permWarn].filter(Boolean).join('\n');
+          }
+        }
+      }
+      if (this.disposed) return;
+      const unified = await scanUnifiedMediaLibraryAsync(medRoot);
+      if (this.disposed) return;
+      this.mediaLibrarySnapshot = unified;
+      this.effectsFontsSnapshot = scanEffectsFontsFromSection(medRoot, unified.fonts);
+      this.lastMediaRootMtimeSig = await this.computeMediaRootMtimeSignatureAsync(medRoot);
+      this.syncPortableEffectsPoolMeta(medRoot);
+      this.bumpMediaPathRevision();
+      this.startWatchingMediaLibrary();
+    } finally {
+      this.scanningMediaLibrary = false;
+      if (!this.disposed) {
+        this.emitState();
+      }
+    }
+
+    if (this.disposed) return;
+    this.startupCachePruneTimer = setTimeout(() => {
+      this.startupCachePruneTimer = null;
+      if (this.disposed) return;
+      try {
+        pruneStalePreviewCache({
+          storageRoot: this.storageRoot,
+          includeOsTemp: true,
+          staleTmpMaxAgeMs: 60_000,
+          staleOsTmpMaxAgeMs: 60_000
+        });
+      } catch {
+        // non-fatal delayed startup cache maintenance
+      }
+    }, 800);
+    this.startupCachePruneTimer.unref?.();
+  }
+
   dispose(): void {
     this.disposed = true;
+    if (this.startupCachePruneTimer) {
+      clearTimeout(this.startupCachePruneTimer);
+      this.startupCachePruneTimer = null;
+    }
     if (this.orphanAssetsIdleTimer) {
       clearTimeout(this.orphanAssetsIdleTimer);
       this.orphanAssetsIdleTimer = null;
@@ -1946,13 +2039,39 @@ export class StudioController {
     const proj = this.projectByID(projectID);
     if (!proj) return false;
 
-    // Fast path: when continuous slider coalescing already hits the active undo top, skip structuredClone + JSON.stringify (BUG-045)
+    // Fast path: when continuous slider coalescing already hits the active undo top, skip full-project clone/stringify (BUG-045)
+    // while still detecting drag-back to the pre-drag layer/override state to pop ghost undo steps (BUG-027).
     if (coalesceKey) {
       const stack = this.effectsUndoStacks.get(projectID);
       const top = stack && stack.length > 0 ? stack[stack.length - 1] : undefined;
       const now = Date.now();
       if (top && top.coalesceKey === coalesceKey && now - top.capturedAt < 650) {
         mutate(proj);
+        let revertedToTop = false;
+        if (coalesceKey.startsWith('updateLayer:')) {
+          const lid = coalesceKey.split(':')[1];
+          const curLayer = proj.effects.layers.find((l) => l.id === lid);
+          const prevLayer = top.effects.layers.find((l) => l.id === lid);
+          revertedToTop =
+            curLayer !== undefined &&
+            prevLayer !== undefined &&
+            JSON.stringify(curLayer) === JSON.stringify(prevLayer);
+        } else if (coalesceKey.startsWith('override:')) {
+          const parts = coalesceKey.split(':');
+          const vid = parts[1];
+          const lid = parts[2];
+          const curItem = proj.effects.items.find((i) => i.id === vid);
+          const prevItem = top.effects.items.find((i) => i.id === vid);
+          revertedToTop =
+            JSON.stringify(curItem?.layerOverrides?.[lid] ?? null) ===
+            JSON.stringify(prevItem?.layerOverrides?.[lid] ?? null);
+        }
+        if (revertedToTop) {
+          stack!.pop();
+          this.effectsUndoStacks.set(projectID, stack!);
+          this.persist();
+          return false;
+        }
         top.capturedAt = now;
         proj.updatedAt = now;
         this.effectsRedoStacks.delete(projectID);

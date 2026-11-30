@@ -1294,11 +1294,12 @@ describe('QA P0 & P1 Production Regression Suite', () => {
       const layerId = ctrl.project.effects.layers[0].id;
       ctrl.updateEffectsLayer(layerId, { randomPoolTag: '金币雨' });
 
-      // Prevent execution from finishing before we inspect queued destinations by triggering two concurrent enqueues
+      // Prevent execution from finishing before we inspect queued destinations by triggering two concurrent distinct enqueues to the same batchName
       const customOut = path.join(rootDir, 'batch_race_out');
+      ctrl.authorizeFolderPath(customOut);
       await Promise.all([
-        ctrl.enqueueEffectsV2Batch({ itemIDs: [fxItemId], customParentDir: customOut, batchName: 'SameBatch' }),
-        ctrl.enqueueEffectsV2Batch({ itemIDs: [fxItemId], customParentDir: customOut, batchName: 'SameBatch' })
+        ctrl.enqueueEffectsV2Batch({ itemIDs: [fxItemId], customParentDir: customOut, batchName: 'SameBatch', dedupProfile: 'off' }),
+        ctrl.enqueueEffectsV2Batch({ itemIDs: [fxItemId], customParentDir: customOut, batchName: 'SameBatch', dedupProfile: 'light' })
       ]);
       const fxJobs = ctrl.taskQueue.filter((j) => j.payload.kind === 'exportEffectsV2Batch');
       expect(fxJobs.length).toBe(2);
