@@ -762,3 +762,74 @@ export function isPrivateOrLoopbackHost(hostname: string): boolean {
   }
   return false;
 }
+
+function isAllowedLanIPv4(ip: string): boolean {
+  const parts = ip.split('.').map((p) => Number.parseInt(p, 10));
+  if (parts.length !== 4 || parts.some((p) => !Number.isFinite(p) || p < 0 || p > 255)) {
+    return false;
+  }
+  const [a, b] = parts;
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 10) return true; // 10.0.0.0/8 RFC 1918 private LAN
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC 1918 private LAN
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC 1918 private LAN
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 RFC 6598 (Tailscale / virtual LAN)
+  return false;
+}
+
+/**
+ * Allowlist check for hosts permitted to use plaintext HTTP (loopback & trusted private LAN only).
+ * Explicitly excludes public hosts, unspecified 0.0.0.0/::, multicast, and cloud metadata (169.254.0.0/16).
+ */
+export function isLocalOrLanHost(hostname: string): boolean {
+  const host = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.+$/, '');
+  if (!host || host.startsWith('.') || host.includes('..')) return false;
+  if (
+    host === 'localhost' ||
+    host === 'localhost.localdomain' ||
+    (host.endsWith('.localhost') && host.length > '.localhost'.length) ||
+    (host.endsWith('.local') && host.length > '.local'.length)
+  ) {
+    return true;
+  }
+  const hostNoZone = host.split('%')[0];
+  const ipVer = net.isIP(hostNoZone);
+  if (ipVer === 4) {
+    return isAllowedLanIPv4(hostNoZone);
+  }
+  if (ipVer === 6) {
+    const groups = expandIPv6ToGroups(hostNoZone);
+    if (!groups) return false;
+    const isLoopback =
+      groups[0] === 0 &&
+      groups[1] === 0 &&
+      groups[2] === 0 &&
+      groups[3] === 0 &&
+      groups[4] === 0 &&
+      groups[5] === 0 &&
+      groups[6] === 0 &&
+      groups[7] === 1;
+    if (isLoopback) return true; // ::1
+    if ((groups[0] & 0xfe00) === 0xfc00) return true; // fc00::/7 Unique Local Address (ULA)
+    if ((groups[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local LAN
+    const isV4Mapped =
+      groups[0] === 0 &&
+      groups[1] === 0 &&
+      groups[2] === 0 &&
+      groups[3] === 0 &&
+      groups[4] === 0 &&
+      groups[5] === 0xffff;
+    if (isV4Mapped) {
+      const hi = groups[6];
+      const lo = groups[7];
+      const dotted = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+      return isAllowedLanIPv4(dotted);
+    }
+    return false;
+  }
+  return false;
+}

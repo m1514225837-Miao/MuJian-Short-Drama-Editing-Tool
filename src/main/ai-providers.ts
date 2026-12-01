@@ -33,6 +33,7 @@ import { cleanupTempWorkDir, createTempWorkDir, renameFileWithRetrySync } from '
 import { assertSufficientDiskSpace, extractAudioWAV, runTool } from './media-engine';
 import { getStorageRoot } from './paths';
 import {
+  isLocalOrLanHost,
   isPathUnderRoot,
   isPrivateOrLoopbackHost,
   redactSensitiveText
@@ -441,11 +442,6 @@ export function validateBailianWorkspace(ws: BailianWorkspace): void {
   }
 }
 
-function isLoopbackHost(hostname: string): boolean {
-  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
-  return h === 'localhost' || h === '127.0.0.1' || h === '::1';
-}
-
 export function isOfficialOpenAIBaseURL(baseURL: string): boolean {
   const trimmed = baseURL.trim() || 'https://api.openai.com/v1';
   try {
@@ -479,9 +475,9 @@ export function resolveOpenAIEndpoint(baseURL: string, route: string, label = 'O
         : '请在「接口设置」填写有效的 OpenAI 接口地址（例如 https://api.openai.com/v1）。'
     );
   }
-  if (u.protocol === 'http:' && !isLoopbackHost(u.hostname)) {
+  if (u.protocol === 'http:' && !isLocalOrLanHost(u.hostname)) {
     throw new Error(
-      `为防止 API 密钥明文泄露，非本机地址必须使用 HTTPS 协议（检测到 ${u.protocol}//${u.hostname}）。`
+      `为防止 API 密钥明文泄露，公网地址必须使用 HTTPS 协议（检测到 ${u.protocol}//${u.hostname}；仅本机或局域网内网地址允许使用 HTTP）。`
     );
   }
   let p = u.pathname.replace(/\/+$/, '');

@@ -1,7 +1,7 @@
 {
   "name": "dramacut-studio",
   "productName": "幕剪",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "幕剪 · 跨平台竖屏短剧剪辑台（混剪台 · 特效台 · 拼接台 · 素材库 · 我的项目）",
   "main": "./out/main/index.js",
   "author": "DramaCut Studio",
@@ -15,10 +15,10 @@
     "setup:assets": "node scripts/setup-local-assets.mjs",
     "generate:icons": "node scripts/generate-icons.mjs",
     "fetch:runtime": "node scripts/fetch-runtime.mjs",
-    "dist:mac": "npm run build && electron-builder --mac dmg zip",
-    "dist:mac:all": "npm run build && electron-builder --mac dmg zip --arm64 --x64",
+    "dist:mac": "node scripts/dist-with-bump.mjs --mac dmg zip",
+    "dist:mac:all": "node scripts/dist-with-bump.mjs --mac dmg zip --arm64 --x64",
     "dist:win": "node scripts/dist-win.mjs",
-    "dist:linux": "npm run build && electron-builder --linux AppImage deb --x64",
+    "dist:linux": "node scripts/dist-with-bump.mjs --linux AppImage deb --x64",
     "dist:dir": "npm run build && electron-builder --dir -c.electronDist=node_modules/electron/dist"
   },
   "dependencies": {

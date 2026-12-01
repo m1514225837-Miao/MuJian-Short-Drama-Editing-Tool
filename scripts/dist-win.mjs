@@ -3,6 +3,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import {
+  bumpPackageVersion,
+  cleanReleaseIntermediates,
+  getCurrentVersion,
+  getVersionReleaseDir
+} from './bump-version.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -17,7 +23,9 @@ function run(cmd, args, options = {}) {
   });
   if (res.error) throw res.error;
   if (res.status !== 0) {
-    process.exit(res.status ?? 1);
+    const err = new Error(`Command failed with exit code ${res.status ?? 1}: ${cmd}`);
+    err.exitCode = res.status ?? 1;
+    throw err;
   }
 }
 
@@ -115,22 +123,23 @@ function checkWinRuntime(allowMissing = false) {
 function main() {
   const extraArgs = process.argv.slice(2);
   const skipBuild = extraArgs.includes('--skip-build');
+  const noBump = extraArgs.includes('--no-bump') || process.env.DRAMACUT_NO_BUMP === '1';
+  const keepIntermediates =
+    extraArgs.includes('--keep-intermediates') ||
+    extraArgs.includes('--dir') ||
+    process.env.DRAMACUT_KEEP_INTERMEDIATES === '1';
   const allowMissingRuntime =
     extraArgs.includes('--allow-missing-runtime') ||
     process.env.DRAMACUT_ALLOW_MISSING_RUNTIME === '1';
   const builderExtraArgs = extraArgs.filter(
-    (arg) => arg !== '--skip-build' && arg !== '--allow-missing-runtime'
+    (arg) =>
+      arg !== '--skip-build' &&
+      arg !== '--allow-missing-runtime' &&
+      arg !== '--no-bump' &&
+      arg !== '--keep-intermediates'
   );
 
   checkWinRuntime(allowMissingRuntime);
-
-  if (!skipBuild) {
-    if (process.platform === 'win32') {
-      run(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'npm', 'run', 'build']);
-    } else {
-      run('npm', ['run', 'build']);
-    }
-  }
 
   // Invoke electron-builder JS CLI directly through Node so spaces in ROOT path never fail on Windows (BUG-072)
   const builderCli = path.join(ROOT, 'node_modules', 'electron-builder', 'cli.js');
@@ -171,8 +180,56 @@ function main() {
     }
   }
 
+  let versionBump = null;
+  if (!noBump) {
+    versionBump = bumpPackageVersion();
+    console.log(`[dist:win] 版本号已自动递增：${versionBump.previousVersion} -> ${versionBump.nextVersion}`);
+  }
+
+  const targetVersion = versionBump ? versionBump.nextVersion : getCurrentVersion();
+  const { relDir: releaseRelDir, absDir: releaseAbsDir } = getVersionReleaseDir(targetVersion);
+  const hasCustomOutput = builderExtraArgs.some((arg) => arg.startsWith('-c.directories.output='));
+  const releaseDirExisted = fs.existsSync(releaseAbsDir);
+  if (!hasCustomOutput) {
+    args.push(`-c.directories.output=${releaseRelDir}`);
+  }
+
+  let failed = false;
   try {
+    if (!skipBuild) {
+      if (process.platform === 'win32') {
+        run(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'npm', 'run', 'build']);
+      } else {
+        run('npm', ['run', 'build']);
+      }
+    }
+
     run(process.execPath, args, { env });
+
+    if (!hasCustomOutput) {
+      const { removed, kept } = cleanReleaseIntermediates(releaseAbsDir, { keepIntermediates });
+      if (removed.length > 0) {
+        console.log(`[dist:win] 已清理构建中间产物：${removed.join(', ')}`);
+      }
+      console.log(`[dist:win] 输出目录：${releaseRelDir}/（${kept.join('、') || '空'}）`);
+    }
+  } catch (err) {
+    failed = true;
+    if (versionBump) {
+      versionBump.rollback();
+      console.error(`[dist:win] 打包失败，版本号已自动回滚为 ${versionBump.previousVersion}`);
+    }
+    if (!hasCustomOutput && !releaseDirExisted && fs.existsSync(releaseAbsDir)) {
+      try {
+        fs.rmSync(releaseAbsDir, { recursive: true, force: true });
+      } catch {
+        // ignore cleanup error
+      }
+    }
+    if (err && typeof err.exitCode === 'number') {
+      process.exit(err.exitCode);
+    }
+    throw err;
   } finally {
     if (tempNsisDir) {
       try {
@@ -180,6 +237,9 @@ function main() {
       } catch {
         // ignore cleanup error
       }
+    }
+    if (!failed && versionBump) {
+      console.log(`[dist:win] 打包完成，当前版本：${versionBump.nextVersion}`);
     }
   }
 }

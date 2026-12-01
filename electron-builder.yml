@@ -3,7 +3,7 @@ productName: 幕剪
 copyright: Copyright © 2026 DramaCut Studio
 afterPack: scripts/after-pack-common.cjs
 directories:
-  output: release
+  output: release/v${version}
   buildResources: resources
 files:
   - out/**
@@ -96,3 +96,4 @@ nsis:
   deleteAppDataOnUninstall: false
   createDesktopShortcut: true
   createStartMenuShortcut: true
+  differentialPackage: false

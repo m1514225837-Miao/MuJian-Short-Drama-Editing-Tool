@@ -959,10 +959,32 @@ describe('QA P0 & P1 Production Regression Suite', () => {
   });
 
   it('enforces API secret origin binding, HTTPS for remote endpoints, Bailian region validation, media library deletion/lock guards, protocol confinement & Whisper size check', async () => {
-    // 1. Plaintext HTTP rejected for remote hosts, allowed for loopback
+    // 1. Plaintext HTTP rejected for public/metadata hosts, allowed for loopback & private LAN hosts
     expect(() => resolveOpenAIEndpoint('http://evil.example.com/v1', 'models', 'OpenAI')).toThrow('HTTPS');
+    expect(() => resolveOpenAIEndpoint('http://8.8.8.8:3425/v1', 'models', 'Magpie')).toThrow('HTTPS');
+    expect(() => resolveOpenAIEndpoint('http://169.254.169.254/v1', 'models', 'Magpie')).toThrow('HTTPS');
+    expect(() => resolveOpenAIEndpoint('http://172.32.0.1:3425/v1', 'models', 'Magpie')).toThrow('HTTPS');
+    expect(() => resolveOpenAIEndpoint('http://0.0.0.0:3425/v1', 'models', 'Magpie')).toThrow('HTTPS');
     expect(resolveOpenAIEndpoint('http://127.0.0.1:3425/v1', 'models', 'Magpie')).toBe(
       'http://127.0.0.1:3425/v1/models'
+    );
+    expect(resolveOpenAIEndpoint('http://192.168.0.136:3425/v1', 'models', 'Magpie')).toBe(
+      'http://192.168.0.136:3425/v1/models'
+    );
+    expect(resolveOpenAIEndpoint('http://10.0.0.12:3425/v1', 'models', 'Magpie')).toBe(
+      'http://10.0.0.12:3425/v1/models'
+    );
+    expect(resolveOpenAIEndpoint('http://172.16.8.5:3425/v1', 'models', 'Magpie')).toBe(
+      'http://172.16.8.5:3425/v1/models'
+    );
+    expect(resolveOpenAIEndpoint('http://100.64.0.9:3425/v1', 'models', 'Magpie')).toBe(
+      'http://100.64.0.9:3425/v1/models'
+    );
+    expect(resolveOpenAIEndpoint('http://studio-mac.local:3425/v1', 'models', 'Magpie')).toBe(
+      'http://studio-mac.local:3425/v1/models'
+    );
+    expect(resolveOpenAIEndpoint('http://[fd00::1]:3425/v1', 'models', 'Magpie')).toBe(
+      'http://[fd00::1]:3425/v1/models'
     );
 
     // 2. Bailian invalid region rejected
