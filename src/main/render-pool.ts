@@ -143,7 +143,8 @@ export async function runConcurrentPool<T, R>(
   let nextIndex = 0;
   let activeCount = 0;
   let peakConcurrency = 0;
-  let fatalError: unknown = null;
+  let hasFatalError = false;
+  let fatalError: unknown = undefined;
   let stopped = false;
 
   const poolAC = new AbortController();
@@ -178,7 +179,7 @@ export async function runConcurrentPool<T, R>(
           reject(new DOMException('已取消', 'AbortError'));
           return;
         }
-        if (fatalError !== null) {
+        if (hasFatalError) {
           reject(fatalError);
           return;
         }
@@ -208,13 +209,16 @@ export async function runConcurrentPool<T, R>(
                 stopped = true;
                 return;
               }
-              if (poolAC.signal.aborted && fatalError !== null && (err as Error)?.name === 'AbortError') {
+              if (poolAC.signal.aborted && hasFatalError && (err as Error)?.name === 'AbortError') {
                 stopped = true;
                 return;
               }
               errors.push({ index: idx, item, error: err });
               if (!options?.continueOnError) {
-                if (fatalError === null) fatalError = err;
+                if (!hasFatalError) {
+                  hasFatalError = true;
+                  fatalError = err;
+                }
                 stopped = true;
                 if (!poolAC.signal.aborted) {
                   poolAC.abort(err);

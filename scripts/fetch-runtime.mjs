@@ -71,12 +71,16 @@ function main() {
         console.log(`Copied ${binName} -> ${dst}`);
       }
     }
-    // On Windows, companion .dll files (e.g. whisper.dll, ggml*.dll) must live next to .exe in bin/
+    // On Windows, companion .dll files (e.g. whisper.dll, ggml*.dll) must live next to .exe in bin/ (deduplicated — QA-P2-12)
     if (platform.startsWith('win32-')) {
+      const copiedDlls = new Set();
       for (const searchDir of [absFrom, path.join(absFrom, 'bin'), path.join(absFrom, 'lib')]) {
         if (!fs.existsSync(searchDir)) continue;
         for (const entry of fs.readdirSync(searchDir, { withFileTypes: true })) {
           if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.dll')) continue;
+          const dllKey = entry.name.toLowerCase();
+          if (copiedDlls.has(dllKey)) continue;
+          copiedDlls.add(dllKey);
           const src = path.join(searchDir, entry.name);
           const dst = path.join(binDir, entry.name);
           fs.copyFileSync(src, dst);
@@ -90,6 +94,8 @@ function main() {
       fs.mkdirSync(libDst, { recursive: true });
       for (const file of fs.readdirSync(libSrc)) {
         if (file.startsWith('.')) continue;
+        // Avoid duplicating Windows .dll files into lib/ since they are already placed beside .exe in bin/ (QA-P2-12)
+        if (platform.startsWith('win32-') && file.toLowerCase().endsWith('.dll')) continue;
         const src = path.join(libSrc, file);
         const dst = path.join(libDst, file);
         const lstat = fs.lstatSync(src);
@@ -133,7 +139,7 @@ function main() {
     if (platform === `${process.platform}-${process.arch}` && !missing.includes(spec.binaries[0])) {
       try {
         const out = execFileSync(path.join(binDir, spec.binaries[0]), ['-version'], { encoding: 'utf8' });
-        console.log(out.split('\n')[0]);
+        console.log(out.split(/\r?\n/)[0]);
       } catch {
         // ignore
       }

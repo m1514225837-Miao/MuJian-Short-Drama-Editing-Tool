@@ -6,7 +6,12 @@ import type { EffectsFontItem, EffectsFontsSnapshot } from '../shared/types';
 import { fontCssFamilyForId } from '../shared/effects-v2';
 import { renameFileWithRetrySync } from './disk-and-secrets';
 import { moveToTrashOrDelete, uniqueDestinationPath } from './media-library-fs';
-import { readJsonFileStripBom, validateFontMagicBytes } from './security-utils';
+import {
+  isPathUnderRoot,
+  normalizePathForCompare,
+  readJsonFileStripBom,
+  validateFontMagicBytes
+} from './security-utils';
 
 export const FONTS_FOLDER_NAME = '字体';
 export const PORTABLE_FONTS_META_FILENAME = '.dramacut-fonts.json';
@@ -37,7 +42,8 @@ function safeRealpath(target: string): string {
 }
 
 function toPosixRelative(from: string, to: string): string {
-  return path.relative(from, to).split(path.sep).join('/');
+  // Normalize to Unicode NFC so macOS NFD filenames match NFC/Windows font IDs seamlessly (QA-P2-14)
+  return path.relative(from, to).split(path.sep).join('/').normalize('NFC');
 }
 
 function naturalCompare(a: string, b: string): number {
@@ -597,14 +603,12 @@ export function importFontsToLibrary(
       return;
     }
 
-    // Already inside the fonts library directory
-    const relCheck = toPosixRelative(stdDir, stdSrc);
+    // Already inside the fonts library directory (case-insensitive safe on macOS/Windows)
     if (
-      relCheck &&
-      relCheck !== '..' &&
-      !relCheck.startsWith('../') &&
-      !path.isAbsolute(relCheck)
+      isPathUnderRoot(stdSrc, stdDir) &&
+      normalizePathForCompare(stdSrc) !== normalizePathForCompare(stdDir)
     ) {
+      const relCheck = toPosixRelative(stdDir, stdSrc);
       duplicateCount += 1;
       importedFontIds.push(relCheck);
       return;

@@ -9,6 +9,8 @@ files:
   - out/**
   - package.json
   - resources/icons/icon.png
+  - "!**/.DS_Store"
+  - "!**/Thumbs.db"
 extraResources:
   - from: resources/预置素材
     to: 预置素材
@@ -17,8 +19,14 @@ extraResources:
       - "!**/*.txt"
       - "!**/*.md"
       - "!**/.*"
+      - "!**/.DS_Store"
+      - "!**/Thumbs.db"
   - from: resources/第三方许可
     to: 第三方许可
+    filter:
+      - "**/*"
+      - "!**/.DS_Store"
+      - "!**/Thumbs.db"
   - from: resources/icons
     to: icons
     filter:
@@ -41,6 +49,8 @@ mac:
       filter:
         - "**/*"
         - "!.gitkeep"
+        - "!**/.DS_Store"
+        - "!**/Thumbs.db"
   target:
     - dmg
     - zip
@@ -52,6 +62,8 @@ win:
       filter:
         - "**/*"
         - "!.gitkeep"
+        - "!**/.DS_Store"
+        - "!**/Thumbs.db"
   target:
     - target: nsis
       arch:
@@ -68,6 +80,8 @@ linux:
       filter:
         - "**/*"
         - "!.gitkeep"
+        - "!**/.DS_Store"
+        - "!**/Thumbs.db"
   target:
     - target: AppImage
       arch:

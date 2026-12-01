@@ -27,8 +27,10 @@ import type {
 import { getCrashLogsFolder, resolveAppIconPath, resolveTrayIconPath } from './paths';
 import {
   isSensitiveAppMetadataFile,
+  isSymlinkPath,
   isUncPath,
-  redactSensitiveText
+  redactSensitiveText,
+  resolveCanonicalPathAllowMissing
 } from './security-utils';
 import { StudioController } from './studio-controller';
 import { DesktopLifecycleCoordinator, type TrayMenuItemSpec } from './tray-and-lifecycle';
@@ -37,6 +39,7 @@ import {
   MIN_WINDOW_WIDTH,
   loadWindowState,
   normalizeRestoredWindowBounds,
+  resolveEffectiveMinWindowSize,
   saveWindowState,
   type DisplayWorkArea
 } from './window-state';
@@ -218,10 +221,16 @@ function registerMediaProtocol(): void {
       }
       const resolvedPath = path.resolve(rawPath);
       const rawExt = path.extname(resolvedPath).slice(1).toLowerCase();
-      if (!ALLOWED_PROTOCOL_EXTS.has(rawExt)) {
+      // Authorize BEFORE probing disk existence so unauthorized paths uniformly return 403
+      // without exposing a 403-vs-404 file existence side-channel (QA-P2-08)
+      if (
+        !ALLOWED_PROTOCOL_EXTS.has(rawExt) ||
+        isSensitiveAppMetadataFile(resolvedPath) ||
+        !studio.isAllowedMediaProtocolPath(resolvedPath)
+      ) {
         return new Response('Forbidden', { status: 403, headers: baseHeaders });
       }
-      // Resolve symlink realpath BEFORE checking real extension & authorization (BUG-061)
+      // Resolve symlink realpath and re-verify extension & authorization against TOCTOU symlink swaps (BUG-061)
       let realPath: string;
       let stat: fs.Stats;
       try {
@@ -887,6 +896,9 @@ function setupApplicationMenu(): void {
                     rendererCrashTimestamps.length = 0;
                     loadRendererEntry(mainWindow);
                   }
+                })
+                .catch((err) => {
+                  appendCrashLog('RELOAD_DIALOG_ERROR', err instanceof Error ? err.message : String(err));
                 });
               return;
             }
@@ -984,7 +996,10 @@ function registerIPC(ctrl: StudioController): void {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     on: (channel: string, listener: (event: Electron.IpcMainEvent, ...args: any[]) => void) => {
       ipcMain.on(channel, (event, ...args) => {
-        if (!isTrustedIpcSender(event)) return;
+        if (!isTrustedIpcSender(event)) {
+          event.returnValue = false;
+          return;
+        }
         listener(event, ...args);
       });
     }
@@ -1065,6 +1080,34 @@ function registerIPC(ctrl: StudioController): void {
     toMediaURL(await ctrl.renderCompatibleTimelinePreview(clips, res))
   );
 
+  safeIpc.on('studio:authorizeDroppedPath', (event, rawPath: unknown) => {
+    try {
+      const trimmed = typeof rawPath === 'string' ? rawPath.trim() : '';
+      if (!trimmed || trimmed.includes('\0') || isUncPath(trimmed)) {
+        event.returnValue = false;
+        return;
+      }
+      const resolved = path.resolve(trimmed);
+      if (isSymlinkPath(resolved)) {
+        event.returnValue = false;
+        return;
+      }
+      const canonical = resolveCanonicalPathAllowMissing(resolved);
+      if (isSensitiveAppMetadataFile(resolved) || isSensitiveAppMetadataFile(canonical)) {
+        event.returnValue = false;
+        return;
+      }
+      const st = fs.lstatSync(canonical);
+      if (st.isDirectory()) {
+        ctrl.authorizeReadFolderPath(canonical);
+      } else if (st.isFile()) {
+        ctrl.authorizeOpenPath(canonical);
+      }
+      event.returnValue = true;
+    } catch {
+      event.returnValue = false;
+    }
+  });
   safeIpc.handle('studio:pickFilesOrFolders', (_, opts) => ctrl.pickFilesOrFolders(opts));
   safeIpc.handle('studio:pickSavePath', (_, defName, folder) => ctrl.pickSavePath(defName, folder));
   safeIpc.handle('studio:openInFileManager', (_, target, reveal) =>
@@ -1600,14 +1643,16 @@ function isAllowedRendererNavigation(targetUrl: string): boolean {
 
 function loadRendererEntry(win: BrowserWindow): void {
   if (win.isDestroyed()) return;
-  if (DEV_RENDERER_URL) {
-    void win.loadURL(DEV_RENDERER_URL);
-  } else {
-    void win.loadFile(path.join(__dirname, '../renderer/index.html'));
-  }
+  const loader = DEV_RENDERER_URL
+    ? win.loadURL(DEV_RENDERER_URL)
+    : win.loadFile(path.join(__dirname, '../renderer/index.html'));
+  void loader.catch((err) => {
+    appendCrashLog('LOAD_RENDERER_ERROR', err instanceof Error ? err.message : String(err));
+  });
 }
 
 let windowBoundsSaveTimer: NodeJS.Timeout | null = null;
+let renderCrashReloadTimer: NodeJS.Timeout | null = null;
 let lastAppliedWindowBgColor = '';
 
 function resolveEffectiveDarkMode(): boolean {
@@ -1685,7 +1730,15 @@ function schedulePersistMainWindowBounds(win: BrowserWindow): void {
 
 function ensureMainWindowOnVisibleDisplay(): void {
   if (!mainWindow || mainWindow.isDestroyed()) return;
-  if (mainWindow.isMinimized() || mainWindow.isFullScreen()) return;
+  const displays = getDisplayWorkAreas();
+  try {
+    const effMin = resolveEffectiveMinWindowSize(displays, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
+    mainWindow.setMinimumSize(effMin.minWidth, effMin.minHeight);
+  } catch {
+    // ignore minimum size update failure
+  }
+  // Never un-maximize a maximized or fullscreen window on display-metrics-changed (QA-P2-09)
+  if (mainWindow.isMinimized() || mainWindow.isFullScreen() || mainWindow.isMaximized()) return;
   try {
     const current = mainWindow.getNormalBounds();
     const normalized = normalizeRestoredWindowBounds(
@@ -1695,7 +1748,7 @@ function ensureMainWindowOnVisibleDisplay(): void {
         width: current.width,
         height: current.height
       },
-      getDisplayWorkAreas()
+      displays
     );
     if (
       normalized.x !== undefined &&
@@ -1724,7 +1777,9 @@ function createWindow(): void {
   lastAppliedWindowBgColor = initialBg;
 
   const savedState = loadWindowState(studio?.storageRoot);
-  const restored = normalizeRestoredWindowBounds(savedState, getDisplayWorkAreas());
+  const displays = getDisplayWorkAreas();
+  const restored = normalizeRestoredWindowBounds(savedState, displays);
+  const effMin = resolveEffectiveMinWindowSize(displays, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT);
 
   const win = new BrowserWindow({
     ...(restored.x !== undefined && restored.y !== undefined
@@ -1732,8 +1787,8 @@ function createWindow(): void {
       : {}),
     width: restored.width,
     height: restored.height,
-    minWidth: MIN_WINDOW_WIDTH,
-    minHeight: MIN_WINDOW_HEIGHT,
+    minWidth: effMin.minWidth,
+    minHeight: effMin.minHeight,
     title: '幕剪 · 竖屏短剧剪辑台',
     backgroundColor: initialBg,
     ...(appIconPath ? { icon: appIconPath } : {}),
@@ -1804,6 +1859,14 @@ function createWindow(): void {
   });
 
   win.on('closed', () => {
+    if (windowBoundsSaveTimer) {
+      clearTimeout(windowBoundsSaveTimer);
+      windowBoundsSaveTimer = null;
+    }
+    if (renderCrashReloadTimer) {
+      clearTimeout(renderCrashReloadTimer);
+      renderCrashReloadTimer = null;
+    }
     if (mainWindow === win) {
       mainWindow = null;
       rendererReadyForMenuCommands = false;
@@ -1848,7 +1911,9 @@ function createWindow(): void {
     rendererCrashTimestamps.push(now);
 
     if (rendererCrashTimestamps.length <= 2) {
-      setTimeout(() => {
+      if (renderCrashReloadTimer) clearTimeout(renderCrashReloadTimer);
+      renderCrashReloadTimer = setTimeout(() => {
+        renderCrashReloadTimer = null;
         if (!win.isDestroyed()) loadRendererEntry(win);
       }, 250);
       return;
@@ -1868,6 +1933,9 @@ function createWindow(): void {
           rendererCrashTimestamps.length = 0;
           loadRendererEntry(win);
         }
+      })
+      .catch((err) => {
+        appendCrashLog('CRASH_DIALOG_ERROR', err instanceof Error ? err.message : String(err));
       });
   });
 
@@ -1973,7 +2041,11 @@ if (!gotSingleInstanceLock) {
         syncPowerSaveBlocker();
         lifecycle?.syncStatus();
         if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('studio:jobProgress', progress);
+          try {
+            mainWindow.webContents.send('studio:jobProgress', progress);
+          } catch {
+            // Ignore race if BrowserWindow / webContents is destroyed mid-emit (QA-P1-07)
+          }
         }
       }
     });
@@ -2021,6 +2093,8 @@ if (!gotSingleInstanceLock) {
     app.on('activate', () => {
       showAndFocusMainWindow();
     });
+  }).catch((err) => {
+    appendCrashLog('APP_STARTUP_ERROR', err instanceof Error ? err.stack || err.message : String(err));
   });
 }
 
@@ -2036,6 +2110,10 @@ app.on('will-quit', () => {
   if (windowBoundsSaveTimer) {
     clearTimeout(windowBoundsSaveTimer);
     windowBoundsSaveTimer = null;
+  }
+  if (renderCrashReloadTimer) {
+    clearTimeout(renderCrashReloadTimer);
+    renderCrashReloadTimer = null;
   }
   lifecycle?.dispose();
   lifecycle = null;

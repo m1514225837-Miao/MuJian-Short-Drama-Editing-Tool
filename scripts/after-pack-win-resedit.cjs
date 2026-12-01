@@ -35,7 +35,7 @@ module.exports = async function afterPackWinResedit(context) {
     path.resolve(context.packager.projectDir, 'resources', 'icons', 'icon.ico');
 
   const exeBuffer = fs.readFileSync(exePath);
-  const exe = NtExecutable.from(exeBuffer);
+  const exe = NtExecutable.from(exeBuffer, { ignoreCert: true });
   const res = NtExecutableResource.from(exe);
 
   const hadIntegrity = res.entries.some((e) => e.type === 'INTEGRITY' && e.id === 'ELECTRONASAR');

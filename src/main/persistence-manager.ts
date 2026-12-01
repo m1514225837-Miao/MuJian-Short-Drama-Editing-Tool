@@ -159,6 +159,7 @@ export class LibraryPersistenceScheduler {
   private rerunRequested = false;
   private totalWrites = 0;
   private syncEpoch = 0;
+  private hasScheduledSinceInit = false;
   private disposed = false;
   // Store 64-byte SHA-256 digest instead of pinning a multi-MB formatted JSON copy in V8 heap (BUG-053)
   private lastCommittedHash: string | null = null;
@@ -191,6 +192,7 @@ export class LibraryPersistenceScheduler {
 
   schedule(): void {
     if (this.disposed || this.isLocked()) return;
+    this.hasScheduledSinceInit = true;
     if (this.debounceMs <= 0) {
       this.writeSyncNow();
       return;
@@ -226,13 +228,17 @@ export class LibraryPersistenceScheduler {
       if (this.lastCommittedHash === null) {
         const libPath = path.join(this.storageRoot, 'library.json');
         if (!fs.existsSync(libPath)) {
-          return;
-        }
-        try {
-          const onDisk = fs.readFileSync(libPath, 'utf8');
-          this.lastCommittedHash = LibraryPersistenceScheduler.hashJson(onDisk);
-        } catch {
-          return;
+          if (!this.hasScheduledSinceInit) {
+            return;
+          }
+          // Prior scheduled async write never succeeded; must flush synchronously on exit (QA-P1-05)
+        } else {
+          try {
+            const onDisk = fs.readFileSync(libPath, 'utf8');
+            this.lastCommittedHash = LibraryPersistenceScheduler.hashJson(onDisk);
+          } catch {
+            // Unreadable on-disk file: proceed to overwrite with healthy in-memory state instead of silently dropping data
+          }
         }
       }
       try {
@@ -241,7 +247,10 @@ export class LibraryPersistenceScheduler {
         this.onError?.(err);
         return;
       }
-      if (LibraryPersistenceScheduler.hashJson(currentJson) === this.lastCommittedHash) {
+      if (
+        this.lastCommittedHash !== null &&
+        LibraryPersistenceScheduler.hashJson(currentJson) === this.lastCommittedHash
+      ) {
         return;
       }
     }
@@ -326,8 +335,9 @@ export class LibraryPersistenceScheduler {
         }
       })
       .catch((err) => {
-        // Suppress transient errors from superseded writes
+        // Restore dirty flag on non-superseded write failure so flushSync() / dispose() retries persisting instead of dropping data (QA-P1-05)
         if (this.syncEpoch === capturedEpoch) {
+          this.dirty = true;
           this.onError?.(err);
         }
       })
@@ -338,7 +348,7 @@ export class LibraryPersistenceScheduler {
         // If flushSync ran while async rename was already on libuv thread, converge disk to newest state
         const supersededAfterStart = this.syncEpoch !== capturedEpoch && !this.disposed;
         if (
-          (this.dirty || this.rerunRequested || supersededAfterStart) &&
+          (this.rerunRequested || supersededAfterStart) &&
           !this.timer &&
           !this.isLocked() &&
           !this.disposed

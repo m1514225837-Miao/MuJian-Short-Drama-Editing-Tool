@@ -348,24 +348,28 @@ export function computeDedupTrimWindow(
   recipe: DedupRecipe,
   fps = 30
 ): { start: number; duration: number } {
-  if (!recipe.enabled || duration < 0.7) {
-    return { start, duration };
+  const safeStart = Number.isFinite(start) ? Math.max(0, start) : 0;
+  const safeDuration = Number.isFinite(duration) ? Math.max(0, duration) : 0;
+  // Guard fps <= 0 / NaN / Infinity so division never yields NaN or Infinity (QA-P2-18)
+  const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
+  if (!recipe.enabled || safeDuration < 0.7) {
+    return { start: safeStart, duration: safeDuration };
   }
-  const rawHeadSec = recipe.trimHeadFrames / fps;
-  const rawTailSec = recipe.trimTailFrames / fps;
+  const rawHeadSec = recipe.trimHeadFrames / safeFps;
+  const rawTailSec = recipe.trimTailFrames / safeFps;
   const rawTotalTrim = rawHeadSec + rawTailSec;
   // Cap subtle dedup frame trim to <= 3% of clip duration so short 2s clips don't lose >6% before speed scaling (BUG-024)
-  const maxSafeTrim = Math.max(0, duration * 0.03);
+  const maxSafeTrim = Math.max(0, safeDuration * 0.03);
   const scale = rawTotalTrim > maxSafeTrim && rawTotalTrim > 0 ? maxSafeTrim / rawTotalTrim : 1;
   const headSec = rawHeadSec * scale;
   const tailSec = rawTailSec * scale;
   const totalTrim = headSec + tailSec;
-  if (totalTrim <= 0.001 || duration - totalTrim < 0.45) {
-    return { start, duration };
+  if (totalTrim <= 0.001 || safeDuration - totalTrim < 0.45) {
+    return { start: safeStart, duration: safeDuration };
   }
   return {
-    start: Number((start + headSec).toFixed(3)),
-    duration: Number((duration - totalTrim).toFixed(3))
+    start: Number((safeStart + headSec).toFixed(3)),
+    duration: Number((safeDuration - totalTrim).toFixed(3))
   };
 }
 

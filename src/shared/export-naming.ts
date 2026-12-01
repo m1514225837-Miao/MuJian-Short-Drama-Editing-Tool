@@ -259,8 +259,13 @@ export function sanitizeNameSegment(
     }
   }
   if (clean && WINDOWS_RESERVED_NAME_RE.test(clean)) {
-    clean = `_${clean}`;
-    clean = truncateCodePoints(clean, maxChars > 0 ? maxChars : 0, 220) || '_file';
+    const prefixed = truncateCodePoints(`_${clean}`, maxChars > 0 ? maxChars : 0, 220);
+    // Strip trailing dots/spaces/separators only (preserving leading '_' escape prefix — QA-P1-20)
+    let end = prefixed.length;
+    while (end > 1 && isTokenTrimChar(prefixed.charCodeAt(end - 1))) {
+      end -= 1;
+    }
+    clean = end > 1 ? prefixed.slice(0, end) : '_file';
   }
   return clean;
 }

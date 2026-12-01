@@ -31,6 +31,8 @@ export const EXPORT_RESOLUTIONS: ExportResolution[] = [
   '720×1280 标准竖屏'
 ];
 
+export const MAX_EXPORT_DIMENSION = 4096;
+
 export function resolveExportDimensions(
   res: ExportResolution,
   fallbackWidth: number,
@@ -38,10 +40,17 @@ export function resolveExportDimensions(
 ): { width: number; height: number } {
   if (res === '1080×1920 高清竖屏') return { width: 1080, height: 1920 };
   if (res === '720×1280 标准竖屏') return { width: 720, height: 1280 };
-  const safeW = Number.isFinite(fallbackWidth) && fallbackWidth > 0 ? fallbackWidth : 1080;
-  const safeH = Number.isFinite(fallbackHeight) && fallbackHeight > 0 ? fallbackHeight : 1920;
-  const evenW = Math.max(2, Math.floor(Math.max(2, safeW) / 2) * 2);
-  const evenH = Math.max(2, Math.floor(Math.max(2, safeH) / 2) * 2);
+  let safeW = Number.isFinite(fallbackWidth) && fallbackWidth > 0 ? fallbackWidth : 1080;
+  let safeH = Number.isFinite(fallbackHeight) && fallbackHeight > 0 ? fallbackHeight : 1920;
+  // Scale down proportionally to <= 4096px so offscreen Canvas (capped at 4096) & FFmpeg crop/subtitles always match (QA-P1-14)
+  const maxDim = Math.max(safeW, safeH);
+  if (maxDim > MAX_EXPORT_DIMENSION) {
+    const ratio = MAX_EXPORT_DIMENSION / maxDim;
+    safeW *= ratio;
+    safeH *= ratio;
+  }
+  const evenW = Math.max(2, Math.min(MAX_EXPORT_DIMENSION, Math.floor(Math.max(2, safeW) / 2) * 2));
+  const evenH = Math.max(2, Math.min(MAX_EXPORT_DIMENSION, Math.floor(Math.max(2, safeH) / 2) * 2));
   return { width: evenW, height: evenH };
 }
 
@@ -1438,6 +1447,7 @@ export type QueuedJobKind =
       folder: string;
       summaryLabel: string;
       autoSendToStitchSlotID?: string | null;
+      cleanupFolderIfEmpty?: boolean;
     }
   | {
       kind: 'transcribeEffectsSubtitles';

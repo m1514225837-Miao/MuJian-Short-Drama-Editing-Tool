@@ -28,10 +28,10 @@ function makeUUID(): string {
 }
 
 export function clipLength(clip: Pick | Clip): number {
-  if ('pick' in clip) {
-    return Math.max(0, clip.pick.end - clip.pick.start);
-  }
-  return Math.max(0, clip.end - clip.start);
+  const startRaw = 'pick' in clip ? clip.pick?.start : clip?.start;
+  const endRaw = 'pick' in clip ? clip.pick?.end : clip?.end;
+  if (!Number.isFinite(startRaw) || !Number.isFinite(endRaw)) return 0;
+  return Math.max(0, endRaw - startRaw);
 }
 
 export function projectDuration(clips: Clip[]): number {

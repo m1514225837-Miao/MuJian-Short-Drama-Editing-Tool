@@ -29,8 +29,8 @@ import {
 } from '../shared/ai-pricing';
 import { NarrativeRoleResolver } from '../shared/episode-parser';
 import { clock, pathBasename } from '../shared/theme';
-import { createTempWorkDir, renameFileWithRetrySync } from './disk-and-secrets';
-import { extractAudioWAV, runTool } from './media-engine';
+import { cleanupTempWorkDir, createTempWorkDir, renameFileWithRetrySync } from './disk-and-secrets';
+import { assertSufficientDiskSpace, extractAudioWAV, runTool } from './media-engine';
 import { getStorageRoot } from './paths';
 import {
   isPathUnderRoot,
@@ -39,6 +39,11 @@ import {
 } from './security-utils';
 
 export type HttpTransport = (url: string, init?: RequestInit) => Promise<Response>;
+
+function safeNonNegTokenCount(raw: unknown): number {
+  const n = typeof raw === 'number' ? raw : typeof raw === 'string' && raw.trim() ? Number(raw) : 0;
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
 
 export class ContentInspectionError extends Error {
   constructor(message: string) {
@@ -198,11 +203,16 @@ export function decodeJSONObject<T>(raw: string): T | null {
 
 function parseJSONResponse<T>(buf: Buffer, serviceLabel: string): T {
   const text = buf.toString('utf8');
+  let parsed: unknown;
   try {
-    return JSON.parse(text) as T;
+    parsed = JSON.parse(text);
   } catch {
     throw new Error(`${serviceLabel} 返回了非 JSON 响应，请检查接口地址或代理配置。`);
   }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`${serviceLabel} 返回了无效的 JSON 对象结构，请检查接口地址或代理配置。`);
+  }
+  return parsed as T;
 }
 
 export function redactSensitive(raw: string): string {
@@ -908,8 +918,8 @@ export class AIService {
       .map((c) => c.text ?? '')
       .join('');
     const decoded = decodeJSONObject<{ picks?: unknown }>(text);
-    const input = root.usage?.input_tokens ?? 0;
-    const output = root.usage?.output_tokens ?? 0;
+    const input = safeNonNegTokenCount(root.usage?.input_tokens);
+    const output = safeNonNegTokenCount(root.usage?.output_tokens);
     if (root.status !== 'completed' || !decoded || !Array.isArray(decoded.picks) || !root.usage) {
       const msg = '模型未返回完整的剪辑建议。本次请求可能已计费，已保留上一阶段。';
       if (root.usage && (input > 0 || output > 0)) {
@@ -1002,8 +1012,8 @@ export class AIService {
       .filter((c) => c.type === 'output_text')
       .map((c) => c.text ?? '')
       .join('');
-    const input = root.usage?.input_tokens ?? 0;
-    const output = root.usage?.output_tokens ?? 0;
+    const input = safeNonNegTokenCount(root.usage?.input_tokens);
+    const output = safeNonNegTokenCount(root.usage?.output_tokens);
     const pricing = resolveVisionModelPricing({
       provider: 'OpenAI',
       model,
@@ -1239,7 +1249,10 @@ export class MagpieService {
     return out;
   }
 
-  private static parseResponsesText(data: Buffer): { text: string; input: number; output: number; cost: number } {
+  private static parseResponsesText(
+    data: Buffer,
+    computeCostFn: (input: number, output: number) => number
+  ): { text: string; input: number; output: number; cost: number } {
     try {
       const root = JSON.parse(data.toString('utf8')) as Record<string, unknown>;
       const completed = root.status == null || root.status === 'completed';
@@ -1249,10 +1262,10 @@ export class MagpieService {
         .filter((p) => p.type === 'output_text' || p.type === 'text')
         .map((p) => p.text ?? '');
       const combined = texts.length > 0 ? texts.join('') : String(root.output_text ?? '');
-      const usage = root.usage as Record<string, number> | undefined;
-      const input = usage?.input_tokens ?? usage?.prompt_tokens ?? 0;
-      const output = usage?.output_tokens ?? usage?.completion_tokens ?? 0;
-      const cost = input * 0.75e-6 + output * 4.5e-6;
+      const usage = root.usage as Record<string, unknown> | undefined;
+      const input = safeNonNegTokenCount(usage?.input_tokens ?? usage?.prompt_tokens);
+      const output = safeNonNegTokenCount(usage?.output_tokens ?? usage?.completion_tokens);
+      const cost = computeCostFn(input, output);
       if (!completed || !combined) {
         if (input > 0 || output > 0) {
           throw new TruncatedUsageError(
@@ -1275,13 +1288,13 @@ export class MagpieService {
           .find((e) => e.response && typeof e.response === 'object')?.response as
           | Record<string, unknown>
           | undefined;
-        const fUsage = failResp?.usage as Record<string, number> | undefined;
-        const fi = fUsage?.input_tokens ?? fUsage?.prompt_tokens ?? 0;
-        const fo = fUsage?.output_tokens ?? fUsage?.completion_tokens ?? 0;
+        const fUsage = failResp?.usage as Record<string, unknown> | undefined;
+        const fi = safeNonNegTokenCount(fUsage?.input_tokens ?? fUsage?.prompt_tokens);
+        const fo = safeNonNegTokenCount(fUsage?.output_tokens ?? fUsage?.completion_tokens);
         if (fi > 0 || fo > 0) {
           throw new TruncatedUsageError(
             '模型网关未返回完整的剪辑建议。请确认所选模型支持视觉输入与结构化输出，已保留上一阶段。',
-            { input: fi, output: fo, cost: fi * 0.75e-6 + fo * 4.5e-6 }
+            { input: fi, output: fo, cost: computeCostFn(fi, fo) }
           );
         }
         throw new Error('模型网关未返回完整的剪辑建议。请确认所选模型支持视觉输入与结构化输出，已保留上一阶段。');
@@ -1296,10 +1309,10 @@ export class MagpieService {
           .filter((p) => p.type === 'output_text' || p.type === 'text')
           .map((p) => p.text ?? '');
         const combined = texts.length > 0 ? texts.join('') : String(root.output_text ?? '');
-        const usage = root.usage as Record<string, number> | undefined;
-        const input = usage?.input_tokens ?? usage?.prompt_tokens ?? 0;
-        const output = usage?.output_tokens ?? usage?.completion_tokens ?? 0;
-        const cost = input * 0.75e-6 + output * 4.5e-6;
+        const usage = root.usage as Record<string, unknown> | undefined;
+        const input = safeNonNegTokenCount(usage?.input_tokens ?? usage?.prompt_tokens);
+        const output = safeNonNegTokenCount(usage?.output_tokens ?? usage?.completion_tokens);
+        const cost = computeCostFn(input, output);
         if (!isDone) {
           if (input > 0 || output > 0) {
             throw new TruncatedUsageError(
@@ -1320,10 +1333,10 @@ export class MagpieService {
       const hasCompletionMarker =
         events.some((e) => e.type === 'response.completed' || e.type === 'response.done') ||
         /^data:\s*\[DONE\]\s*$/im.test(data.toString('utf8'));
-      const usage = ([...events].reverse().find((e) => e.usage)?.usage ?? {}) as Record<string, number>;
-      const input = usage.input_tokens ?? usage.prompt_tokens ?? 0;
-      const output = usage.output_tokens ?? usage.completion_tokens ?? 0;
-      const cost = input * 0.75e-6 + output * 4.5e-6;
+      const usage = ([...events].reverse().find((e) => e.usage)?.usage ?? {}) as Record<string, unknown>;
+      const input = safeNonNegTokenCount(usage.input_tokens ?? usage.prompt_tokens);
+      const output = safeNonNegTokenCount(usage.output_tokens ?? usage.completion_tokens);
+      const cost = computeCostFn(input, output);
       if (!deltas || !hasCompletionMarker) {
         if (input > 0 || output > 0) {
           throw new TruncatedUsageError('模型网关未返回完整的剪辑建议（流式响应被截断）。请重试。', {
@@ -1344,7 +1357,10 @@ export class MagpieService {
     return norm === '' || norm === 'stop' || norm === 'end_turn';
   }
 
-  private static parseChatText(data: Buffer): { text: string; input: number; output: number; cost: number } {
+  private static parseChatText(
+    data: Buffer,
+    computeCostFn: (input: number, output: number) => number
+  ): { text: string; input: number; output: number; cost: number } {
     try {
       const root = JSON.parse(data.toString('utf8')) as Record<string, unknown>;
       const choice = (root.choices as Array<Record<string, unknown>> | undefined)?.[0];
@@ -1356,10 +1372,10 @@ export class MagpieService {
           : Array.isArray(rawContent)
             ? rawContent.map((p: Record<string, unknown>) => String(p.text ?? '')).join('')
             : '';
-      const usage = root.usage as Record<string, number> | undefined;
-      const input = usage?.prompt_tokens ?? usage?.input_tokens ?? 0;
-      const output = usage?.completion_tokens ?? usage?.output_tokens ?? 0;
-      const cost = input * 0.75e-6 + output * 4.5e-6;
+      const usage = root.usage as Record<string, unknown> | undefined;
+      const input = safeNonNegTokenCount(usage?.prompt_tokens ?? usage?.input_tokens);
+      const output = safeNonNegTokenCount(usage?.completion_tokens ?? usage?.output_tokens);
+      const cost = computeCostFn(input, output);
       if (!finished || !text) {
         if (input > 0 || output > 0) {
           throw new TruncatedUsageError(
@@ -1375,9 +1391,9 @@ export class MagpieService {
       const events = MagpieService.sseObjects(data);
       const chunks: string[] = [];
       let finishReason: string | undefined;
-      let usage: Record<string, number> | undefined;
+      let usage: Record<string, unknown> | undefined;
       for (const ev of events) {
-        if (ev.usage) usage = ev.usage as Record<string, number>;
+        if (ev.usage) usage = ev.usage as Record<string, unknown>;
         const choice = (ev.choices as Array<Record<string, unknown>> | undefined)?.[0];
         if (typeof choice?.finish_reason === 'string' && choice.finish_reason.trim()) {
           finishReason = choice.finish_reason;
@@ -1391,9 +1407,9 @@ export class MagpieService {
           ? MagpieService.isCompleteFinishReason(finishReason)
           : hasDoneMarker;
       const combined = chunks.join('');
-      const input = usage?.prompt_tokens ?? usage?.input_tokens ?? 0;
-      const output = usage?.completion_tokens ?? usage?.output_tokens ?? 0;
-      const cost = input * 0.75e-6 + output * 4.5e-6;
+      const input = safeNonNegTokenCount(usage?.prompt_tokens ?? usage?.input_tokens);
+      const output = safeNonNegTokenCount(usage?.completion_tokens ?? usage?.output_tokens);
+      const cost = computeCostFn(input, output);
       if (!finished || !combined) {
         if (input > 0 || output > 0) {
           throw new TruncatedUsageError(
@@ -1464,7 +1480,7 @@ export class MagpieService {
         },
         signal
       );
-      const parsed = MagpieService.parseResponsesText(data);
+      const parsed = MagpieService.parseResponsesText(data, (i, o) => this.computeCost(i, o));
       const picksObj = decodeJSONObject<{ picks?: unknown }>(parsed.text);
       if (!picksObj || !Array.isArray(picksObj.picks)) {
         const cost = this.computeCost(parsed.input, parsed.output);
@@ -1535,7 +1551,7 @@ export class MagpieService {
       },
       signal
     );
-    const parsed = MagpieService.parseChatText(data);
+    const parsed = MagpieService.parseChatText(data, (i, o) => this.computeCost(i, o));
     const picksObj = decodeJSONObject<{ picks?: unknown }>(parsed.text);
     if (!picksObj || !Array.isArray(picksObj.picks)) {
       const cost = this.computeCost(parsed.input, parsed.output);
@@ -1600,7 +1616,7 @@ export class MagpieService {
         },
         signal
       );
-      const parsed = MagpieService.parseResponsesText(data);
+      const parsed = MagpieService.parseResponsesText(data, (i, o) => this.computeCost(i, o));
       return {
         text: parsed.text,
         input: parsed.input,
@@ -1642,7 +1658,7 @@ export class MagpieService {
       },
       signal
     );
-    const parsed = MagpieService.parseChatText(data);
+    const parsed = MagpieService.parseChatText(data, (i, o) => this.computeCost(i, o));
     return {
       text: parsed.text,
       input: parsed.input,
@@ -1755,8 +1771,8 @@ export class BailianService {
           ? rawContent.map((p) => p.text ?? '').join('')
           : '';
     const decoded = decodeJSONObject<{ picks?: unknown }>(text);
-    const input = root.usage?.prompt_tokens ?? 0;
-    const output = root.usage?.completion_tokens ?? 0;
+    const input = safeNonNegTokenCount(root.usage?.prompt_tokens);
+    const output = safeNonNegTokenCount(root.usage?.completion_tokens);
     if (!finished || !text || !root.usage || !decoded || !Array.isArray(decoded.picks)) {
       const msg = '千问 VL 未返回完整的剪辑建议。本次请求可能已计费，已保留上一阶段。';
       if (root.usage && (input > 0 || output > 0)) {
@@ -2159,9 +2175,17 @@ export class WhisperDownloader {
       ) {
         throw new Error(`出于安全限制，模型下载拒绝访问不安全地址：${parsed.protocol}//${parsed.hostname}`);
       }
-      // On real network transport, also verify DNS resolution doesn't rebind to a private/loopback IP (BUG-064)
+      // On real network transport, fail-closed DNS check to prevent SSRF / rebinding to private/loopback IPs (BUG-064)
       if (this.isRealNetworkTransport && net.isIP(parsed.hostname.replace(/^\[|\]$/g, '')) === 0) {
-        const resolved = await dns.promises.lookup(parsed.hostname, { all: true }).catch(() => []);
+        let resolved: dns.LookupAddress[];
+        try {
+          resolved = await dns.promises.lookup(parsed.hostname, { all: true });
+        } catch {
+          throw new Error(`出于安全限制，模型下载无法完成域名 DNS 安全校验（${parsed.hostname}），已中止请求。`);
+        }
+        if (!Array.isArray(resolved) || resolved.length === 0) {
+          throw new Error(`出于安全限制，模型下载域名 DNS 解析为空（${parsed.hostname}），已中止请求。`);
+        }
         if (resolved.some((r) => isPrivateOrLoopbackHost(r.address))) {
           throw new Error(`出于安全限制，模型下载拒绝解析至内网地址的域名：${parsed.hostname}`);
         }
@@ -2199,6 +2223,7 @@ export class WhisperDownloader {
     }
     const meta = WHISPER_MODELS.find((m) => m.id === model);
     const fallbackExpected = (meta?.approxMB ?? 500) * 1_000_000;
+    assertSufficientDiskSpace(folder, Math.round(fallbackExpected * 1.15), '下载 Whisper 语音模型');
     const expectedSha256 = WHISPER_MODEL_SHA256[model];
 
     let lastErr: Error | null = null;
@@ -2475,7 +2500,12 @@ export class WhisperService {
       '-t',
       threads
     ];
-    let res = await runTool('whisper-cli', args, { signal: params.signal });
+    // Bound whisper-cli execution to 10 min per chunk so corrupted models/GPU hangs never deadlock forever (QA-P2-15)
+    const WHISPER_CHUNK_TIMEOUT_MS = 10 * 60 * 1000;
+    let res = await runTool('whisper-cli', args, {
+      signal: params.signal,
+      timeoutMs: WHISPER_CHUNK_TIMEOUT_MS
+    });
     const stderrLow = res.stderr.toLowerCase();
     const gpuFailure =
       stderrLow.includes('metal') ||
@@ -2487,7 +2517,10 @@ export class WhisperService {
       res.stderr.includes('ggml_backend_buffer') ||
       res.stderr.includes('GGML_ASSERT');
     if (res.status !== 0 && !params.signal?.aborted && gpuFailure) {
-      res = await runTool('whisper-cli', [...args, '-ng'], { signal: params.signal });
+      res = await runTool('whisper-cli', [...args, '-ng'], {
+        signal: params.signal,
+        timeoutMs: WHISPER_CHUNK_TIMEOUT_MS
+      });
     }
     if (params.signal?.aborted) throw new DOMException('已取消', 'AbortError');
     if (res.status !== 0) {
@@ -2572,11 +2605,7 @@ export class WhisperService {
       }
       return { language: detectedLanguage, segments };
     } finally {
-      try {
-        fs.rmSync(temp, { recursive: true, force: true });
-      } catch {
-        // Ignore temp cleanup errors (e.g. Windows file locks) so transcription result/error is preserved
-      }
+      cleanupTempWorkDir(temp);
     }
   }
 }
@@ -2605,7 +2634,7 @@ export async function testConnections(params: {
           throw new Error('请在「接口设置」选择本地 Whisper 模型文件（.bin）。');
         }
         verifyWhisperModelFile(mp);
-        const probe = await runTool('whisper-cli', ['-h']);
+        const probe = await runTool('whisper-cli', ['-h'], { timeoutMs: 8_000 });
         if (probe.status === 0 || probe.stderr.length > 0 || probe.stdout.length > 0) {
           const shortName =
             s.whisper.model === 'custom'

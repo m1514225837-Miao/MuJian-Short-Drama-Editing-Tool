@@ -183,6 +183,23 @@ function getSharedTextMeasureCtx(): CanvasRenderingContext2D | null {
   return sharedTextMeasureCtx;
 }
 
+/**
+ * Unified eligibility check shared by toolbar 「存模板」 buttons, SaveTemplateV2Modal,
+ * and backend `saveEffectsMultiLayerTemplate` (QA-P3-08).
+ */
+export function canSaveMultiLayerTemplate(
+  layers: EffectsLayer[],
+  subtitleConfig?: EffectsSubtitleConfig | null
+): boolean {
+  const hasTemplateLayer = layers.some((l) => (l.scope ?? 'template') === 'template');
+  if (hasTemplateLayer) return true;
+  if (layers.length > 0 || !subtitleConfig) return false;
+  return (
+    JSON.stringify(normalizeEffectsSubtitleConfig(subtitleConfig)) !==
+    JSON.stringify(defaultEffectsSubtitleConfig())
+  );
+}
+
 interface ScrubNumberPillProps {
   label: string;
   value: number;
@@ -476,6 +493,7 @@ export const EffectsWorkbench: React.FC = () => {
   const shortcutPrefix = modShortcutLabel(snapshot?.platform ?? 'darwin');
   const lastPasteAtRef = useRef(0);
   const auditionAudioRef = useRef<HTMLAudioElement | null>(null);
+  const auditionSeqRef = useRef(0);
   const mountedRef = useRef(true);
 
   const [bodyRef, bodySize] = useElementSize<HTMLDivElement>();
@@ -554,9 +572,14 @@ export const EffectsWorkbench: React.FC = () => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      auditionSeqRef.current += 1;
       if (auditionAudioRef.current) {
         try {
+          auditionAudioRef.current.onended = null;
+          auditionAudioRef.current.onerror = null;
           auditionAudioRef.current.pause();
+          auditionAudioRef.current.removeAttribute('src');
+          auditionAudioRef.current.load();
         } catch {
           // ignore
         }
@@ -1383,7 +1406,8 @@ export const EffectsWorkbench: React.FC = () => {
       const exportRoot =
         snapshot.displaySettings.exportFolderPath || snapshot.defaultExportFolderPath;
       const defaultDir = getModuleExportDirPreview(exportRoot, project.name, 'effects');
-      const dest = await window.dramacut.pickSavePath(`${baseItem.name}.srt`, defaultDir);
+      const safeSrtStem = sanitizeNameSegment(baseItem.name, 96, '字幕');
+      const dest = await window.dramacut.pickSavePath(`${safeSrtStem}.srt`, defaultDir);
       if (!dest) return;
       const onlyEnabled = subtitleConfig.workMode === 'patchSelected';
       await runStudioAction(() =>
@@ -1492,21 +1516,31 @@ export const EffectsWorkbench: React.FC = () => {
     slot: EffectsSFXSlot,
     playbackRate?: number
   ) => {
-    try {
-      if (auditionAudioRef.current) {
-        try {
-          auditionAudioRef.current.pause();
-        } catch {
-          // ignore
-        }
-        auditionAudioRef.current = null;
+    const seq = ++auditionSeqRef.current;
+    const stopCurrentAudition = () => {
+      if (!auditionAudioRef.current) return;
+      try {
+        auditionAudioRef.current.onended = null;
+        auditionAudioRef.current.onerror = null;
+        auditionAudioRef.current.pause();
+        auditionAudioRef.current.removeAttribute('src');
+        auditionAudioRef.current.load();
+      } catch {
+        // ignore
       }
+      auditionAudioRef.current = null;
+    };
+    let createdAudio: HTMLAudioElement | null = null;
+    try {
+      stopCurrentAudition();
       const filePath = await window.dramacut.auditionEffectsSFX(slot, {
         ...fx.config,
         soundPack: pack
       });
-      if (!mountedRef.current || !filePath) return;
+      if (!mountedRef.current || !filePath || seq !== auditionSeqRef.current) return;
+      stopCurrentAudition();
       const audio = new Audio(toMediaURL(filePath));
+      createdAudio = audio;
       audio.volume = 0.85;
       try {
         audio.playbackRate = normalizePlaybackRate(playbackRate);
@@ -1517,9 +1551,14 @@ export const EffectsWorkbench: React.FC = () => {
       audio.onended = () => {
         if (auditionAudioRef.current === audio) auditionAudioRef.current = null;
       };
+      audio.onerror = () => {
+        if (auditionAudioRef.current === audio) auditionAudioRef.current = null;
+      };
       await audio.play();
     } catch {
-      // ignore
+      if (createdAudio && auditionAudioRef.current === createdAudio) {
+        stopCurrentAudition();
+      }
     }
   };
 
@@ -2347,15 +2386,11 @@ export const EffectsWorkbench: React.FC = () => {
                   </button>
                   <button
                     className="dc-btn dc-btn-primary dc-btn-xs"
-                    disabled={
-                      !layers.some((l) => (l.scope ?? 'template') !== 'videoOnly') &&
-                      !subtitleConfig?.enabled
-                    }
+                    disabled={!canSaveMultiLayerTemplate(layers, subtitleConfig)}
                     title={
-                      layers.some((l) => (l.scope ?? 'template') !== 'videoOnly') ||
-                      subtitleConfig?.enabled
+                      canSaveMultiLayerTemplate(layers, subtitleConfig)
                         ? '将当前模板级图层与字幕样式保存为跨项目模板'
-                        : '当前没有可存入模板的图层（仅「跨视频模板层」支持存入模板）'
+                        : '当前没有可保存的「全局模板」图层（或自定义字幕样式），仅全局模板层支持存入模板'
                     }
                     onClick={() => setEffectsModal('saveTemplateV2')}
                   >
@@ -2840,15 +2875,11 @@ export const EffectsWorkbench: React.FC = () => {
               )}
               <button
                 className="dc-btn dc-btn-xs"
-                disabled={
-                  !layers.some((l) => (l.scope ?? 'template') !== 'videoOnly') &&
-                  !subtitleConfig?.enabled
-                }
+                disabled={!canSaveMultiLayerTemplate(layers, subtitleConfig)}
                 title={
-                  layers.some((l) => (l.scope ?? 'template') !== 'videoOnly') ||
-                  subtitleConfig?.enabled
+                  canSaveMultiLayerTemplate(layers, subtitleConfig)
                     ? '将当前模板级图层与字幕样式保存为跨项目模板'
-                    : '当前没有可存入模板的图层（仅「跨视频模板层」支持存入模板）'
+                    : '当前没有可保存的「全局模板」图层（或自定义字幕样式），仅全局模板层支持存入模板'
                 }
                 onClick={() => setEffectsModal('saveTemplateV2')}
               >
@@ -5050,16 +5081,9 @@ const SaveTemplateV2Modal: React.FC<{ onClose: () => void }> = ({ onClose }) => 
   const [submitting, setSubmitting] = useState(false);
 
   const eff = project?.effects;
-  const templateLayerCount = eff ? eff.layers.filter((l) => l.scope === 'template').length : 0;
-  const subtitleCustomized = useMemo(() => {
-    if (!eff?.subtitleConfig) return false;
-    return (
-      JSON.stringify(normalizeEffectsSubtitleConfig(eff.subtitleConfig)) !==
-      JSON.stringify(defaultEffectsSubtitleConfig())
-    );
-  }, [eff?.subtitleConfig]);
-  const canSaveTemplate = Boolean(
-    eff && (templateLayerCount > 0 || (eff.layers.length === 0 && subtitleCustomized))
+  const canSaveTemplate = useMemo(
+    () => (eff ? canSaveMultiLayerTemplate(eff.layers, eff.subtitleConfig) : false),
+    [eff]
   );
 
   useEffect(() => {

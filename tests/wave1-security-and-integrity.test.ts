@@ -373,6 +373,7 @@ describe('Wave 1 Regression Suite: Security Boundaries, Integrity & Anti-Deadloc
       await expect(ctrl.openInFileManager('/tmp/Foo.appex', false)).rejects.toThrow(/可执行/);
 
       // BUG-058: exportEffectsVideoSRT blocks non-.srt & ungranted destination
+      ctrl.authorizeOpenPath(sampleVideo);
       await ctrl.importPathsToEffects([sampleVideo]);
       const item = ctrl.project.effects.items[0];
       ctrl.addEffectsSubtitleCue(item.id, { start: 0, end: 1, text: 'hello' });
@@ -618,6 +619,7 @@ describe('Wave 1 Regression Suite: Security Boundaries, Integrity & Anti-Deadloc
         ...ctrl.displaySettings,
         mediaLibraryFolderPath: strictMedia
       });
+      ctrl.authorizeOpenPath(sampleVideo);
       await ctrl.importPathsToEffects([sampleVideo]);
       const item = ctrl.project.effects.items[0];
       ctrl.addEffectsSubtitleCue(item.id, { start: 0, end: 1, text: 'hi' });

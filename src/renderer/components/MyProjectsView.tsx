@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { isComposingEvent } from '@shared/shortcuts';
 import {
   AlertCircle,
   AlertTriangle,
@@ -352,6 +353,16 @@ const ReviewInspectorDrawer: React.FC<{
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(record.duration || 0);
   const [videoError, setVideoError] = useState(false);
+  const [videoSrc, setVideoSrc] = useState<string>(() => toMediaURL(record.path));
+  const [transcodingProxy, setTranscodingProxy] = useState(false);
+  const proxyAttemptedPathRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const exists = record.existsOnDisk !== false;
   const mod = inferExportRecordModule(record);
@@ -365,6 +376,9 @@ const ReviewInspectorDrawer: React.FC<{
     setCurrentTime(0);
     setDuration(record.duration || 0);
     setVideoError(false);
+    setTranscodingProxy(false);
+    setVideoSrc(toMediaURL(record.path));
+    proxyAttemptedPathRef.current = null;
     const v = videoRef.current;
     if (v) {
       v.pause();
@@ -538,7 +552,7 @@ const ReviewInspectorDrawer: React.FC<{
               <>
                 <video
                   ref={videoRef}
-                  src={toMediaURL(record.path)}
+                  src={videoSrc}
                   playsInline
                   preload="metadata"
                   onPlay={() => setIsPlaying(true)}
@@ -551,7 +565,34 @@ const ReviewInspectorDrawer: React.FC<{
                   onTimeUpdate={(e) => {
                     setCurrentTime(e.currentTarget.currentTime);
                   }}
-                  onError={() => setVideoError(true)}
+                  onError={() => {
+                    // Auto-fallback to Chromium-playable H.264 proxy for HEVC/ProRes exports (QA-P3-09)
+                    if (proxyAttemptedPathRef.current === record.path) {
+                      setTranscodingProxy(false);
+                      setVideoError(true);
+                      return;
+                    }
+                    proxyAttemptedPathRef.current = record.path;
+                    const targetPath = record.path;
+                    setTranscodingProxy(true);
+                    void window.dramacut
+                      .resolvePlayableOverlayProxy(targetPath, false)
+                      .then((proxyPath) => {
+                        if (!mountedRef.current || proxyAttemptedPathRef.current !== targetPath) return;
+                        setTranscodingProxy(false);
+                        const nextUrl = proxyPath ? toMediaURL(proxyPath) : '';
+                        if (nextUrl && nextUrl !== videoSrc) {
+                          setVideoSrc(nextUrl);
+                        } else {
+                          setVideoError(true);
+                        }
+                      })
+                      .catch(() => {
+                        if (!mountedRef.current || proxyAttemptedPathRef.current !== targetPath) return;
+                        setTranscodingProxy(false);
+                        setVideoError(true);
+                      });
+                  }}
                   style={{
                     width: '100%',
                     height: '100%',
@@ -559,6 +600,24 @@ const ReviewInspectorDrawer: React.FC<{
                     display: 'block'
                   }}
                 />
+                {transcodingProxy && (
+                  <div
+                    style={{
+                      position: 'absolute',
+                      bottom: 8,
+                      left: '50%',
+                      transform: 'translateX(-50%)',
+                      padding: '3px 10px',
+                      borderRadius: 999,
+                      background: 'rgba(15, 23, 42, 0.84)',
+                      color: '#F8FAFC',
+                      fontSize: 11,
+                      pointerEvents: 'none'
+                    }}
+                  >
+                    正在生成兼容预览代理…
+                  </div>
+                )}
                 {!isPlaying && (
                   <div
                     style={{
@@ -1182,8 +1241,13 @@ export const MyProjectsView: React.FC = () => {
   // Keyboard shortcuts when Review Drawer is open (↑↓←→ navigate, 1/2/3/0 review status, Space play/pause, Esc close)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isComposingEvent(e)) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (isTextEditableElement(document.activeElement)) return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      const isRangeFocused =
+        activeEl?.tagName === 'INPUT' &&
+        ((activeEl as HTMLInputElement).type || '').toLowerCase() === 'range';
       const ui = useStudioStore.getState();
       if (
         ui.activeModule !== 'projects' ||
@@ -1213,9 +1277,11 @@ export const MyProjectsView: React.FC = () => {
       if (!reviewingRecord) return;
 
       if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+        if (isRangeFocused) return;
         e.preventDefault();
         navigateReview(1);
       } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+        if (isRangeFocused) return;
         e.preventDefault();
         navigateReview(-1);
       } else if (e.key === ' ') {

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { isComposingEvent } from '@shared/shortcuts';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -210,6 +211,14 @@ export const MontageWorkbench: React.FC = () => {
   const dragAnchorRef = useRef({ left: 280, right: 350, leftUpper: 265, rightUpper: 330 });
   const latestSplitRef = useRef({ left: leftW, right: rightW, leftUpper: leftUpperH, rightUpper: rightUpperH });
   const pendingDeletedClipIDsRef = useRef<Set<string>>(new Set());
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     const onResize = () => setWinSize({ w: window.innerWidth, h: window.innerHeight });
@@ -253,6 +262,7 @@ export const MontageWorkbench: React.FC = () => {
     if (!stitchPushMenu) return;
     const onDown = () => setStitchPushMenu(null);
     const onKey = (e: KeyboardEvent) => {
+      if (isComposingEvent(e)) return;
       if (e.key === 'Escape') setStitchPushMenu(null);
     };
     window.addEventListener('mousedown', onDown);
@@ -460,6 +470,7 @@ export const MontageWorkbench: React.FC = () => {
       }
     };
     const onKey = (e: KeyboardEvent) => {
+      if (isComposingEvent(e)) return;
       if (e.code === 'Escape') setVersionsOpen(false);
     };
     window.addEventListener('mousedown', onDown);
@@ -511,6 +522,7 @@ export const MontageWorkbench: React.FC = () => {
   // Keyboard shortcuts for Center Theater: Space, Esc
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isComposingEvent(e)) return;
       if (pendingRemoveSourceIDs) {
         if (e.code === 'Escape') {
           e.preventDefault();
@@ -547,7 +559,7 @@ export const MontageWorkbench: React.FC = () => {
       }
 
       if (e.code === 'Space') {
-        if (e.repeat) return;
+        if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
         e.preventDefault();
         setMontagePlaying(!st.montagePlayback.isPlaying);
       } else if (e.code === 'Escape') {
@@ -1284,7 +1296,7 @@ export const MontageWorkbench: React.FC = () => {
             >
               {displayedHighlights.length === 0 ? (
                 <div style={{ padding: 20, textAlign: 'center', color: 'var(--text-tertiary)', fontSize: 12 }}>
-                  暂无 AI 高光候选，请点击右上角「开始分析」或使用监视器标记 `[ / ]` 手动剪辑
+                  暂无 AI 高光候选，请点击右上角「开始分析」，或在监视器点击「精修入出点」手动剪辑
                 </div>
               ) : (
                 <>
@@ -2579,12 +2591,28 @@ export const MontageWorkbench: React.FC = () => {
               title="保存混剪成片至 01_高光混剪 并送入特效台（同内容未改动时 0 秒复用）"
               onClick={async () => {
                 if (exportBusy) return;
+                const originProjectID = project?.id ?? null;
                 setExportBusy(true);
                 try {
                   const snap = await runStudioAction(() => window.dramacut.sendMontageToEffects());
-                  if (snap && !snap.issue && !snap.locked) setActiveModule('effects');
+                  const liveStore = useStudioStore.getState();
+                  const liveProj =
+                    liveStore.snapshot?.library.projects[liveStore.snapshot.library.current]?.id ??
+                    null;
+                  if (
+                    snap &&
+                    !snap.issue &&
+                    !snap.locked &&
+                    mountedRef.current &&
+                    liveStore.activeModule === 'montage' &&
+                    (!originProjectID || liveProj === originProjectID)
+                  ) {
+                    setActiveModule('effects');
+                  }
                 } finally {
-                  setExportBusy(false);
+                  if (mountedRef.current) {
+                    setExportBusy(false);
+                  }
                 }
               }}
             >
@@ -2604,10 +2632,10 @@ export const MontageWorkbench: React.FC = () => {
             top: Math.max(
               8,
               Math.min(
-                stitchPushMenu.y > winSize.h - 240
-                  ? stitchPushMenu.y - Math.min(260, 52 + project.stitch.slots.length * 32)
+                stitchPushMenu.y > winSize.h - 296
+                  ? stitchPushMenu.y - Math.min(280, 52 + project.stitch.slots.length * 32)
                   : stitchPushMenu.y,
-                winSize.h - 220
+                Math.max(8, winSize.h - 296)
               )
             ),
             width: 248,
@@ -2659,6 +2687,7 @@ export const MontageWorkbench: React.FC = () => {
                   title="推入该槽位并跳转到拼接台"
                   onClick={async () => {
                     const target = stitchPushMenu;
+                    const originProjectID = project?.id ?? null;
                     setStitchPushMenu(null);
                     const snap = await runStudioAction(() =>
                       window.dramacut.addMontageCandidatesToStitchSlot(
@@ -2666,7 +2695,20 @@ export const MontageWorkbench: React.FC = () => {
                         slot.id
                       )
                     );
-                    if (snap && !snap.issue && !snap.locked) setActiveModule('stitch');
+                    const liveStore = useStudioStore.getState();
+                    const liveProj =
+                      liveStore.snapshot?.library.projects[liveStore.snapshot.library.current]?.id ??
+                      null;
+                    if (
+                      snap &&
+                      !snap.issue &&
+                      !snap.locked &&
+                      mountedRef.current &&
+                      liveStore.activeModule === 'montage' &&
+                      (!originProjectID || liveProj === originProjectID)
+                    ) {
+                      setActiveModule('stitch');
+                    }
                   }}
                 >
                   跳转

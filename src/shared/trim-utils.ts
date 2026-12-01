@@ -75,12 +75,15 @@ export function resolveSmartStart(
   minDur = TRIM_MIN_CLIP_DURATION
 ): { start: number; end: number; shiftedOut: boolean } {
   const safeDur = Math.max(0.05, Number.isFinite(duration) ? duration : 0);
-  const effMin = Math.min(minDur, safeDur);
+  const safeMinDur = Number.isFinite(minDur) && minDur > 0 ? minDur : TRIM_MIN_CLIP_DURATION;
+  const effMin = Math.min(safeMinDur, safeDur);
   const maxStart = Math.max(0, safeDur - effMin);
+  const safeCurStart = clampTrimTime(currentStart, 0, maxStart);
+  const safeCurEnd = clampTrimTime(currentEnd, safeCurStart + effMin, safeDur);
   const start = roundTrimTime(clampTrimTime(nextStart, 0, maxStart));
-  const prevDur = Math.max(effMin, currentEnd - currentStart);
+  const prevDur = Math.max(effMin, safeCurEnd - safeCurStart);
 
-  if (start > currentEnd - effMin) {
+  if (start > safeCurEnd - effMin) {
     const desiredEnd = start + Math.max(4, prevDur);
     const end = roundTrimTime(clampTrimTime(desiredEnd, start + effMin, safeDur));
     return { start, end, shiftedOut: true };
@@ -88,7 +91,7 @@ export function resolveSmartStart(
 
   return {
     start,
-    end: roundTrimTime(clampTrimTime(currentEnd, start + effMin, safeDur)),
+    end: roundTrimTime(clampTrimTime(safeCurEnd, start + effMin, safeDur)),
     shiftedOut: false
   };
 }
@@ -105,18 +108,21 @@ export function resolveSmartEnd(
   minDur = TRIM_MIN_CLIP_DURATION
 ): { start: number; end: number; shiftedIn: boolean } {
   const safeDur = Math.max(0.05, Number.isFinite(duration) ? duration : 0);
-  const effMin = Math.min(minDur, safeDur);
+  const safeMinDur = Number.isFinite(minDur) && minDur > 0 ? minDur : TRIM_MIN_CLIP_DURATION;
+  const effMin = Math.min(safeMinDur, safeDur);
+  const safeCurStart = clampTrimTime(currentStart, 0, Math.max(0, safeDur - effMin));
+  const safeCurEnd = clampTrimTime(currentEnd, safeCurStart + effMin, safeDur);
   const end = roundTrimTime(clampTrimTime(nextEnd, effMin, safeDur));
-  const prevDur = Math.max(effMin, currentEnd - currentStart);
+  const prevDur = Math.max(effMin, safeCurEnd - safeCurStart);
 
-  if (end < currentStart + effMin) {
+  if (end < safeCurStart + effMin) {
     const desiredStart = end - Math.max(4, prevDur);
     const start = roundTrimTime(clampTrimTime(desiredStart, 0, end - effMin));
     return { start, end, shiftedIn: true };
   }
 
   return {
-    start: roundTrimTime(clampTrimTime(currentStart, 0, end - effMin)),
+    start: roundTrimTime(clampTrimTime(safeCurStart, 0, end - effMin)),
     end,
     shiftedIn: false
   };
@@ -131,12 +137,14 @@ export function computeCenteredViewport(
   duration: number,
   requestedSpan: number
 ): { viewMin: number; viewMax: number } {
-  const safeDur = Math.max(TRIM_MIN_CLIP_DURATION, duration);
+  const safeDur = Math.max(TRIM_MIN_CLIP_DURATION, Number.isFinite(duration) ? duration : 0);
   if (!Number.isFinite(requestedSpan) || requestedSpan >= safeDur) {
     return { viewMin: 0, viewMax: safeDur };
   }
+  const safeStart = clampTrimTime(start, 0, safeDur);
+  const safeEnd = clampTrimTime(end, safeStart, safeDur);
   const span = Math.max(2, Math.min(safeDur, requestedSpan));
-  const mid = (start + end) * 0.5;
+  const mid = (safeStart + safeEnd) * 0.5;
   let lo = mid - span * 0.5;
   let hi = mid + span * 0.5;
   if (lo < 0) {
@@ -164,12 +172,16 @@ export function computeZoomedViewport(
   factor: number,
   minSpan = 3
 ): { viewMin: number; viewMax: number } {
-  const safeDur = Math.max(TRIM_MIN_CLIP_DURATION, duration);
+  const safeDur = Math.max(TRIM_MIN_CLIP_DURATION, Number.isFinite(duration) ? duration : 0);
+  const safeViewMin = clampTrimTime(viewMin, 0, safeDur);
+  const safeViewMax = clampTrimTime(viewMax, safeViewMin, safeDur);
+  const safeFactor = Number.isFinite(factor) && factor > 0 ? factor : 1;
+  const safeMinSpan = Number.isFinite(minSpan) && minSpan > 0 ? minSpan : 3;
   const ratio = clampTrimTime(anchorRatio, 0, 1);
-  const curSpan = Math.max(0.5, viewMax - viewMin);
-  const anchorTime = viewMin + ratio * curSpan;
-  const effectiveMinSpan = Math.min(safeDur, Math.max(1, minSpan));
-  const nextSpan = clampTrimTime(curSpan * factor, effectiveMinSpan, safeDur);
+  const curSpan = Math.max(0.5, safeViewMax - safeViewMin);
+  const anchorTime = safeViewMin + ratio * curSpan;
+  const effectiveMinSpan = Math.min(safeDur, Math.max(1, safeMinSpan));
+  const nextSpan = clampTrimTime(curSpan * safeFactor, effectiveMinSpan, safeDur);
 
   let lo = anchorTime - ratio * nextSpan;
   let hi = lo + nextSpan;
@@ -193,16 +205,19 @@ export function ensureTimeInViewport(
   viewMax: number,
   duration: number
 ): { viewMin: number; viewMax: number } {
-  const safeDur = Math.max(TRIM_MIN_CLIP_DURATION, duration);
-  const span = Math.min(safeDur, Math.max(0.5, viewMax - viewMin));
+  const safeDur = Math.max(TRIM_MIN_CLIP_DURATION, Number.isFinite(duration) ? duration : 0);
+  const safeViewMin = clampTrimTime(viewMin, 0, safeDur);
+  const safeViewMax = clampTrimTime(viewMax, safeViewMin, safeDur);
+  const safeTarget = clampTrimTime(targetTime, 0, safeDur);
+  const span = Math.min(safeDur, Math.max(0.5, safeViewMax - safeViewMin));
   if (span >= safeDur - 0.01) {
     return { viewMin: 0, viewMax: safeDur };
   }
   const margin = span * 0.05;
-  if (targetTime >= viewMin + margin && targetTime <= viewMax - margin) {
-    return { viewMin, viewMax };
+  if (safeTarget >= safeViewMin + margin && safeTarget <= safeViewMax - margin) {
+    return { viewMin: safeViewMin, viewMax: safeViewMax };
   }
-  let lo = targetTime - span * 0.35;
+  let lo = safeTarget - span * 0.35;
   let hi = lo + span;
   if (lo < 0) {
     lo = 0;

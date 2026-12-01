@@ -30,6 +30,7 @@ import {
 } from './effects-fonts';
 import {
   assetKindFromPath,
+  resolveConfinedPath,
   scanSectionMedia,
   sectionAllowedKinds,
   sectionFolderName,
@@ -48,6 +49,7 @@ import {
   isSymlinkPath,
   isUncPath,
   parseJsonStripBom,
+  safeFiniteNumber,
   sanitizeLayerIdForFilename,
   validateAudioBufferMagic,
   validateFontBufferMagic,
@@ -95,7 +97,7 @@ function toPosixRelative(from: string, to: string): string {
   return path.relative(from, to).split(path.sep).join('/');
 }
 
-const WINDOWS_RESERVED_STEM_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+const WINDOWS_RESERVED_STEM_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 
 /**
  * Sanitizes a single filename segment so it is safe on both macOS and Windows.
@@ -120,11 +122,27 @@ export function sanitizePortableFileName(rawName: string, fallback = 'asset'): s
   if (stem.length > maxStemLen) {
     stem = stem.slice(0, maxStemLen);
   }
+  // Enforce UTF-8 byte ceiling <= 200 bytes so CJK filenames never trigger ENAMETOOLONG on Linux/NAS
+  const maxUtf8Bytes = Math.max(8, 200 - Buffer.byteLength(ext, 'utf8'));
+  if (Buffer.byteLength(stem, 'utf8') > maxUtf8Bytes) {
+    let trimmedStem = '';
+    let usedBytes = 0;
+    for (const ch of Array.from(stem)) {
+      const chBytes = Buffer.byteLength(ch, 'utf8');
+      if (usedBytes + chBytes > maxUtf8Bytes) break;
+      trimmedStem += ch;
+      usedBytes += chBytes;
+    }
+    stem = trimmedStem.trim() || fallback;
+  }
   return `${stem}${ext}`;
 }
 
+const MAX_TEMPLATE_REL_FOLDER_DEPTH = 6;
+
 /**
- * Sanitizes a POSIX relative folder hint (e.g. "到账动画/美区") against traversal or illegal chars.
+ * Sanitizes a POSIX relative folder hint (e.g. "到账动画/美区") against traversal, dotfiles,
+ * excessive nesting depth, or illegal chars (QA-P2-01).
  */
 function sanitizePortableRelFolder(rawRel?: string): string {
   if (!rawRel) return '';
@@ -132,15 +150,18 @@ function sanitizePortableRelFolder(rawRel?: string): string {
     .replace(/\\/g, '/')
     .split('/')
     .map((seg) => seg.trim())
-    .filter((seg) => seg && seg !== '.' && seg !== '..')
+    .filter((seg) => seg && seg !== '.' && seg !== '..' && !seg.startsWith('.'))
     .map((seg) => sanitizePortableFileName(seg, ''))
-    .filter(Boolean);
+    .filter(Boolean)
+    .slice(0, MAX_TEMPLATE_REL_FOLDER_DEPTH);
   return parts.join('/');
 }
 
 function writeBufferAtomicSync(destPath: string, data: Buffer): void {
-  fs.mkdirSync(path.dirname(destPath), { recursive: true });
-  const tmpPath = `${destPath}.${crypto.randomUUID()}.tmp`;
+  const dir = path.dirname(destPath);
+  fs.mkdirSync(dir, { recursive: true });
+  // Compact temp filename (20 chars) so near-255B/MAX_PATH destinations never hit ENAMETOOLONG (QA-P3-06)
+  const tmpPath = path.join(dir, `.dc.${crypto.randomBytes(6).toString('hex')}.tmp`);
   fs.writeFileSync(tmpPath, data);
   try {
     renameFileWithRetrySync(tmpPath, destPath);
@@ -224,6 +245,7 @@ export function exportTemplateBundle(params: {
   const usedArchivePaths = new Set<string>();
   const missingAssetPaths = new Set<string>();
   const missingFontIds = new Set<string>();
+  let totalBundledBytes = 0;
 
   const allocateArchivePath = (folder: 'assets' | 'fonts', sha256: string, fileName: string): string => {
     const safeName = sanitizePortableFileName(fileName, 'file');
@@ -271,11 +293,18 @@ export function exportTemplateBundle(params: {
       missingAssetPaths.add(trimmed);
       return '';
     }
+    if (totalBundledBytes + stat.size > MAX_TEMPLATE_BUNDLE_FILE_BYTES) {
+      throw new Error('模板包内嵌素材总大小超过 1 GB 上限，请减少打包模板数量或剔除超大素材后重试。');
+    }
     const data = fs.readFileSync(stdPath);
     const sha256 = sha256Buffer(data);
 
     let entry = assetBySha.get(sha256);
     if (!entry) {
+      totalBundledBytes += data.length;
+      if (totalBundledBytes > MAX_TEMPLATE_BUNDLE_FILE_BYTES) {
+        throw new Error('模板包内嵌素材总大小超过 1 GB 上限，请减少打包模板数量或剔除超大素材后重试。');
+      }
       const fileName = path.basename(stdPath);
       const kind = detectedKind;
       let relFolderHint = '';
@@ -341,11 +370,19 @@ export function exportTemplateBundle(params: {
       missingFontIds.add(cleanId);
       return cleanId;
     }
+    const fontStat = fs.statSync(fontItem.path);
+    if (totalBundledBytes + fontStat.size > MAX_TEMPLATE_BUNDLE_FILE_BYTES) {
+      throw new Error('模板包总大小超过 1 GB 上限，已中止打包。');
+    }
     const data = fs.readFileSync(fontItem.path);
     const sha256 = sha256Buffer(data);
 
     let entry = fontBySha.get(sha256);
     if (!entry) {
+      totalBundledBytes += data.length;
+      if (totalBundledBytes > MAX_TEMPLATE_BUNDLE_FILE_BYTES) {
+        throw new Error('模板包总大小超过 1 GB 上限，已中止打包。');
+      }
       const archivePath = allocateArchivePath('fonts', sha256, fontItem.fileName);
       entry = {
         archivePath,
@@ -820,6 +857,41 @@ export function importTemplateBundle(params: {
   // Track newly written files so we can roll back cleanly if import fails mid-way
   const writtenFiles: string[] = [];
 
+  // When conflictPolicy === 'skip', pre-compute which templates/presets will actually be imported
+  // so fully skipped templates never pollute local disk with unused assets/fonts or stale tags (QA-P2-01)
+  const existingEffectsNames = new Set((library.sharedEffectsTemplates ?? []).map((t) => t.name.trim()));
+  const existingTextNames = new Set((library.sharedTextStylePresets ?? []).map((t) => t.name.trim()));
+  const willImportEffectsTemplates =
+    options.conflictPolicy === 'skip'
+      ? manifest.effectsTemplates.filter((t) => !existingEffectsNames.has(t.name.trim()))
+      : manifest.effectsTemplates;
+  const willImportTextPresets =
+    options.conflictPolicy === 'skip'
+      ? manifest.textStylePresets.filter((p) => !existingTextNames.has(p.name.trim()))
+      : manifest.textStylePresets;
+  const filterBySkipPolicy =
+    options.conflictPolicy === 'skip' &&
+    manifest.effectsTemplates.length + manifest.stitchTemplates.length + manifest.textStylePresets.length > 0;
+  const neededAssetRefs = new Set<string>();
+  const neededFontRefs = new Set<string>();
+  if (filterBySkipPolicy) {
+    for (const tpl of willImportEffectsTemplates) {
+      for (const l of tpl.layers) {
+        if (typeof l.mediaPath === 'string' && l.mediaPath) neededAssetRefs.add(l.mediaPath);
+        if (typeof l.audioPath === 'string' && l.audioPath) neededAssetRefs.add(l.audioPath);
+        if (typeof l.fontId === 'string' && l.fontId) neededFontRefs.add(l.fontId);
+      }
+      if (typeof tpl.subtitleConfig?.fontId === 'string' && tpl.subtitleConfig.fontId) {
+        neededFontRefs.add(tpl.subtitleConfig.fontId);
+      }
+    }
+    for (const p of willImportTextPresets) {
+      if (typeof p.style?.fontId === 'string' && p.style.fontId) {
+        neededFontRefs.add(p.style.fontId);
+      }
+    }
+  }
+
   try {
     // 1. Extract or reuse bundled media assets
     const assetUriToLocalPath = new Map<string, string>();
@@ -827,14 +899,26 @@ export function importTemplateBundle(params: {
     let reusedAssets = 0;
 
     for (const { asset, normalizedArchivePath, rawBytes, actualSha, safeFileName } of validatedAssets) {
+      const unneededBySkipPolicy =
+        filterBySkipPolicy &&
+        !neededAssetRefs.has(`${BUNDLE_ASSET_PREFIX}${asset.archivePath}`) &&
+        !neededAssetRefs.has(`${BUNDLE_ASSET_PREFIX}${normalizedArchivePath}`);
       const existingPath = findExistingAssetBySha(rawBytes.length, actualSha);
       let localPath: string;
       if (existingPath) {
         localPath = existingPath;
         reusedAssets += 1;
+        if (unneededBySkipPolicy) {
+          continue;
+        }
       } else {
+        if (unneededBySkipPolicy) {
+          // Do not extract unused assets onto disk when referencing templates were skipped (QA-P2-01)
+          continue;
+        }
         const safeRelFolder = sanitizePortableRelFolder(asset.relFolderHint) || DEFAULT_IMPORT_SUBFOLDER;
-        const targetDir = path.join(stdEffectsRoot, ...safeRelFolder.split('/'));
+        // Confine relative folder strictly inside stdEffectsRoot to block symlink traversal escapes (QA-P2-01)
+        const targetDir = resolveConfinedPath(stdEffectsRoot, safeRelFolder, { allowRoot: true });
         fs.mkdirSync(targetDir, { recursive: true });
         const destFile = uniqueDestinationPath(targetDir, safeFileName);
         writeBufferAtomicSync(destFile, rawBytes);
@@ -905,12 +989,24 @@ export function importTemplateBundle(params: {
     let reusedFonts = 0;
 
     for (const { font, normalizedArchivePath, rawBytes, actualSha, safeName } of validatedFonts) {
+      const unneededBySkipPolicy =
+        filterBySkipPolicy &&
+        !neededFontRefs.has(`${BUNDLE_FONT_PREFIX}${font.archivePath}`) &&
+        !neededFontRefs.has(`${BUNDLE_FONT_PREFIX}${normalizedArchivePath}`) &&
+        !(font.originalFontId && neededFontRefs.has(font.originalFontId));
       const existingId = findExistingFontIdBySha(rawBytes.length, actualSha);
       let localFontId: string;
       if (existingId) {
         localFontId = existingId;
         reusedFonts += 1;
+        if (unneededBySkipPolicy) {
+          continue;
+        }
       } else {
+        if (unneededBySkipPolicy) {
+          // Do not extract unused fonts onto disk when referencing templates were skipped (QA-P2-01)
+          continue;
+        }
         const destFile = uniqueDestinationPath(stdFontsDir, safeName);
         writeBufferAtomicSync(destFile, rawBytes);
         writtenFiles.push(destFile);
@@ -930,23 +1026,25 @@ export function importTemplateBundle(params: {
       }
     }
 
-    // 3. Merge custom tag definitions & tag placement presets
-    if (manifest.tagCatalog && manifest.tagCatalog.length > 0) {
-      const existingTagNames = new Set((poolMeta.tagCatalog ?? []).map((t) => t.name));
-      const existingTagIds = new Set((poolMeta.tagCatalog ?? []).map((t) => t.id));
-      for (const tagDef of manifest.tagCatalog) {
-        if (!tagDef?.name || existingTagNames.has(tagDef.name) || existingTagIds.has(tagDef.id)) {
-          continue;
+    // 3. Merge custom tag definitions & tag placement presets (skip when all effects templates are skipped — QA-P2-01)
+    if (!filterBySkipPolicy || willImportEffectsTemplates.length > 0) {
+      if (manifest.tagCatalog && manifest.tagCatalog.length > 0) {
+        const existingTagNames = new Set((poolMeta.tagCatalog ?? []).map((t) => t.name));
+        const existingTagIds = new Set((poolMeta.tagCatalog ?? []).map((t) => t.id));
+        for (const tagDef of manifest.tagCatalog) {
+          if (!tagDef?.name || existingTagNames.has(tagDef.name) || existingTagIds.has(tagDef.id)) {
+            continue;
+          }
+          poolMeta.tagCatalog = [...(poolMeta.tagCatalog ?? []), structuredClone(tagDef)];
+          existingTagNames.add(tagDef.name);
+          existingTagIds.add(tagDef.id);
         }
-        poolMeta.tagCatalog = [...(poolMeta.tagCatalog ?? []), structuredClone(tagDef)];
-        existingTagNames.add(tagDef.name);
-        existingTagIds.add(tagDef.id);
       }
-    }
-    if (manifest.tagPresets) {
-      for (const [tagName, preset] of Object.entries(manifest.tagPresets)) {
-        if (!poolMeta.tagPresets[tagName]) {
-          poolMeta.tagPresets[tagName] = structuredClone(preset);
+      if (manifest.tagPresets) {
+        for (const [tagName, preset] of Object.entries(manifest.tagPresets)) {
+          if (!poolMeta.tagPresets[tagName]) {
+            poolMeta.tagPresets[tagName] = structuredClone(preset);
+          }
         }
       }
     }
@@ -986,19 +1084,97 @@ export function importTemplateBundle(params: {
           copy.id = crypto.randomUUID().toUpperCase();
           copy.name = resolvedName;
           copy.createdAt = Date.now();
-          copy.layers = copy.layers.map((layer, layerIdx) => ({
-            ...layer,
-            // Re-sign/sanitize layer.id on import to prevent path injection in export temp filenames (BUG-007)
-            id: sanitizeLayerIdForFilename(
-              typeof layer.id === 'string' && /^[A-Za-z0-9_-]{1,48}$/.test(layer.id)
-                ? layer.id
-                : crypto.randomUUID().toUpperCase(),
-              layerIdx
-            ),
-            mediaPath: remapAssetPath(layer.mediaPath),
-            audioPath: remapAssetPath(layer.audioPath),
-            fontId: remapFontId(layer.fontId) ?? null
-          }));
+          copy.layers = copy.layers.map((layer, layerIdx) => {
+            const safeLayer = {
+              ...layer,
+              // Re-sign/sanitize layer.id on import to prevent path injection in export temp filenames (BUG-007)
+              id: sanitizeLayerIdForFilename(
+                typeof layer.id === 'string' && /^[A-Za-z0-9_-]{1,48}$/.test(layer.id)
+                  ? layer.id
+                  : crypto.randomUUID().toUpperCase(),
+                layerIdx
+              ),
+              zIndex: Math.round(safeFiniteNumber(layer.zIndex, layerIdx + 1, -1000, 10000)),
+              x: safeFiniteNumber(layer.x, 50, -50, 150),
+              y: safeFiniteNumber(layer.y, 50, -50, 150),
+              width: safeFiniteNumber(layer.width, 40, 1, 200),
+              height: safeFiniteNumber(layer.height, 40, 1, 200),
+              scale: safeFiniteNumber(layer.scale, 1, 0.05, 10),
+              opacity: safeFiniteNumber(layer.opacity, 1, 0, 1),
+              startOffset: safeFiniteNumber(layer.startOffset, 0, 0, 14400),
+              duration: safeFiniteNumber(layer.duration, 3, 0.05, 14400),
+              ...(layer.playbackRate !== undefined
+                ? { playbackRate: safeFiniteNumber(layer.playbackRate, 1, 0.25, 4) }
+                : {}),
+              ...(layer.animDuration !== undefined
+                ? { animDuration: safeFiniteNumber(layer.animDuration, 0.35, 0.05, 5) }
+                : {}),
+              ...(layer.mediaVolume !== undefined
+                ? { mediaVolume: safeFiniteNumber(layer.mediaVolume, 1, 0, 2) }
+                : {}),
+              ...(layer.audioVolume !== undefined
+                ? { audioVolume: safeFiniteNumber(layer.audioVolume, 1, 0, 2) }
+                : {}),
+              ...(layer.fadeInDuration !== undefined
+                ? { fadeInDuration: safeFiniteNumber(layer.fadeInDuration, 0, 0, 30) }
+                : {}),
+              ...(layer.fadeOutDuration !== undefined
+                ? { fadeOutDuration: safeFiniteNumber(layer.fadeOutDuration, 0, 0, 30) }
+                : {}),
+              ...(layer.mediaTrimStart !== undefined
+                ? { mediaTrimStart: safeFiniteNumber(layer.mediaTrimStart, 0, 0, 14400) }
+                : {}),
+              ...(layer.mediaTrimEnd != null
+                ? { mediaTrimEnd: safeFiniteNumber(layer.mediaTrimEnd, 0, 0, 14400) }
+                : {}),
+              ...(layer.maskIntensity !== undefined
+                ? { maskIntensity: safeFiniteNumber(layer.maskIntensity, 16, 4, 64) }
+                : {}),
+              ...(layer.fontSize !== undefined
+                ? { fontSize: safeFiniteNumber(layer.fontSize, 48, 8, 400) }
+                : {}),
+              ...(layer.strokeWidth !== undefined
+                ? { strokeWidth: safeFiniteNumber(layer.strokeWidth, 4, 0, 60) }
+                : {}),
+              ...(layer.shadowBlur !== undefined
+                ? { shadowBlur: safeFiniteNumber(layer.shadowBlur, 4, 0, 60) }
+                : {}),
+              ...(layer.bgAlpha !== undefined
+                ? { bgAlpha: safeFiniteNumber(layer.bgAlpha, 0.5, 0, 1) }
+                : {}),
+              ...(layer.bgRadius !== undefined
+                ? { bgRadius: safeFiniteNumber(layer.bgRadius, 8, 0, 200) }
+                : {}),
+              ...(layer.letterSpacing !== undefined
+                ? { letterSpacing: safeFiniteNumber(layer.letterSpacing, 0, -20, 100) }
+                : {}),
+              ...(layer.lineHeight !== undefined
+                ? { lineHeight: safeFiniteNumber(layer.lineHeight, 1.25, 0.8, 3) }
+                : {}),
+              ...(Array.isArray(layer.keyframes)
+                ? {
+                    // Filter out malformed/null keyframe entries before sanitizing fields (QA-P2-01)
+                    keyframes: layer.keyframes
+                      .slice(0, 200)
+                      .filter((kf): kf is NonNullable<typeof kf> => isPlainObject(kf))
+                      .map((kf) => ({
+                        ...kf,
+                        time: safeFiniteNumber(kf.time, 0, 0, 14400),
+                        x: safeFiniteNumber(kf.x, 50, -50, 150),
+                        y: safeFiniteNumber(kf.y, 50, -50, 150),
+                        width: safeFiniteNumber(kf.width, 40, 1, 200),
+                        height: safeFiniteNumber(kf.height, 40, 1, 200),
+                        scale: safeFiniteNumber(kf.scale, 1, 0.05, 10),
+                        opacity: safeFiniteNumber(kf.opacity, 1, 0, 1)
+                      }))
+                  }
+                : {}),
+              mediaPath: remapAssetPath(layer.mediaPath),
+              audioPath: remapAssetPath(layer.audioPath),
+              fontId: remapFontId(layer.fontId) ?? null
+            };
+            return safeLayer;
+          });
           if (copy.subtitleConfig?.fontId) {
             copy.subtitleConfig = {
               ...copy.subtitleConfig,

@@ -63,6 +63,7 @@ import {
   useVideoFilmstrip
 } from './EffectsTimelineFilmstrip';
 import { useStudioStore } from '../store/useStudioStore';
+import { subscribeRendererMediaCacheCleared } from './MediaCover';
 
 const TRACK_HEADER_WIDTH = 210;
 const TIMELINE_MIN_ZOOM = 1;
@@ -289,6 +290,16 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
     estHeight: 280
   });
   const [audioWaveforms, setAudioWaveforms] = useState<Record<string, number[]>>({});
+  const [waveformCacheEpoch, setWaveformCacheEpoch] = useState(0);
+  useEffect(
+    () =>
+      subscribeRendererMediaCacheCleared(() => {
+        inFlightAudioWaveformsRef.current.clear();
+        setAudioWaveforms({});
+        setWaveformCacheEpoch((n) => n + 1);
+      }),
+    []
+  );
   const [multiSelectedIDs, setMultiSelectedIDs] = useState<string[]>([]);
   const [multiDragPreview, setMultiDragPreview] = useState<Record<string, EffectsLayerOverride> | null>(null);
   const [verticalDragState, setVerticalDragState] = useState<{
@@ -465,7 +476,7 @@ export const EffectsTimeline: React.FC<EffectsTimelineProps> = ({
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [audioWaveformKey]);
+  }, [audioWaveformKey, waveformCacheEpoch]);
 
   useEffect(() => {
     if (!layerContextMenu) return;

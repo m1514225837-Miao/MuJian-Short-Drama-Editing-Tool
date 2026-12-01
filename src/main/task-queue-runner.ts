@@ -167,10 +167,9 @@ export class DualLaneQueueCoordinator {
   reportJobPhase(jobID: string, lane: TaskLane, phase: string, force = false): void {
     if (this.disposed) return;
     const active = this.activeByLane[lane];
-    if (active && active.job.id === jobID) {
-      if (active.stopRequested) return;
-      active.phase = phase;
-    }
+    // Drop stale phase callbacks for jobs that have already settled, moved on, or been cancelled (QA-P3-05)
+    if (!active || active.job.id !== jobID || active.stopRequested) return;
+    active.phase = phase;
     this.scheduleProgressEmit({ jobID, lane, phase }, force);
   }
 
@@ -261,15 +260,27 @@ export class DualLaneQueueCoordinator {
   private emitProgressNow(): void {
     if (this.disposed || !this.cb.onProgressEvent) return;
     this.lastProgressEmitAt = performance.now();
-    this.cb.onProgressEvent({
-      jobID: this.lastProgressMeta.jobID,
-      lane: this.lastProgressMeta.lane,
-      phase: this.lastProgressMeta.phase,
-      activeJobPhase: this.getCombinedActivePhase(),
-      activePhasesByJobID: this.getActivePhasesByJobID(),
-      whisperDownload: this.cb.getWhisperDownload?.(),
-      importPhase: this.cb.getImportPhase?.()
-    });
+    try {
+      this.cb.onProgressEvent({
+        jobID: this.lastProgressMeta.jobID,
+        lane: this.lastProgressMeta.lane,
+        phase: this.lastProgressMeta.phase,
+        activeJobPhase: this.getCombinedActivePhase(),
+        activePhasesByJobID: this.getActivePhasesByJobID(),
+        whisperDownload: this.cb.getWhisperDownload?.(),
+        importPhase: this.cb.getImportPhase?.()
+      });
+    } catch {
+      // Never let a disposed BrowserWindow / renderer IPC error poison the queue loop (QA-P1-07)
+    }
+  }
+
+  private safeNotifyStructureChanged(): void {
+    try {
+      this.cb.onStructureChanged();
+    } catch {
+      // Non-fatal UI/broadcast failure must not abort queue state transitions (QA-P1-07)
+    }
   }
 
   private pickNextJobForLane(lane: TaskLane): QueuedJob | null {
@@ -302,10 +313,10 @@ export class DualLaneQueueCoordinator {
           stopRequested: false
         };
         this.activeByLane[lane] = entry;
-        this.cb.onStructureChanged();
-        this.scheduleProgressEmit({ jobID: job.id, lane, phase: job.title }, true);
-
         try {
+          this.safeNotifyStructureChanged();
+          this.scheduleProgressEmit({ jobID: job.id, lane, phase: job.title }, true);
+
           await this.cb.onBeforeJob?.(job, lane, ac.signal);
           if (ac.signal.aborted || this.disposed) {
             throw new DOMException('已取消', 'AbortError');
@@ -316,22 +327,36 @@ export class DualLaneQueueCoordinator {
         } catch (err) {
           if (!this.disposed) {
             const isCancel = (err as Error)?.name === 'AbortError' || ac.signal.aborted;
-            this.cb.onJobError(job, lane, err, isCancel);
+            try {
+              this.cb.onJobError(job, lane, err, isCancel);
+            } catch {
+              // Isolate callback error so cleanup always runs (QA-P1-07)
+            }
+          }
+        } finally {
+          // Always remove completed/failed/cancelled job & settle waiters even if callbacks threw (QA-P1-07)
+          try {
+            const queue = this.cb.getQueue();
+            const idx = queue.findIndex((q) => q.id === job.id);
+            if (idx >= 0) {
+              queue.splice(idx, 1);
+            }
+          } catch {
+            // ignore queue lookup error
+          }
+          if (this.activeByLane[lane] === entry) {
+            this.activeByLane[lane] = null;
+          }
+          if (!this.disposed) {
+            this.safeNotifyStructureChanged();
+            this.scheduleProgressEmit({ phase: this.getCombinedActivePhase() }, true);
+          }
+          try {
+            this.cb.onJobSettled?.(job);
+          } catch {
+            // ignore listener error
           }
         }
-
-        // Remove completed/failed/cancelled job from shared queue by id
-        const queue = this.cb.getQueue();
-        const idx = queue.findIndex((q) => q.id === job.id);
-        if (idx >= 0) {
-          queue.splice(idx, 1);
-        }
-        this.activeByLane[lane] = null;
-        if (!this.disposed) {
-          this.cb.onStructureChanged();
-          this.scheduleProgressEmit({ phase: this.getCombinedActivePhase() }, true);
-        }
-        this.cb.onJobSettled?.(job);
       }
     } finally {
       this.laneRunning[lane] = false;

@@ -17,6 +17,7 @@ import type { Clip, Dialogue, NarrativeRole, Source } from '@shared/types';
 import { NARRATIVE_ROLE_LABELS } from '@shared/types';
 import type { DetailedAudioWaveform } from '@shared/ipc';
 import { getPalette, resolveIsDark, roleColor, toMediaURL } from '@shared/theme';
+import { subscribeRendererMediaCacheCleared } from './MediaCover';
 import { SourceLanguageHelper } from '@shared/episode-parser';
 import {
   TRIM_BREATH_PAD,
@@ -76,6 +77,10 @@ const HANDLE_W = 10;
 
 // In-memory LRU waveform cache keyed by `${source.path}|${source.audio ?? 'def'}`
 const waveformMemoryCache = new Map<string, DetailedAudioWaveform | null>();
+// Clear waveform memory cache whenever user invokes global cache clear (QA-P3-08)
+subscribeRendererMediaCacheCleared(() => {
+  waveformMemoryCache.clear();
+});
 function cacheWaveformMemory(key: string, value: DetailedAudioWaveform | null): void {
   if (waveformMemoryCache.has(key)) waveformMemoryCache.delete(key);
   else if (waveformMemoryCache.size >= 24) {
@@ -161,6 +166,14 @@ export const TrimModal: React.FC = () => {
   // Waveform state
   const [waveform, setWaveform] = useState<DetailedAudioWaveform | null>(null);
   const [waveformLoading, setWaveformLoading] = useState(false);
+  const [waveformCacheEpoch, setWaveformCacheEpoch] = useState(0);
+  useEffect(
+    () =>
+      subscribeRendererMediaCacheCleared(() => {
+        setWaveformCacheEpoch((n) => n + 1);
+      }),
+    []
+  );
 
   // Inline timecode editing
   const [editingTimeField, setEditingTimeField] = useState<'in' | 'out' | null>(null);
@@ -346,7 +359,7 @@ export const TrimModal: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [trimTarget?.sourceID, source?.path, source?.audio, source?.duration]);
+  }, [trimTarget?.sourceID, source?.path, source?.audio, source?.duration, waveformCacheEpoch]);
 
   const isDirty = useMemo(() => {
     return (
@@ -693,6 +706,8 @@ export const TrimModal: React.FC = () => {
 
       // Block transport & trim hotkeys while the unsaved-changes confirmation dialog is open (DESK-012)
       if (guardAction) return;
+      // Never hijack OS/browser modifier combos (Cmd/Ctrl/Alt + Arrow/Bracket/Space — QA-P2-16)
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
 
       if (e.code === 'Space') {
         if (e.repeat) return;

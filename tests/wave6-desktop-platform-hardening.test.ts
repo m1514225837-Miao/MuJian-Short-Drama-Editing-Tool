@@ -620,7 +620,9 @@ describe('Wave 6 Desktop Hardening — Wave 2 (P1 High-Frequency Defects)', () =
     // Simulated kill -9 abandoned render temp directory (5 minutes old)
     const orphanRenderDir = path.join(fakeOsTmp, 'dramacut-render-abc123');
     fs.mkdirSync(orphanRenderDir, { recursive: true });
-    fs.writeFileSync(path.join(orphanRenderDir, '0.mp4'), Buffer.alloc(4096, 1));
+    const orphanRenderFile = path.join(orphanRenderDir, '0.mp4');
+    fs.writeFileSync(orphanRenderFile, Buffer.alloc(4096, 1));
+    fs.utimesSync(orphanRenderFile, oldDate, oldDate);
     fs.utimesSync(orphanRenderDir, oldDate, oldDate);
 
     const res = pruneStalePreviewCache({

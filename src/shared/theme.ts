@@ -114,7 +114,12 @@ export function safeFilename(raw: string): string {
   for (const ch of ['/', ':', '\\', '?', '%', '*', '|', '"', '<', '>']) {
     clean = clean.split(ch).join('-');
   }
-  clean = clean.replace(/[. ]+$/g, '').trim();
+  // Linear trailing dot/space strip (avoids quadratic backtracking of `/[. ]+$/g`, QA-P3-10)
+  let end = clean.length;
+  while (end > 0 && (clean[end - 1] === '.' || clean[end - 1] === ' ')) {
+    end -= 1;
+  }
+  clean = clean.slice(0, end).trim();
   if (!clean || clean === '.' || clean === '..') return '幕剪成品';
   if (SAFE_FILENAME_RESERVED_RE.test(clean)) return `_${clean}`;
   return clean;
@@ -224,4 +229,54 @@ export function normalizeWheelDeltaY(
     return deltaY * Math.max(120, pagePx);
   }
   return deltaY;
+}
+
+/**
+ * Picks a high-contrast translucent backdrop for inline canvas text editing so dark text
+ * (e.g. #000000 / #111827) remains legible instead of disappearing into a fixed dark box (QA-P1-23).
+ */
+export function resolveContrastingTextEditorBg(textColor?: string | null): string {
+  const darkBg = 'rgba(11, 16, 26, 0.88)';
+  const lightBg = 'rgba(248, 250, 252, 0.94)';
+  const raw = (textColor || '').trim().toLowerCase();
+  if (!raw) return darkBg;
+
+  let r: number | null = null;
+  let g: number | null = null;
+  let b: number | null = null;
+
+  if (raw === 'black') {
+    r = 0;
+    g = 0;
+    b = 0;
+  } else if (raw === 'white') {
+    r = 255;
+    g = 255;
+    b = 255;
+  } else if (raw.startsWith('#')) {
+    const hex = raw.slice(1);
+    if (/^[0-9a-f]{3}$/.test(hex) || /^[0-9a-f]{4}$/.test(hex)) {
+      r = parseInt(hex[0] + hex[0], 16);
+      g = parseInt(hex[1] + hex[1], 16);
+      b = parseInt(hex[2] + hex[2], 16);
+    } else if (/^[0-9a-f]{6}$/.test(hex) || /^[0-9a-f]{8}$/.test(hex)) {
+      r = parseInt(hex.slice(0, 2), 16);
+      g = parseInt(hex.slice(2, 4), 16);
+      b = parseInt(hex.slice(4, 6), 16);
+    }
+  } else {
+    const m = /^rgba?\(\s*([0-9.]+)\s*[,\s]\s*([0-9.]+)\s*[,\s]\s*([0-9.]+)/.exec(raw);
+    if (m) {
+      r = Math.max(0, Math.min(255, Number(m[1])));
+      g = Math.max(0, Math.min(255, Number(m[2])));
+      b = Math.max(0, Math.min(255, Number(m[3])));
+    }
+  }
+
+  if (r == null || g == null || b == null || !Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) {
+    return darkBg;
+  }
+  // Perceived relative luminance (ITU-R BT.709)
+  const luminance = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+  return luminance < 0.35 ? lightBg : darkBg;
 }

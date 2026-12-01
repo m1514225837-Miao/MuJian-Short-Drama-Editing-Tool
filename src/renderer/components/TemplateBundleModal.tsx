@@ -20,6 +20,7 @@ import type {
   TemplateBundleInspectReport
 } from '@shared/types';
 import { fileManagerLabel, formatFileSize, formatShortDate } from '@shared/theme';
+import { isComposingEvent } from '@shared/shortcuts';
 import { formatIPCError, useStudioStore } from '../store/useStudioStore';
 
 export interface TemplateBundleModalProps {
@@ -107,6 +108,20 @@ export const TemplateBundleModal: React.FC<TemplateBundleModalProps> = ({
       return next;
     });
   }, [customTextPresets]);
+
+  // Close modal cleanly on Escape when not busy or composing IME input (QA-P1-19)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isComposingEvent(e)) return;
+      if (e.key === 'Escape' && !busy) {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [busy, onClose]);
 
   const chosenEffects = useMemo(
     () => effectsTemplates.filter((t) => selectedEffectsIDs[t.id]),

@@ -258,9 +258,9 @@ const FontSpecimenCover: React.FC<{
                 fontSize: 9.5,
                 padding: '1px 5px',
                 borderRadius: 4,
-                background: 'color-mix(in srgb, var(--accent) 88%, #000)',
-                color: '#FFFFFF',
-                fontWeight: 600
+                background: 'var(--accent)',
+                color: 'var(--accent-contrast)',
+                fontWeight: 700
               }}
             >
               使用中 ({usedByLabels.length})
@@ -491,21 +491,44 @@ const InspectorMediaPlayer: React.FC<{
 }> = ({ file, maxHeight = 220 }) => {
   const cached = getCachedMediaThumbMeta(file);
   const [playableURL, setPlayableURL] = useState<string>(() => toMediaURL(file.path));
+  const [proxyFallbackTried, setProxyFallbackTried] = useState(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
     setPlayableURL(toMediaURL(file.path));
+    setProxyFallbackTried(false);
     if (file.kind === 'video') {
       const codec = (cached?.codecName ?? '').toLowerCase();
-      const needsProxy =
-        Boolean(cached?.hasAlpha) &&
+      const hasAlpha = Boolean(cached?.hasAlpha);
+      const needsAlphaProxy =
+        hasAlpha &&
         (file.fileExtension === 'mov' ||
           codec.includes('prores') ||
           codec.includes('qtrle') ||
           codec.includes('hevc'));
-      if (needsProxy) {
+      // Also auto-proxy non-Chromium-native codecs (ProRes, HEVC/H.265, QTRLE, DNxHD, MKV/AVI/TS/FLV) (QA-P3-09)
+      const needsCodecProxy =
+        !hasAlpha &&
+        (codec.includes('prores') ||
+          codec.includes('qtrle') ||
+          codec.includes('hevc') ||
+          codec.includes('h265') ||
+          codec.includes('dnxhd') ||
+          file.fileExtension === 'mkv' ||
+          file.fileExtension === 'avi' ||
+          file.fileExtension === 'ts' ||
+          file.fileExtension === 'flv');
+      if (needsAlphaProxy || needsCodecProxy) {
+        setProxyFallbackTried(true);
         void window.dramacut
-          .resolvePlayableOverlayProxy(file.path, true)
+          .resolvePlayableOverlayProxy(file.path, hasAlpha)
           .then((proxyPath) => {
             if (!cancelled && proxyPath) setPlayableURL(toMediaURL(proxyPath));
           })
@@ -518,6 +541,24 @@ const InspectorMediaPlayer: React.FC<{
       cancelled = true;
     };
   }, [file.path, file.kind, file.fileExtension, cached?.hasAlpha, cached?.codecName]);
+
+  const handleVideoError = () => {
+    if (proxyFallbackTried || file.kind !== 'video') return;
+    setProxyFallbackTried(true);
+    const reqPath = file.path;
+    void window.dramacut
+      .resolvePlayableOverlayProxy(reqPath, Boolean(cached?.hasAlpha))
+      .then((proxyPath) => {
+        if (!mountedRef.current || !proxyPath) return;
+        const nextUrl = toMediaURL(proxyPath);
+        if (nextUrl !== playableURL) {
+          setPlayableURL(nextUrl);
+        }
+      })
+      .catch(() => {
+        // leave error state as-is
+      });
+  };
 
   const isAlpha = Boolean(
     cached?.hasAlpha ||
@@ -548,6 +589,7 @@ const InspectorMediaPlayer: React.FC<{
           src={playableURL}
           controls
           playsInline
+          onError={handleVideoError}
           style={{ width: '100%', height: '100%', objectFit: 'contain' }}
         />
       ) : file.kind === 'image' ? (
@@ -1030,6 +1072,8 @@ export const MediaLibraryView: React.FC = () => {
           hasBlockingIssue(ui)
       );
       if (hasGlobalModal) return;
+      // Check IME composition BEFORE handling Escape so cancelling Chinese pinyin never closes modals/renames (QA-P2-16)
+      if (isComposingEvent(e)) return;
 
       if (e.key === 'Escape') {
         if (editingFontAlias) {
@@ -1055,7 +1099,6 @@ export const MediaLibraryView: React.FC = () => {
         }
       }
 
-      if (isComposingEvent(e)) return;
       if (showTagManager || showBatchTagModal || singleTagTarget || renameFileTarget) return;
 
       const platform = useStudioStore.getState().snapshot?.platform ?? 'darwin';

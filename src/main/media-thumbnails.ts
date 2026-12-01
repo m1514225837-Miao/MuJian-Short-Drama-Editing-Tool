@@ -4,7 +4,7 @@ import path from 'node:path';
 import type { MediaAssetThumbMeta } from '../shared/types';
 import { renameFileWithRetrySync } from './disk-and-secrets';
 import { assetKindFromPath } from './media-library-fs';
-import { probeFileJSON, runTool } from './media-engine';
+import { probeFileJSON, resolveValidAudioStreamIndex, runTool } from './media-engine';
 import { getStorageRoot } from './paths';
 import { isPathUnderRoot } from './security-utils';
 
@@ -45,6 +45,9 @@ function hashKeyForAsset(realPath: string, fingerprint: string): string {
     .digest('hex')
     .slice(0, 24);
 }
+
+const SAFE_THUMB_SCALE_480 =
+  "scale=w='max(2,min(480,trunc(iw*min(480/iw,480/ih)/2)*2))':h='max(2,min(480,trunc(ih*min(480/iw,480/ih)/2)*2))'";
 
 function unwrapMediaPathInput(rawPath: string): string {
   const trimmed = (rawPath || '').trim();
@@ -203,8 +206,8 @@ async function extractVideoThumbFile(params: {
   }
 
   const encodeArgs = hasAlpha
-    ? ['-pix_fmt', 'rgba', '-f', 'image2']
-    : ['-q:v', '4', '-f', 'image2'];
+    ? ['-pix_fmt', 'rgba', '-f', 'image2', '-update', '1']
+    : ['-q:v', '4', '-f', 'image2', '-update', '1'];
 
   const attempts: string[][] = [];
 
@@ -219,7 +222,7 @@ async function extractVideoThumbFile(params: {
       '-map',
       '0:V:0',
       '-vf',
-      'thumbnail=24,scale=480:480:force_original_aspect_ratio=decrease',
+      `thumbnail=24,${SAFE_THUMB_SCALE_480}`,
       '-frames:v',
       '1',
       ...encodeArgs,
@@ -238,7 +241,7 @@ async function extractVideoThumbFile(params: {
       '-map',
       '0:V:0',
       '-vf',
-      'scale=480:480:force_original_aspect_ratio=decrease',
+      SAFE_THUMB_SCALE_480,
       '-frames:v',
       '1',
       ...encodeArgs,
@@ -410,13 +413,15 @@ async function buildAndCacheThumbMeta(
         const outPath = path.join(cacheDir, outName);
         const tmpPath = `${outPath}.${crypto.randomUUID()}.tmp${outExt}`;
         const encodeArgs =
-          outExt === '.png' ? ['-pix_fmt', 'rgba', '-f', 'image2'] : ['-q:v', '4', '-f', 'image2'];
+          outExt === '.png'
+            ? ['-pix_fmt', 'rgba', '-f', 'image2', '-update', '1']
+            : ['-q:v', '4', '-f', 'image2', '-update', '1'];
         const res = await runFFmpegQuiet(
           [
             '-i',
             realPath,
             '-vf',
-            'scale=480:480:force_original_aspect_ratio=decrease',
+            SAFE_THUMB_SCALE_480,
             '-frames:v',
             '1',
             ...encodeArgs,
@@ -559,9 +564,10 @@ async function buildAndCacheThumbMeta(
 }
 
 export async function getMediaAssetThumbMeta(
-  filePath: string,
+  rawFilePath: string,
   storageRoot = getStorageRoot()
 ): Promise<MediaAssetThumbMeta | null> {
+  const filePath = unwrapMediaPathInput(rawFilePath);
   if (!filePath || !fs.existsSync(filePath)) return null;
   let stat: fs.Stats;
   try {
@@ -612,7 +618,17 @@ export async function getMediaAssetThumbMeta(
           cached.height >= 0 &&
           Number.isFinite(cached.duration) &&
           cached.duration >= 0;
-        if (dimsValid && (!safeThumbName || (thumbPath && fs.existsSync(thumbPath)))) {
+        const thumbFileReady =
+          !safeThumbName ||
+          (Boolean(thumbPath) &&
+            (() => {
+              try {
+                return fs.statSync(thumbPath!).size > 0;
+              } catch {
+                return false;
+              }
+            })());
+        if (dimsValid && thumbFileReady) {
           // Throttled LRU mtime touch so actively viewed thumbnails aren't evicted by TTL (BUG-055)
           try {
             const metaStat = fs.statSync(metaPath);
@@ -800,11 +816,12 @@ const inFlightDetailedWaveforms = new Map<string, Promise<DetailedWaveformResult
  * for precision trim scrubbing & zooming, with disk caching and optional audio stream selection.
  */
 export async function getDetailedAudioWaveform(
-  filePath: string,
+  rawFilePath: string,
   audioStreamIndex: number | null | undefined = null,
   samplesPerSecondRaw = 20,
   storageRoot = getStorageRoot()
 ): Promise<DetailedWaveformResult | null> {
+  const filePath = unwrapMediaPathInput(rawFilePath);
   if (!filePath || !fs.existsSync(filePath)) return null;
   const samplesPerSecond = Math.max(
     4,
@@ -860,10 +877,14 @@ export async function getDetailedAudioWaveform(
 
   const task = withConcurrencySlot(async (batchSignal): Promise<DetailedWaveformResult | null> => {
     const decodeSampleRate = 1000;
+    const resolvedStreamIdx =
+      audioStreamIndex != null && Number.isInteger(audioStreamIndex) && audioStreamIndex >= 0
+        ? await resolveValidAudioStreamIndex(realPath, audioStreamIndex)
+        : null;
     const baseArgs = (mapTrack: boolean): string[] => {
       const args = ['-i', realPath, '-vn', '-t', '3600'];
-      if (mapTrack && audioStreamIndex != null && Number.isInteger(audioStreamIndex) && audioStreamIndex >= 0) {
-        args.push('-map', `0:${audioStreamIndex}`);
+      if (mapTrack && resolvedStreamIdx != null) {
+        args.push('-map', `0:${resolvedStreamIdx}`);
       }
       args.push('-ac', '1', '-ar', String(decodeSampleRate), '-f', 's16le', 'pipe:1');
       return args;
@@ -953,10 +974,11 @@ const inFlightFilmstrips = new Map<string, Promise<VideoFilmstripDiskInfo | null
  * for timeline main-track visual thumbnails.
  */
 export async function getVideoFilmstrip(
-  filePath: string,
+  rawFilePath: string,
   frameCountRaw = 32,
   storageRoot = getStorageRoot()
 ): Promise<VideoFilmstripDiskInfo | null> {
+  const filePath = unwrapMediaPathInput(rawFilePath);
   if (!filePath || !fs.existsSync(filePath)) return null;
   let stat: fs.Stats;
   try {
@@ -1069,8 +1091,9 @@ export async function getVideoFilmstrip(
 
     fs.mkdirSync(cacheDir, { recursive: true });
     const tmpPath = `${spritePath}.${crypto.randomUUID()}.tmp.jpg`;
-    const fps = Math.max(0.02, frameCount / Math.max(0.2, duration));
-    const vf = `fps=${fps.toFixed(5)},scale=${frameWidth}:${frameHeight}:force_original_aspect_ratio=increase:flags=lanczos,crop=${frameWidth}:${frameHeight},tile=${frameCount}x1`;
+    // Lower fps floor from 0.02 to 0.0005 so videos longer than 26.7 min stay evenly sampled across full duration (QA-P2-15)
+    const fps = Math.max(0.0005, frameCount / Math.max(0.2, duration));
+    const vf = `fps=${fps.toFixed(6)},scale=w='min(4096,max(${frameWidth},trunc(iw*max(${frameWidth}/iw,${frameHeight}/ih)/2)*2))':h='min(4096,max(${frameHeight},trunc(ih*max(${frameWidth}/iw,${frameHeight}/ih)/2)*2))':flags=lanczos,crop=${frameWidth}:${frameHeight},tile=${frameCount}x1`;
 
     // Full decode with low thread count avoids sparse-GOP `-skip_frame nokey` black trailing tiles
     const res = await runFFmpegQuiet(
@@ -1089,6 +1112,8 @@ export async function getVideoFilmstrip(
         '3',
         '-f',
         'image2',
+        '-update',
+        '1',
         tmpPath
       ],
       30_000,

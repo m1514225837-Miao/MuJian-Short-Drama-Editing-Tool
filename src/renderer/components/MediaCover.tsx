@@ -112,6 +112,7 @@ export function clearRendererMediaCaches(): void {
   cacheGeneration += 1;
   thumbCache.clear();
   thumbFailedKeys.clear();
+  thumbInFlight.clear();
   playableProxyCache.clear();
   clipThumbCache.clear();
   if (notifyTimer !== null) {
@@ -182,7 +183,9 @@ export async function loadMediaThumbMeta(
       return null;
     })
     .finally(() => {
-      thumbInFlight.delete(key);
+      if (thumbInFlight.get(key) === promise) {
+        thumbInFlight.delete(key);
+      }
     });
 
   thumbInFlight.set(key, promise);
@@ -427,7 +430,7 @@ export const MediaCover: React.FC<MediaCoverProps> = ({
     return () => {
       audioStateListeners.delete(sync);
       if (audioStateListeners.size === 0 && sharedAuditionAudio) {
-        sharedAuditionAudio.pause();
+        releaseAudioElement(sharedAuditionAudio);
         sharedAuditionAudio = null;
         sharedAuditionPath = '';
       }
@@ -466,44 +469,50 @@ export const MediaCover: React.FC<MediaCoverProps> = ({
     const seq = ++hoverSeqRef.current;
     if (hoverTimerRef.current !== null) window.clearTimeout(hoverTimerRef.current);
 
-    hoverTimerRef.current = window.setTimeout(async () => {
-      hoverTimerRef.current = null;
-      if (!mountedRef.current || !isHoveredRef.current || hoverSeqRef.current !== seq) return;
-      setVideoFailed(false);
-      setVideoReady(false);
-      let src = toMediaURL(file.path);
-      const codec = (meta?.codecName ?? '').toLowerCase();
-      const needsAlphaProxy =
-        Boolean(meta?.hasAlpha) &&
-        (file.fileExtension === 'mov' ||
-          codec.includes('prores') ||
-          codec.includes('qtrle') ||
-          codec.includes('hevc'));
+    hoverTimerRef.current = window.setTimeout(() => {
+      void (async () => {
+        try {
+          hoverTimerRef.current = null;
+          if (!mountedRef.current || !isHoveredRef.current || hoverSeqRef.current !== seq) return;
+          setVideoFailed(false);
+          setVideoReady(false);
+          let src = toMediaURL(file.path);
+          const codec = (meta?.codecName ?? '').toLowerCase();
+          const needsAlphaProxy =
+            Boolean(meta?.hasAlpha) &&
+            (file.fileExtension === 'mov' ||
+              codec.includes('prores') ||
+              codec.includes('qtrle') ||
+              codec.includes('hevc'));
 
-      if (needsAlphaProxy) {
-        const proxyKey = mediaThumbCacheKey(file);
-        const cachedProxy = touchProxyCache(proxyKey);
-        if (cachedProxy) {
-          src = toMediaURL(cachedProxy);
-        } else {
-          const gen = cacheGeneration;
-          try {
-            const proxyPath = await window.dramacut.resolvePlayableOverlayProxy(file.path, true);
-            if (!mountedRef.current || !isHoveredRef.current || hoverSeqRef.current !== seq) return;
-            if (proxyPath) {
-              if (gen === cacheGeneration) {
-                setProxyCacheEntry(proxyKey, proxyPath);
+          if (needsAlphaProxy) {
+            const proxyKey = mediaThumbCacheKey(file);
+            const cachedProxy = touchProxyCache(proxyKey);
+            if (cachedProxy) {
+              src = toMediaURL(cachedProxy);
+            } else {
+              const gen = cacheGeneration;
+              try {
+                const proxyPath = await window.dramacut.resolvePlayableOverlayProxy(file.path, true);
+                if (!mountedRef.current || !isHoveredRef.current || hoverSeqRef.current !== seq) return;
+                if (proxyPath) {
+                  if (gen === cacheGeneration) {
+                    setProxyCacheEntry(proxyKey, proxyPath);
+                  }
+                  src = toMediaURL(proxyPath);
+                }
+              } catch {
+                // fallback to direct url
               }
-              src = toMediaURL(proxyPath);
             }
-          } catch {
-            // fallback to direct url
           }
+          if (!mountedRef.current || !isHoveredRef.current || hoverSeqRef.current !== seq) return;
+          setVideoSrc(src);
+          setHoverPlaying(true);
+        } catch {
+          // ignore unexpected hover preview failures
         }
-      }
-      if (!mountedRef.current || !isHoveredRef.current || hoverSeqRef.current !== seq) return;
-      setVideoSrc(src);
-      setHoverPlaying(true);
+      })();
     }, 300);
   };
 

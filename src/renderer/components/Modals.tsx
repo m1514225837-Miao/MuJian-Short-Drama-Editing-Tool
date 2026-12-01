@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { isComposingEvent } from '@shared/shortcuts';
 import {
   AlertTriangle,
   BookmarkPlus,
@@ -79,6 +80,7 @@ const NewProjectModal: React.FC = () => {
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
+      if (isComposingEvent(e)) return;
       const st = useStudioStore.getState();
       if (st.confirmDialog || st.showSettingsModal || hasBlockingIssue(st)) return;
       if (e.key === 'Escape' && !submitting) setOpen(false);
@@ -160,6 +162,7 @@ const RenameProjectModal: React.FC = () => {
   useEffect(() => {
     if (!target) return;
     const onKey = (e: KeyboardEvent) => {
+      if (isComposingEvent(e)) return;
       const st = useStudioStore.getState();
       if (st.confirmDialog || st.showSettingsModal || hasBlockingIssue(st)) return;
       if (e.key === 'Escape' && !submitting) setTarget(null);
@@ -426,6 +429,7 @@ const AnalysisModal: React.FC = () => {
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
+      if (isComposingEvent(e)) return;
       const st = useStudioStore.getState();
       if (st.confirmDialog || st.showSettingsModal || hasBlockingIssue(st)) return;
       if (e.key === 'Escape' && !submitting && !polishing) setOpen(false);
@@ -1232,6 +1236,7 @@ const ImportConflictModal: React.FC = () => {
   useEffect(() => {
     if (!session) return;
     const onKey = (e: KeyboardEvent) => {
+      if (isComposingEvent(e)) return;
       const st = useStudioStore.getState();
       if (st.confirmDialog || st.showSettingsModal || hasBlockingIssue(st)) return;
       if (e.key === 'Escape' && !submitting) {
@@ -1387,16 +1392,31 @@ const ExportPlayerModal: React.FC = () => {
   const setTarget = useStudioStore((s) => s.setExportPlayerRecord);
   const setActiveModule = useStudioStore((s) => s.setActiveModule);
   const [sending, setSending] = useState(false);
+  const [videoSrc, setVideoSrc] = useState('');
+  const proxyAttemptedRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!target) {
       setSending(false);
+      setVideoSrc('');
+      proxyAttemptedRef.current = null;
+      return;
     }
+    setVideoSrc(toMediaURL(target.record.path));
+    proxyAttemptedRef.current = null;
   }, [target]);
 
   useEffect(() => {
     if (!target) return;
     const onKey = (e: KeyboardEvent) => {
+      if (isComposingEvent(e)) return;
       const st = useStudioStore.getState();
       if (st.confirmDialog || st.showSettingsModal || hasBlockingIssue(st)) return;
       if (e.key === 'Escape' && !sending) setTarget(null);
@@ -1411,15 +1431,42 @@ const ExportPlayerModal: React.FC = () => {
   return (
     <div className="dc-modal-backdrop" onClick={() => { if (!sending) setTarget(null); }}>
       <div className="dc-modal" onClick={(e) => e.stopPropagation()} style={{ width: 520, padding: 14, gap: 10 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexShrink: 0 }}>
           <strong className="truncate" style={{ fontSize: 13.5 }}>{record.title}</strong>
           <button disabled={sending} onClick={() => setTarget(null)}><X size={16} /></button>
         </div>
-        <div style={{ height: 480, background: '#05070B', borderRadius: 8, overflow: 'hidden' }}>
+        <div
+          style={{
+            height: 'min(480px, calc(85vh - 150px))',
+            minHeight: 180,
+            background: '#05070B',
+            borderRadius: 8,
+            overflow: 'hidden',
+            flexShrink: 1
+          }}
+        >
           <video
-            src={toMediaURL(record.path)}
+            src={videoSrc || toMediaURL(record.path)}
             controls
             autoPlay
+            onError={() => {
+              // Auto-fallback to Chromium-playable H.264 proxy for HEVC/ProRes files (QA-P3-09)
+              if (proxyAttemptedRef.current === record.path) return;
+              proxyAttemptedRef.current = record.path;
+              const reqPath = record.path;
+              void window.dramacut
+                .resolvePlayableOverlayProxy(reqPath, false)
+                .then((proxyPath) => {
+                  if (!mountedRef.current || proxyAttemptedRef.current !== reqPath || !proxyPath) return;
+                  const nextUrl = toMediaURL(proxyPath);
+                  if (nextUrl !== (videoSrc || toMediaURL(reqPath))) {
+                    setVideoSrc(nextUrl);
+                  }
+                })
+                .catch(() => {
+                  // ignore proxy failure
+                });
+            }}
             style={{ width: '100%', height: '100%', objectFit: 'contain' }}
           />
         </div>
@@ -1476,6 +1523,7 @@ const IssueAlertModal: React.FC = () => {
   useEffect(() => {
     if (!visible) return;
     const onKey = (e: KeyboardEvent) => {
+      if (isComposingEvent(e)) return;
       if (e.key !== 'Escape') return;
       // Let GlobalConfirmModal take precedence when open above IssueAlertModal
       if (useStudioStore.getState().confirmDialog) return;

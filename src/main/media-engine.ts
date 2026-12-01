@@ -27,6 +27,7 @@ import { clipLength } from '../shared/montage-engine';
 import { roundedSliceKey } from '../shared/stitch-combiner';
 import { pathBasename } from '../shared/theme';
 import {
+  cleanupTempWorkDir,
   createTempWorkDir,
   isSameFilePath,
   matchesFileHash,
@@ -51,6 +52,26 @@ export interface RunResult {
 
 const MAX_STDERR_BYTES = 64 * 1024;
 const activeToolProcesses = new Set<ChildProcess>();
+const activeExportStagingFiles = new Set<string>();
+
+export function registerActiveExportStaging(filePath: string): () => void {
+  if (!filePath) return () => {};
+  activeExportStagingFiles.add(filePath);
+  return () => {
+    activeExportStagingFiles.delete(filePath);
+  };
+}
+
+export function cleanupActiveExportStagingFiles(): void {
+  for (const f of Array.from(activeExportStagingFiles)) {
+    activeExportStagingFiles.delete(f);
+    try {
+      if (fs.existsSync(f)) fs.rmSync(f, { force: true });
+    } catch {
+      // ignore locked staging file
+    }
+  }
+}
 
 export function registerActiveToolProcess(child: ChildProcess): () => void {
   activeToolProcesses.add(child);
@@ -60,8 +81,31 @@ export function registerActiveToolProcess(child: ChildProcess): () => void {
   return cleanup;
 }
 
-export function killAllActiveTools(): void {
+function forceKillProcessTree(child: ChildProcess): void {
+  try {
+    if (process.platform === 'win32' && child.pid) {
+      spawn('taskkill', ['/F', '/T', '/PID', String(child.pid)], {
+        stdio: 'ignore',
+        windowsHide: true
+      }).unref?.();
+    } else {
+      child.kill('SIGKILL');
+    }
+  } catch {
+    // ignore already-exited child
+  }
+}
+
+export function killAllActiveTools(options?: { immediateKill?: boolean }): void {
+  const immediateKill = Boolean(options?.immediateKill);
   for (const child of Array.from(activeToolProcesses)) {
+    if (immediateKill) {
+      // During app will-quit / dispose, an unref'd timer never fires before process exit (QA-P0-04):
+      // immediately force-terminate child processes so ffmpeg / whisper-cli cannot escape as orphans.
+      forceKillProcessTree(child);
+      activeToolProcesses.delete(child);
+      continue;
+    }
     try {
       child.kill('SIGTERM');
     } catch {
@@ -70,13 +114,16 @@ export function killAllActiveTools(): void {
     const killTimer = setTimeout(() => {
       try {
         if (child.exitCode === null && child.signalCode === null) {
-          child.kill('SIGKILL');
+          forceKillProcessTree(child);
         }
       } catch {
         // ignore
       }
     }, 1500);
     killTimer.unref?.();
+  }
+  if (immediateKill) {
+    cleanupActiveExportStagingFiles();
   }
 }
 
@@ -88,6 +135,7 @@ export async function runTool(
     stdinData?: Buffer;
     timeoutMs?: number;
     captureStdout?: boolean;
+    maxStdoutBytes?: number;
     onStderrLine?: (line: string) => void;
     onStdoutLine?: (line: string) => void;
   }
@@ -97,6 +145,7 @@ export async function runTool(
   }
   const binPath = resolveBinaryPath(tool);
   const captureStdout = options?.captureStdout !== false;
+  const maxStdoutBytes = options?.maxStdoutBytes ?? 512 * 1024 * 1024; // 512 MB hard cap against runaway stdout OOM
   // On Linux, inject bundled `../lib` into LD_LIBRARY_PATH only when binPath is a bundled/custom path (not system /usr/bin) (BUG-071)
   let spawnEnv: NodeJS.ProcessEnv | undefined;
   if (process.platform === 'linux' && path.isAbsolute(binPath) && !binPath.startsWith('/usr/')) {
@@ -118,6 +167,8 @@ export async function runTool(
     const unregister = registerActiveToolProcess(child);
 
     const stdoutChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stdoutOverflow = false;
     let stderrTail = '';
     let sawNoSpace = false;
     let stderrPending = '';
@@ -125,6 +176,7 @@ export async function runTool(
     let timedOut = false;
     let decodeStorm = false;
     let decodeErrorBurst = 0;
+    let lastDecodeErrorAt = 0;
     let sigkillTimer: NodeJS.Timeout | null = null;
     let timeoutTimer: NodeJS.Timeout | null = null;
 
@@ -177,12 +229,27 @@ export async function runTool(
     });
 
     child.stdout?.on('data', (chunk: Buffer) => {
-      if (captureStdout) stdoutChunks.push(chunk);
+      if (captureStdout && !stdoutOverflow) {
+        if (stdoutBytes + chunk.length > maxStdoutBytes) {
+          stdoutOverflow = true;
+          stdoutChunks.length = 0;
+          terminateChild();
+        } else {
+          stdoutChunks.push(chunk);
+          stdoutBytes += chunk.length;
+        }
+      }
       if (options?.onStdoutLine) {
         stdoutPending += chunk.toString('utf8');
         const lines = stdoutPending.split(/\r?\n/);
         stdoutPending = lines.pop() ?? '';
-        for (const l of lines) options.onStdoutLine(l);
+        for (const l of lines) {
+          // Under `-loglevel error`, FFmpeg emits progress on stdout (`out_time_us=`/`out_time_ms=`) instead of stderr `frame=`; reset burst counter on real forward progress (QA-P3-07)
+          if (tool === 'ffmpeg' && (l.startsWith('out_time_us=') || l.startsWith('out_time_ms='))) {
+            decodeErrorBurst = 0;
+          }
+          options.onStdoutLine(l);
+        }
       }
     });
 
@@ -194,11 +261,17 @@ export async function runTool(
         stderrTail = stderrTail.slice(-MAX_STDERR_BYTES);
       }
       // Circuit-breaker against FFmpeg `-loop 1` infinite decode error storm on corrupt inputs (BUG-001)
+      // Uses a sliding 2.5s burst window so isolated decoder warnings over long videos under `-loglevel error` never falsely trip (QA-P3-07)
       if (tool === 'ffmpeg' && !decodeStorm) {
         const errHits = text.match(
           /Invalid PNG signature|Decoding error|Error while decoding stream|inflate returned error|Error submitting packet to decoder|Invalid data found when processing input|corrupt/gi
         );
         if (errHits && errHits.length > 0) {
+          const nowMs = performance.now();
+          if (lastDecodeErrorAt > 0 && nowMs - lastDecodeErrorAt > 2500) {
+            decodeErrorBurst = 0;
+          }
+          lastDecodeErrorAt = nowMs;
           decodeErrorBurst += errHits.length;
           if (decodeErrorBurst >= 120) {
             decodeStorm = true;
@@ -239,6 +312,10 @@ export async function runTool(
         reject(new Error(`${tool} 执行超时（${options?.timeoutMs}ms）`));
         return;
       }
+      if (stdoutOverflow) {
+        reject(new Error(`${tool} 标准输出超过安全内存上限（${Math.round(maxStdoutBytes / (1024 * 1024))} MB），已自动中止。`));
+        return;
+      }
       if (decodeStorm) {
         reject(new Error('输入素材已损坏或格式无效，检测到 FFmpeg 连续解码异常，已自动中止导出。'));
         return;
@@ -269,13 +346,59 @@ export function makeCompactStagingPath(destination: string): string {
 }
 
 /**
- * Validates destination folder writability & Windows MAX_PATH budget BEFORE
- * starting lengthy FFmpeg renders so read-only / permission / path-length failures
- * surface immediately with actionable Chinese guidance (DESK-006 / DESK-007).
+ * Pre-checks free disk space on the filesystem hosting `targetDir` via `fs.statfsSync`
+ * (gracefully skipped when the platform/mount does not support statfs) so renders and
+ * large model downloads fail fast with an actionable Chinese error instead of burning
+ * minutes before hitting ENOSPC (QA-P2-11).
+ */
+export function assertSufficientDiskSpace(
+  targetDir: string,
+  requiredBytes: number,
+  actionLabel = '写入导出文件'
+): void {
+  if (!Number.isFinite(requiredBytes) || requiredBytes <= 0) return;
+  const statfsFn = (fs as unknown as {
+    statfsSync?: (p: string) => { bavail?: number | bigint; bsize?: number | bigint };
+  }).statfsSync;
+  if (typeof statfsFn !== 'function') return;
+
+  let probeDir = path.resolve(targetDir);
+  while (!fs.existsSync(probeDir)) {
+    const parent = path.dirname(probeDir);
+    if (!parent || parent === probeDir) return;
+    probeDir = parent;
+  }
+
+  let availableBytes: number | null = null;
+  try {
+    const info = statfsFn(probeDir);
+    const bavail = Number(info?.bavail);
+    const bsize = Number(info?.bsize);
+    if (Number.isFinite(bavail) && Number.isFinite(bsize) && bavail >= 0 && bsize > 0) {
+      availableBytes = bavail * bsize;
+    }
+  } catch {
+    return;
+  }
+
+  if (availableBytes !== null && availableBytes < requiredBytes) {
+    const availMB = Math.max(0, Math.floor(availableBytes / (1024 * 1024)));
+    const needMB = Math.max(1, Math.ceil(requiredBytes / (1024 * 1024)));
+    throw new Error(
+      `磁盘剩余空间不足（当前可用约 ${availMB} MB，${actionLabel}至少需要约 ${needMB} MB），请清理磁盘空间或更换其他磁盘目录后重试。`
+    );
+  }
+}
+
+/**
+ * Validates destination folder writability (via real probe write/unlink so Windows NTFS ACLs
+ * and Controlled Folder Access are accurately detected), available disk space, and Windows
+ * MAX_PATH budget BEFORE starting lengthy FFmpeg renders (DESK-006 / DESK-007 / QA-P2-11).
  */
 export function assertWritableExportDir(
   destinationFilePath: string,
-  platform: NodeJS.Platform = process.platform
+  platform: NodeJS.Platform = process.platform,
+  minFreeBytes = 32 * 1024 * 1024
 ): void {
   const resolvedDest = path.resolve(destinationFilePath);
   const dir = path.dirname(resolvedDest);
@@ -286,7 +409,19 @@ export function assertWritableExportDir(
   }
   try {
     fs.mkdirSync(dir, { recursive: true });
-    fs.accessSync(dir, fs.constants.W_OK);
+    // Real create+unlink probe reliably catches Windows NTFS ACL / Controlled Folder Access
+    // where fs.accessSync(dir, W_OK) can return false positives (QA-P2-11)
+    const probePath = path.join(dir, `.dc_wprobe_${crypto.randomBytes(4).toString('hex')}.tmp`);
+    const fd = fs.openSync(probePath, 'wx');
+    try {
+      fs.closeSync(fd);
+    } finally {
+      try {
+        fs.unlinkSync(probePath);
+      } catch {
+        // ignore cleanup error
+      }
+    }
   } catch (err) {
     const code = (err as NodeJS.ErrnoException | undefined)?.code;
     if (code === 'EROFS') {
@@ -308,6 +443,9 @@ export function assertWritableExportDir(
     throw new Error(
       `无法访问或写入目标导出目录：${err instanceof Error ? err.message : String(err)}`
     );
+  }
+  if (minFreeBytes > 0) {
+    assertSufficientDiskSpace(dir, minFreeBytes, '导出成片');
   }
 }
 
@@ -384,6 +522,34 @@ export async function runFFmpeg(
   return res;
 }
 
+let cachedFFmpegFilterScriptFlag: '-/filter_complex' | '-filter_complex_script' | null = null;
+
+export function parseFFmpegMajorVersion(versionOutput: string): number | null {
+  const m = /ffmpeg\s+version\s+n?(\d+)\./i.exec(versionOutput);
+  if (!m) return null;
+  const major = Number(m[1]);
+  return Number.isFinite(major) && major > 0 ? major : null;
+}
+
+/**
+ * Resolves the FFmpeg filtergraph-from-file CLI flag based on the installed FFmpeg major version:
+ * FFmpeg >= 7 supports `-/filter_complex`; FFmpeg <= 6 requires `-filter_complex_script` (QA-P3-07).
+ */
+export async function getFFmpegFilterComplexScriptFlag(): Promise<
+  '-/filter_complex' | '-filter_complex_script'
+> {
+  if (cachedFFmpegFilterScriptFlag) return cachedFFmpegFilterScriptFlag;
+  try {
+    const res = await runTool('ffmpeg', ['-version'], { timeoutMs: 6_000, captureStdout: true });
+    const major = parseFFmpegMajorVersion(res.stdout.toString('utf8'));
+    cachedFFmpegFilterScriptFlag =
+      major !== null && major < 7 ? '-filter_complex_script' : '-/filter_complex';
+  } catch {
+    cachedFFmpegFilterScriptFlag = '-/filter_complex';
+  }
+  return cachedFFmpegFilterScriptFlag;
+}
+
 // ============================================================================
 // Probing Videos & Effect Overlays
 // ============================================================================
@@ -411,18 +577,42 @@ interface FFprobePayload {
 
 export async function probeFileJSON(
   filePath: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  timeoutMs = 20_000
 ): Promise<FFprobePayload> {
   const safePath = path.resolve(filePath);
   const res = await runTool(
     'ffprobe',
     ['-v', 'error', '-show_format', '-show_streams', '-of', 'json', '-i', safePath],
-    { signal }
+    { signal, timeoutMs }
   );
   if (res.status !== 0) {
     throw new Error(`无法读取媒体信息：${pathBasename(filePath)}\n${res.stderr.slice(-300)}`);
   }
   return JSON.parse(res.stdout.toString('utf8')) as FFprobePayload;
+}
+
+/**
+ * Builds an FFmpeg `scale` filter that fits any aspect ratio (including extreme 1920x1 or 1x1920)
+ * inside `targetW x targetH` with even-aligned output dimensions strictly >= 2px (QA-P2-13).
+ */
+export function buildSafeContainScaleFilter(targetW: number, targetH: number): string {
+  const w = Math.max(2, Math.floor(targetW / 2) * 2);
+  const h = Math.max(2, Math.floor(targetH / 2) * 2);
+  return `scale=w='max(2,min(${w},trunc(iw*min(${w}/iw,${h}/ih)/2)*2))':h='max(2,min(${h},trunc(ih*min(${w}/iw,${h}/ih)/2)*2))'`;
+}
+
+/**
+ * Builds a bounded FFmpeg cover `scale` filter that fills at least `targetW x targetH`
+ * while capping intermediate dimensions at 4096px so extreme 1920x1 sources never allocate
+ * absurd multi-hundred-thousand-pixel buffers before `crop` (QA-P2-13).
+ */
+export function buildSafeCoverScaleFilter(targetW: number, targetH: number): string {
+  const w = Math.max(2, Math.floor(targetW / 2) * 2);
+  const h = Math.max(2, Math.floor(targetH / 2) * 2);
+  const capW = Math.max(w, 4096);
+  const capH = Math.max(h, 4096);
+  return `scale=w='min(${capW},max(${w},trunc(iw*max(${w}/iw,${h}/ih)/2)*2))':h='min(${capH},max(${h},trunc(ih*max(${w}/iw,${h}/ih)/2)*2))'`;
 }
 
 function parsePositiveDuration(...candidates: Array<string | number | undefined>): number {
@@ -500,6 +690,7 @@ export async function inspectEffectOverlay(
   width: number;
   height: number;
   audioTrackOrdinal: number | null;
+  audioStreamIndex: number | null;
   hasAlpha: boolean;
   codecName: string;
 }> {
@@ -528,9 +719,12 @@ export async function inspectEffectOverlay(
 
   const audioStreams = streams.filter((s) => s.codec_type === 'audio');
   let audioTrackOrdinal: number | null = null;
+  let audioStreamIndex: number | null = null;
   if (audioStreams.length > 0) {
     const defIdx = audioStreams.findIndex((s) => (s.disposition?.default ?? 0) === 1);
     audioTrackOrdinal = defIdx >= 0 ? defIdx : 0;
+    const chosen = audioStreams[audioTrackOrdinal];
+    audioStreamIndex = typeof chosen?.index === 'number' ? chosen.index : null;
   }
 
   const alphaTag = video.tags?.alpha_mode?.trim();
@@ -543,6 +737,7 @@ export async function inspectEffectOverlay(
     width,
     height,
     audioTrackOrdinal,
+    audioStreamIndex,
     hasAlpha,
     codecName: video.codec_name ?? ''
   };
@@ -670,7 +865,7 @@ async function runSingleFrameJPEG(
     '-frames:v',
     '1',
     '-vf',
-    `scale=${edge}:${edge}:force_original_aspect_ratio=decrease,format=yuvj420p`,
+    `${buildSafeContainScaleFilter(edge, edge)},format=yuvj420p`,
     '-c:v',
     'mjpeg',
     '-strict',
@@ -723,6 +918,30 @@ export async function extractFrameJPEG(
   return Buffer.alloc(0);
 }
 
+const MAX_CONCURRENT_SOURCE_THUMBS = 4;
+let activeSourceThumbCount = 0;
+const sourceThumbWaitQueue: Array<() => void> = [];
+
+async function withSourceThumbSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (activeSourceThumbCount >= MAX_CONCURRENT_SOURCE_THUMBS) {
+    await new Promise<void>((resolve) => {
+      sourceThumbWaitQueue.push(resolve);
+    });
+  } else {
+    activeSourceThumbCount += 1;
+  }
+  try {
+    return await fn();
+  } finally {
+    const next = sourceThumbWaitQueue.shift();
+    if (next) {
+      next();
+    } else {
+      activeSourceThumbCount = Math.max(0, activeSourceThumbCount - 1);
+    }
+  }
+}
+
 export async function ensureThumbnailCached(
   source: Source,
   second: number,
@@ -735,7 +954,8 @@ export async function ensureThumbnailCached(
   const existing = inFlightThumbnails.get(dst);
   if (existing) return await existing;
 
-  const work = (async (): Promise<string> => {
+  const work = withSourceThumbSlot(async (): Promise<string> => {
+    if (hasValidCachedJPEG(dst)) return dst;
     fs.mkdirSync(path.dirname(dst), { recursive: true });
     const ts = clampFrameSecond(source, second);
 
@@ -774,7 +994,7 @@ export async function ensureThumbnailCached(
       }
       throw err;
     }
-  })().finally(() => {
+  }).finally(() => {
     if (inFlightThumbnails.get(dst) === work) {
       inFlightThumbnails.delete(dst);
     }
@@ -790,15 +1010,18 @@ export async function extractAudioFLAC(
   length: number,
   signal?: AbortSignal
 ): Promise<Buffer> {
-  if (source.audio == null) return Buffer.alloc(0);
+  if (source.audio == null || !Number.isInteger(source.audio) || source.audio < 0) return Buffer.alloc(0);
+  const safeStart = Number.isFinite(start) && start > 0 ? start : 0;
+  const safeLen = Number.isFinite(length) && length > 0 ? length : 0;
+  if (safeLen <= 0) return Buffer.alloc(0);
   const res = await runFFmpeg(
     [
       '-ss',
-      String(start),
+      safeStart.toFixed(3),
       '-i',
       path.resolve(source.path),
       '-t',
-      String(length),
+      safeLen.toFixed(3),
       '-map',
       `0:${source.audio}`,
       '-ac',
@@ -823,16 +1046,19 @@ export async function extractAudioWAV(
   destinationPath: string,
   signal?: AbortSignal
 ): Promise<void> {
-  if (source.audio == null) return;
+  if (source.audio == null || !Number.isInteger(source.audio) || source.audio < 0) return;
+  const safeStart = Number.isFinite(start) && start > 0 ? start : 0;
+  const safeLen = Number.isFinite(length) && length > 0 ? length : 0;
+  if (safeLen <= 0) return;
   await runFFmpeg(
     [
       '-y',
       '-ss',
-      String(start),
+      safeStart.toFixed(3),
       '-i',
       path.resolve(source.path),
       '-t',
-      String(length),
+      safeLen.toFixed(3),
       '-map',
       `0:${source.audio}`,
       '-ac',
@@ -907,9 +1133,45 @@ export async function computeSilenceChunkLength(
 let cachedHardwareEncoder: string[] | null | undefined;
 let cachedHardwareEncoderName: string | null | undefined;
 let hwProbeInFlight: Promise<string[] | null> | null = null;
+const blacklistedHardwareEncoders = new Set<string>();
 
-export function invalidateHardwareEncoderCache(): void {
-  // Reset to `undefined` (pending re-probe) rather than permanently locking to `null` on a single transient error (BUG-068)
+/**
+ * Classifies whether an FFmpeg export error could plausibly be resolved by falling back
+ * from a hardware encoder to software `libx264`, avoiding pointless full-length CPU re-runs
+ * on disk-full, permission, corrupt-input, or filter/option syntax failures (QA-P1-17).
+ */
+export function shouldFallbackFromHardwareError(err: unknown): boolean {
+  if (isNVENCConcurrencyError(err)) return true;
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  if (!msg) return true;
+  if (
+    /磁盘空间不足|No space left|ENOSPC|Disk full|没有写入权限|EACCES|EPERM|Read-only file system/i.test(
+      msg
+    )
+  ) {
+    return false;
+  }
+  if (
+    /Option .+ not found|Option not found|No such file|Invalid data found|已损坏|格式无效|No such filter|Invalid too big or non positive size|Missing '\)'|too many args|Error initializing filter|Filter not found|Stream map .* matches no streams/i.test(
+      msg
+    )
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function invalidateHardwareEncoderCache(failedEncoderName?: string | null): void {
+  const toBlacklist = failedEncoderName ?? cachedHardwareEncoderName;
+  if (toBlacklist) {
+    blacklistedHardwareEncoders.add(toBlacklist);
+  }
+  cachedHardwareEncoder = undefined;
+  cachedHardwareEncoderName = undefined;
+}
+
+export function resetHardwareEncoderBlacklistForTests(): void {
+  blacklistedHardwareEncoders.clear();
   cachedHardwareEncoder = undefined;
   cachedHardwareEncoderName = undefined;
 }
@@ -1049,6 +1311,7 @@ export async function getPreferredHardwareVideoArgs(): Promise<string[] | null> 
   }
 
   for (const cand of candidates) {
+    if (blacklistedHardwareEncoders.has(cand.name)) continue;
     if (!availableEncoders.includes(cand.name)) continue;
     if (await smokeTestVideoEncoder(cand.args)) {
       cachedHardwareEncoder = cand.args;
@@ -1142,7 +1405,7 @@ export async function renderTimeline(params: {
 
   const firstSrc = sourceMap.get(clips[0].source)!;
   const { width, height } = resolveExportDimensions(resolution, firstSrc.width, firstSrc.height);
-  const filter = `scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p`;
+  const filter = `${buildSafeContainScaleFilter(width, height)},pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p`;
 
   const tempDir = createTempWorkDir('dramacut-render-');
   try {
@@ -1248,7 +1511,7 @@ export async function renderTimeline(params: {
       await encodeAll(Boolean(hwArgs));
     } catch (err) {
       if ((err as Error)?.name === 'AbortError' || signal?.aborted) throw err;
-      if (hwArgs) {
+      if (hwArgs && shouldFallbackFromHardwareError(err)) {
         const nvencConcurrency = isNVENCConcurrencyError(err);
         if (nvencConcurrency) {
           onConcurrencyThrottle?.();
@@ -1264,7 +1527,7 @@ export async function renderTimeline(params: {
         }
         await encodeAll(false);
         if (!nvencConcurrency) {
-          invalidateHardwareEncoderCache();
+          invalidateHardwareEncoderCache(getCachedHardwareEncoderName());
         }
       } else {
         throw err;
@@ -1278,6 +1541,7 @@ export async function renderTimeline(params: {
     fs.mkdirSync(path.dirname(destination), { recursive: true });
     // Compact staging filename (16 chars) to avoid Windows MAX_PATH overflow (BUG-076 / DESK-006)
     const staging = makeCompactStagingPath(destination);
+    const unregisterStaging = registerActiveExportStaging(staging);
     let moved = false;
     try {
       onProgress?.(0.95, '正在无损封装成片…');
@@ -1288,6 +1552,7 @@ export async function renderTimeline(params: {
       renameFileWithRetrySync(staging, destination);
       moved = true;
     } finally {
+      unregisterStaging();
       if (!moved) {
         try {
           fs.rmSync(staging, { force: true });
@@ -1298,11 +1563,7 @@ export async function renderTimeline(params: {
     }
     onProgress?.(1.0, '导出完成');
   } finally {
-    try {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    } catch {
-      // non-fatal cleanup error (Windows EBUSY/AV)
-    }
+    cleanupTempWorkDir(tempDir);
   }
 }
 
@@ -1447,9 +1708,9 @@ export async function renderStitchBatch(params: {
         : '';
     const dedupSuffix = dedupChain ? `,${dedupChain}` : '';
     if (aspectFit === '居中黑边') {
-      return `[0:V:0]scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p${dedupSuffix},fps=30,format=yuv420p[vout]`;
+      return `[0:V:0]setpts=PTS-STARTPTS,${buildSafeContainScaleFilter(width, height)},pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p${dedupSuffix},fps=30,format=yuv420p[vout]`;
     }
-    return `[0:V:0]split=2[bg][fg];[bg]scale=${blurW}:${blurH}:force_original_aspect_ratio=increase,crop=${blurW}:${blurH},gblur=sigma=10,scale=${width}:${height},setsar=1[bgb];[fg]scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1[fgs];[bgb][fgs]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30,format=yuv420p${dedupSuffix},fps=30,format=yuv420p[vout]`;
+    return `[0:V:0]setpts=PTS-STARTPTS,split=2[bg][fg];[bg]${buildSafeCoverScaleFilter(blurW, blurH)},crop=${blurW}:${blurH},gblur=sigma=10,scale=${width}:${height},setsar=1[bgb];[fg]${buildSafeContainScaleFilter(width, height)},setsar=1[fgs];[bgb][fgs]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30,format=yuv420p${dedupSuffix},fps=30,format=yuv420p[vout]`;
   };
 
   // Build Stage-1 pre-encode job plan:
@@ -1619,6 +1880,9 @@ export async function renderStitchBatch(params: {
     };
 
     let stage1HitNVENCConcurrency = false;
+    let stage1FellBackToSoftware = false;
+    // Serialize NVENC retries so siblings do not collide again after 150ms (QA-P1-17)
+    let nvencRetryGate: Promise<void> = Promise.resolve();
     const encodeStage1 = async (useHardware: boolean) => {
       const swThreadLimit = computeSoftwareThreadLimit(workerLimit);
       const hwEnabled = useHardware && Boolean(hwArgs);
@@ -1642,10 +1906,32 @@ export async function renderStitchBatch(params: {
                 // Stage 2 re-encodes everything anyway, so software fallback for one chunk is safe
                 await encodeOneVariant(job, softwareVideoArgs(true, swThreadLimit), controls.signal);
               } else {
-                // Stage 2 uses -c copy concat: NEVER mix NVENC + libx264 chunks; wait briefly and retry HW at 1 lane
-                await new Promise((r) => setTimeout(r, 150));
-                if (controls.signal.aborted) throw new DOMException('已取消', 'AbortError');
-                await encodeOneVariant(job, hwArgs!, controls.signal);
+                // Stage 2 uses -c copy concat: NEVER mix NVENC + libx264 chunks; serialize retries with backoff
+                const prevGate = nvencRetryGate;
+                let releaseGate!: () => void;
+                nvencRetryGate = new Promise<void>((r) => {
+                  releaseGate = r;
+                });
+                await prevGate;
+                try {
+                  let lastErr: unknown = err;
+                  let succeeded = false;
+                  for (const delayMs of [350, 800]) {
+                    await new Promise((r) => setTimeout(r, delayMs));
+                    if (controls.signal.aborted) throw new DOMException('已取消', 'AbortError');
+                    try {
+                      await encodeOneVariant(job, hwArgs!, controls.signal);
+                      succeeded = true;
+                      break;
+                    } catch (retryErr) {
+                      if (!isNVENCConcurrencyError(retryErr)) throw retryErr;
+                      lastErr = retryErr;
+                    }
+                  }
+                  if (!succeeded) throw lastErr;
+                } finally {
+                  releaseGate();
+                }
               }
             } else {
               throw err;
@@ -1669,7 +1955,7 @@ export async function renderStitchBatch(params: {
       await encodeStage1(Boolean(hwArgs));
     } catch (err) {
       if ((err as Error)?.name === 'AbortError' || signal?.aborted) throw err;
-      if (hwArgs) {
+      if (hwArgs && shouldFallbackFromHardwareError(err)) {
         const nvencOnly = stage1HitNVENCConcurrency || isNVENCConcurrencyError(err);
         for (const f of fs.readdirSync(tempDir)) {
           if (f.startsWith('u_') && f.endsWith('.mp4')) {
@@ -1680,9 +1966,10 @@ export async function renderStitchBatch(params: {
             }
           }
         }
+        stage1FellBackToSoftware = true;
         await encodeStage1(false);
         if (!nvencOnly) {
-          invalidateHardwareEncoderCache();
+          invalidateHardwareEncoderCache(getCachedHardwareEncoderName());
         }
       } else {
         throw err;
@@ -1714,8 +2001,12 @@ export async function renderStitchBatch(params: {
 
     let concatCompleted = 0;
     const swThreadLimit = computeSoftwareThreadLimit(workerLimit);
-    const stage2Concurrency = useFullComboReencode ? workerLimit : Math.min(2, workerLimit);
-    const activeHwArgs = await getPreferredHardwareVideoArgs();
+    const stage2Concurrency = stage1HitNVENCConcurrency
+      ? 1
+      : useFullComboReencode
+        ? workerLimit
+        : Math.min(2, workerLimit);
+    const activeHwArgs = stage1FellBackToSoftware ? null : await getPreferredHardwareVideoArgs();
 
     await runConcurrentPool(
       tasks,
@@ -1732,6 +2023,7 @@ export async function renderStitchBatch(params: {
         assertWritableExportDir(dest);
         // Compact staging filename (16 chars) to avoid Windows MAX_PATH overflow (BUG-076 / DESK-006)
         const staging = makeCompactStagingPath(dest);
+        const unregisterStaging = registerActiveExportStaging(staging);
         let moved = false;
         try {
           if (!useFullComboReencode) {
@@ -1810,14 +2102,14 @@ export async function renderStitchBatch(params: {
               } catch {
                 // ignore transient lock before software fallback
               }
-              if (activeHwArgs) {
+              if (activeHwArgs && shouldFallbackFromHardwareError(err)) {
                 const nvencConcurrency = isNVENCConcurrencyError(err);
                 if (nvencConcurrency) {
                   controls.throttleTo(1);
                 }
                 await runComboEncode(false);
                 if (!nvencConcurrency) {
-                  invalidateHardwareEncoderCache();
+                  invalidateHardwareEncoderCache(getCachedHardwareEncoderName());
                 }
               } else {
                 throw err;
@@ -1827,6 +2119,7 @@ export async function renderStitchBatch(params: {
           renameFileWithRetrySync(staging, dest);
           moved = true;
         } finally {
+          unregisterStaging();
           if (!moved) {
             try {
               fs.rmSync(staging, { force: true });
@@ -1847,10 +2140,6 @@ export async function renderStitchBatch(params: {
       { signal }
     );
   } finally {
-    try {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    } catch {
-      // non-fatal cleanup error (Windows EBUSY/AV)
-    }
+    cleanupTempWorkDir(tempDir);
   }
 }

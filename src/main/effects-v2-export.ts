@@ -37,17 +37,23 @@ import {
   resolveSubtitleCoverPixelRect
 } from '../shared/effects-v2';
 import { pathBasename } from '../shared/theme';
-import { createTempWorkDir, isSameFilePath, renameFileWithRetrySync } from './disk-and-secrets';
+import { cleanupTempWorkDir, createTempWorkDir, isSameFilePath, renameFileWithRetrySync } from './disk-and-secrets';
 import { detectActiveSoundSpans, ensureBuiltinSFXFile } from './effects-export';
 import {
   assertWritableExportDir,
+  buildSafeContainScaleFilter,
+  buildSafeCoverScaleFilter,
+  getCachedHardwareEncoderName,
+  getFFmpegFilterComplexScriptFlag,
   getPreferredHardwareVideoArgs,
   inspectEffectOverlay,
   invalidateHardwareEncoderCache,
   makeCompactStagingPath,
+  registerActiveExportStaging,
   resolveValidAudioStreamIndex,
   runFFmpeg,
   runTool,
+  shouldFallbackFromHardwareError,
   softwareVideoArgs
 } from './media-engine';
 import { isNVENCConcurrencyError } from './render-pool';
@@ -311,6 +317,13 @@ async function decodePCM48kStereo(params: {
       throw new Error(`音频解码失败（${pathBasename(params.filePath)}）：${msg}`);
     }
     return null;
+  } finally {
+    // Reclaim decoded temporary PCM file immediately to prevent 2x temp disk usage (QA-P1-15)
+    try {
+      if (fs.existsSync(params.tempFile)) fs.unlinkSync(params.tempFile);
+    } catch {
+      // ignore cleanup error
+    }
   }
 }
 
@@ -361,30 +374,43 @@ function writeSoftLimitedWAV(mixBuf: Float32Array, totalFrames: number, destWAV:
   if (!Number.isFinite(dataSize) || dataSize < 0 || 36 + dataSize > 0xffffffff) {
     throw new Error('音频混音时长超出 WAV 格式 4GB 安全上限，请缩短单段导出时长后重试。');
   }
-  const buf = Buffer.alloc(44 + dataSize);
-  buf.write('RIFF', 0, 'ascii');
-  buf.writeUInt32LE(36 + dataSize, 4);
-  buf.write('WAVE', 8, 'ascii');
-  buf.write('fmt ', 12, 'ascii');
-  buf.writeUInt32LE(16, 16);
-  buf.writeUInt16LE(1, 20);
-  buf.writeUInt16LE(2, 22);
-  buf.writeUInt32LE(sr, 24);
-  buf.writeUInt32LE(sr * 4, 28);
-  buf.writeUInt16LE(4, 32);
-  buf.writeUInt16LE(16, 34);
-  buf.write('data', 36, 'ascii');
-  buf.writeUInt32LE(dataSize, 40);
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0, 'ascii');
+  header.writeUInt32LE(36 + dataSize, 4);
+  header.write('WAVE', 8, 'ascii');
+  header.write('fmt ', 12, 'ascii');
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(2, 22);
+  header.writeUInt32LE(sr, 24);
+  header.writeUInt32LE(sr * 4, 28);
+  header.writeUInt16LE(4, 32);
+  header.writeUInt16LE(16, 34);
+  header.write('data', 36, 'ascii');
+  header.writeUInt32LE(dataSize, 40);
 
-  for (let i = 0; i < mixBuf.length; i++) {
-    let sample = mixBuf[i];
-    if (Math.abs(sample) > 0.92) {
-      sample = Math.sign(sample) * (0.92 + 0.08 * Math.tanh((Math.abs(sample) - 0.92) * 4));
+  // Stream PCM samples in 256 KB chunks to avoid allocating a second multi-GB Buffer alongside Float32Array mix buffers
+  const CHUNK_SAMPLES = 131_072; // 256 KB (65536 stereo frames)
+  const chunkBuf = Buffer.allocUnsafe(CHUNK_SAMPLES * 2);
+  const fd = fs.openSync(destWAV, 'w');
+  try {
+    fs.writeSync(fd, header);
+    const totalSamples = Math.min(mixBuf.length, totalFrames * 2);
+    for (let offset = 0; offset < totalSamples; offset += CHUNK_SAMPLES) {
+      const count = Math.min(CHUNK_SAMPLES, totalSamples - offset);
+      for (let j = 0; j < count; j++) {
+        let sample = mixBuf[offset + j];
+        if (Math.abs(sample) > 0.92) {
+          sample = Math.sign(sample) * (0.92 + 0.08 * Math.tanh((Math.abs(sample) - 0.92) * 4));
+        }
+        const clamped = Math.max(-1, Math.min(1, sample));
+        chunkBuf.writeInt16LE(Math.round(clamped * 32767), j * 2);
+      }
+      fs.writeSync(fd, chunkBuf, 0, count * 2);
     }
-    const clamped = Math.max(-1, Math.min(1, sample));
-    buf.writeInt16LE(Math.round(clamped * 32767), 44 + i * 2);
+  } finally {
+    fs.closeSync(fd);
   }
-  fs.writeFileSync(destWAV, buf);
 }
 
 // ============================================================================
@@ -415,9 +441,9 @@ export async function exportEffectsV2MultiLayer(params: {
     videoItem,
     layers,
     subtitleConfig: rawSubtitleConfig,
-    originalVolume,
+    originalVolume: rawOriginalVolume,
     smartDucking,
-    duckingFloorRatio,
+    duckingFloorRatio: rawDuckingFloorRatio,
     aspectFit,
     resolution,
     destination,
@@ -431,6 +457,12 @@ export async function exportEffectsV2MultiLayer(params: {
     signal,
     onProgress
   } = params;
+  const originalVolume = Number.isFinite(rawOriginalVolume)
+    ? Math.max(0, Math.min(4, rawOriginalVolume))
+    : 1;
+  const duckingFloorRatio = Number.isFinite(rawDuckingFloorRatio)
+    ? Math.max(0, Math.min(1, rawDuckingFloorRatio))
+    : 0.3;
 
   if (!fs.existsSync(videoItem.path)) {
     throw new Error(`底层视频不存在：${pathBasename(videoItem.path)}`);
@@ -548,182 +580,188 @@ export async function exportEffectsV2MultiLayer(params: {
 
   const tempDir = createTempWorkDir('dramacut-fxv2-');
   try {
-    // 1. Mix 48kHz stereo audio (base track along segments + media audio + SFX audio + smart ducking)
-    onProgress?.(0.06, '正在混音与计算智能人声闪避…');
-    const sr = EFFECTS_SFX_SAMPLE_RATE;
-    // Guard against OOM / 32-bit WAV overflow from corrupted or extreme durations (CHAOS-03)
-    const MAX_AUDIO_MIX_DURATION_SEC = 7200; // 2 hours (~2.7 GB peak avoided; <= 2h safe ceiling)
-    if (!Number.isFinite(totalDuration) || totalDuration <= 0 || totalDuration > MAX_AUDIO_MIX_DURATION_SEC) {
-      throw new Error(
-        `视频有效时长异常或超出单次特效混音上限（最多 ${Math.round(MAX_AUDIO_MIX_DURATION_SEC / 60)} 分钟），请分段导出。`
-      );
-    }
-    const totalFrames = Math.max(1, Math.ceil(totalDuration * sr));
-    const baseMix = new Float32Array(totalFrames * 2);
-    const fxMix = new Float32Array(totalFrames * 2);
-    const duckSpans: Array<{ start: number; end: number }> = [];
+    // 1. Mix 48kHz stereo audio in an isolated async scope so multi-hundred-MB Float32Array
+    // buffers (baseMix/fxMix) become immediately GC-eligible before long FFmpeg encoding (QA-P1-15)
+    const mixedWAV = path.join(tempDir, 'mixed_v2.wav');
+    await (async () => {
+      onProgress?.(0.06, '正在混音与计算智能人声闪避…');
+      const sr = EFFECTS_SFX_SAMPLE_RATE;
+      // Guard against OOM / 32-bit WAV overflow from corrupted or extreme durations (CHAOS-03, MEM-01)
+      const MAX_AUDIO_MIX_DURATION_SEC = 1800; // 30 min ceiling (~1.38 GB peak for stereo Float32 base+fx mix)
+      if (!Number.isFinite(totalDuration) || totalDuration <= 0 || totalDuration > MAX_AUDIO_MIX_DURATION_SEC) {
+        throw new Error(
+          `视频有效时长异常或超出单次特效混音上限（最多 ${Math.round(MAX_AUDIO_MIX_DURATION_SEC / 60)} 分钟），请分段导出。`
+        );
+      }
+      const totalFrames = Math.max(1, Math.ceil(totalDuration * sr));
+      const baseMix = new Float32Array(totalFrames * 2);
+      const fxMix = new Float32Array(totalFrames * 2);
+      const duckSpans: Array<{ start: number; end: number }> = [];
 
-    const resolvedBaseAudioStream =
-      originalVolume > 0.001 && videoItem.audioTrack != null
-        ? await resolveValidAudioStreamIndex(videoItem.path, videoItem.audioTrack)
-        : null;
-    if (originalVolume > 0.001 && resolvedBaseAudioStream != null) {
-      let frameCursor = 0;
-      for (let i = 0; i < segments.length; i++) {
+      const resolvedBaseAudioStream =
+        originalVolume > 0.001 && videoItem.audioTrack != null
+          ? await resolveValidAudioStreamIndex(videoItem.path, videoItem.audioTrack)
+          : null;
+      if (originalVolume > 0.001 && resolvedBaseAudioStream != null) {
+        let frameCursor = 0;
+        for (let i = 0; i < segments.length; i++) {
+          if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
+          const seg = segments[i];
+          const rawSegLen = Math.max(0.05, seg.end - seg.start);
+          const segRate = seg.exactRate;
+          const effSegLen = seg.exactEffLen;
+          const segFrames = Math.round(effSegLen * sr);
+          if (!seg.muted) {
+            const pcm = await decodePCM48kStereo({
+              filePath: videoItem.path,
+              audioMap: `0:${resolvedBaseAudioStream}`,
+              start: seg.start,
+              sourceDuration: rawSegLen,
+              duration: effSegLen,
+              playbackRate: segRate,
+              tempFile: path.join(tempDir, `base_seg_${i}.pcm`),
+              signal,
+              throwOnError: true
+            });
+            if (pcm) {
+              const count = Math.min(pcm.length, (totalFrames - frameCursor) * 2);
+              const scale = originalVolume / 32768.0;
+              for (let k = 0; k < count; k++) {
+                baseMix[frameCursor * 2 + k] = pcm[k] * scale;
+              }
+            }
+          }
+          frameCursor += segFrames;
+          if (frameCursor >= totalFrames) break;
+        }
+      }
+
+      // Mix unmuted media video layer audio
+      let audioFileIdx = 0;
+      for (const entry of activeVisualLayers) {
         if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
-        const seg = segments[i];
-        const rawSegLen = Math.max(0.05, seg.end - seg.start);
-        const segRate = seg.exactRate;
-        const effSegLen = seg.exactEffLen;
-        const segFrames = Math.round(effSegLen * sr);
-        if (!seg.muted) {
+        const l = entry.layer;
+        if (
+          l.kind === 'media' &&
+          l.mediaKind === 'video' &&
+          l.mediaPath &&
+          fs.existsSync(l.mediaPath) &&
+          !l.muteMediaAudio &&
+          (l.mediaVolume ?? 1) > 0.001 &&
+          l.mediaAudioTrack != null
+        ) {
+          const rawDur = Number.isFinite(l.mediaDuration)
+            ? Math.max(0.1, l.mediaDuration!)
+            : Math.max(0.1, entry.duration);
+          const rawTrimStart = Number.isFinite(l.mediaTrimStart) ? l.mediaTrimStart! : 0;
+          const trimStart = Math.max(0, Math.min(Math.max(0, rawDur - 0.1), rawTrimStart));
+          const rawTrimEnd =
+            l.mediaTrimEnd != null && Number.isFinite(l.mediaTrimEnd) ? l.mediaTrimEnd : rawDur;
+          const trimEnd = Math.max(Math.min(rawDur, trimStart + 0.1), Math.min(rawDur, rawTrimEnd));
+          const clipLen = Math.max(0.1, trimEnd - trimStart);
+          const rate = normalizePlaybackRate(l.playbackRate);
+          const isLoop = l.playbackMode === '循环铺满（跟随高光）';
+          const sourceDur = isLoop ? clipLen : Math.min(clipLen, entry.duration * rate);
+          const outDur = Math.min(clipLen / rate, entry.duration);
           const pcm = await decodePCM48kStereo({
-            filePath: videoItem.path,
-            audioMap: `0:${resolvedBaseAudioStream}`,
-            start: seg.start,
-            sourceDuration: rawSegLen,
-            duration: effSegLen,
-            playbackRate: segRate,
-            tempFile: path.join(tempDir, `base_seg_${i}.pcm`),
-            signal,
-            throwOnError: true
+            filePath: l.mediaPath,
+            audioMap: `0:a:${l.mediaAudioTrack}`,
+            start: trimStart,
+            sourceDuration: sourceDur,
+            duration: outDur,
+            playbackRate: rate,
+            tempFile: path.join(tempDir, `ov_audio_${audioFileIdx++}.pcm`),
+            signal
           });
           if (pcm) {
-            const count = Math.min(pcm.length, (totalFrames - frameCursor) * 2);
-            const scale = originalVolume / 32768.0;
-            for (let k = 0; k < count; k++) {
-              baseMix[frameCursor * 2 + k] = pcm[k] * scale;
+            const gain = (l.mediaVolume ?? 1) / 32768.0;
+            const loopStep = Math.max(0.05, clipLen / rate);
+            let curT = entry.start;
+            while (curT < entry.end - 0.02) {
+              const startFrame = Math.max(0, Math.round(curT * sr));
+              const maxEndFrame = Math.min(totalFrames, Math.round(entry.end * sr));
+              const writeSamples = Math.min(pcm.length, Math.max(0, (maxEndFrame - startFrame) * 2));
+              for (let k = 0; k < writeSamples; k++) {
+                fxMix[startFrame * 2 + k] += pcm[k] * gain;
+              }
+              if (!isLoop) break;
+              curT += loopStep;
+            }
+            if (smartDucking) {
+              const spans = await detectActiveSoundSpans(
+                l.mediaPath,
+                l.mediaAudioTrack,
+                trimStart,
+                sourceDur,
+                signal
+              );
+              let duckBase = entry.start;
+              while (duckBase < entry.end - 0.02) {
+                for (const sp of spans) {
+                  const s0 = duckBase + sp.start / rate;
+                  const s1 = Math.min(entry.end, duckBase + sp.end / rate);
+                  if (s1 > s0 + 0.01) {
+                    duckSpans.push({ start: s0, end: s1 });
+                  }
+                }
+                if (!isLoop) break;
+                duckBase += loopStep;
+              }
             }
           }
         }
-        frameCursor += segFrames;
-        if (frameCursor >= totalFrames) break;
       }
-    }
 
-    // Mix unmuted media video layer audio
-    let audioFileIdx = 0;
-    for (const entry of activeVisualLayers) {
-      if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
-      const l = entry.layer;
-      if (
-        l.kind === 'media' &&
-        l.mediaKind === 'video' &&
-        l.mediaPath &&
-        fs.existsSync(l.mediaPath) &&
-        !l.muteMediaAudio &&
-        (l.mediaVolume ?? 1) > 0.001 &&
-        l.mediaAudioTrack != null
-      ) {
-        const rawDur = Number.isFinite(l.mediaDuration)
-          ? Math.max(0.1, l.mediaDuration!)
-          : Math.max(0.1, entry.duration);
-        const rawTrimStart = Number.isFinite(l.mediaTrimStart) ? l.mediaTrimStart! : 0;
-        const trimStart = Math.max(0, Math.min(Math.max(0, rawDur - 0.1), rawTrimStart));
-        const rawTrimEnd =
-          l.mediaTrimEnd != null && Number.isFinite(l.mediaTrimEnd) ? l.mediaTrimEnd : rawDur;
-        const trimEnd = Math.max(Math.min(rawDur, trimStart + 0.1), Math.min(rawDur, rawTrimEnd));
-        const clipLen = Math.max(0.1, trimEnd - trimStart);
+      // Mix independent Audio / SFX layers
+      for (const entry of activeAudioLayers) {
+        if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
+        const l = entry.layer;
+        const vol = l.audioVolume ?? 0.9;
+        if (vol <= 0.001) continue;
+        let resolvedPath = l.audioPath?.trim() || '';
+        if (!resolvedPath || !fs.existsSync(resolvedPath)) {
+          resolvedPath = ensureBuiltinSFXFile(
+            l.builtinSoundPack ?? '清脆金币收银风',
+            l.builtinSFXSlot ?? '到账提示音'
+          );
+        }
         const rate = normalizePlaybackRate(l.playbackRate);
-        const isLoop = l.playbackMode === '循环铺满（跟随高光）';
-        const sourceDur = isLoop ? clipLen : Math.min(clipLen, entry.duration * rate);
-        const outDur = Math.min(clipLen / rate, entry.duration);
         const pcm = await decodePCM48kStereo({
-          filePath: l.mediaPath,
-          audioMap: `0:a:${l.mediaAudioTrack}`,
-          start: trimStart,
-          sourceDuration: sourceDur,
-          duration: outDur,
+          filePath: resolvedPath,
+          duration: entry.duration,
           playbackRate: rate,
-          tempFile: path.join(tempDir, `ov_audio_${audioFileIdx++}.pcm`),
+          tempFile: path.join(tempDir, `sfx_audio_${audioFileIdx++}.pcm`),
           signal
         });
         if (pcm) {
-          const gain = (l.mediaVolume ?? 1) / 32768.0;
-          const loopStep = Math.max(0.05, clipLen / rate);
-          let curT = entry.start;
-          while (curT < entry.end - 0.02) {
-            const startFrame = Math.max(0, Math.round(curT * sr));
-            const maxEndFrame = Math.min(totalFrames, Math.round(entry.end * sr));
-            const writeSamples = Math.min(pcm.length, Math.max(0, (maxEndFrame - startFrame) * 2));
-            for (let k = 0; k < writeSamples; k++) {
-              fxMix[startFrame * 2 + k] += pcm[k] * gain;
-            }
-            if (!isLoop) break;
-            curT += loopStep;
+          const gain = vol / 32768.0;
+          const startFrame = Math.max(0, Math.round(entry.start * sr));
+          const endFrame = Math.min(totalFrames, Math.round(entry.end * sr));
+          const writeSamples = Math.min(pcm.length, Math.max(0, (endFrame - startFrame) * 2));
+          for (let k = 0; k < writeSamples; k++) {
+            fxMix[startFrame * 2 + k] += pcm[k] * gain;
           }
           if (smartDucking) {
-            const spans = await detectActiveSoundSpans(
-              l.mediaPath,
-              l.mediaAudioTrack,
-              trimStart,
-              sourceDur,
-              signal
-            );
-            let duckBase = entry.start;
-            while (duckBase < entry.end - 0.02) {
-              for (const sp of spans) {
-                const s0 = duckBase + sp.start / rate;
-                const s1 = Math.min(entry.end, duckBase + sp.end / rate);
-                if (s1 > s0 + 0.01) {
-                  duckSpans.push({ start: s0, end: s1 });
-                }
-              }
-              if (!isLoop) break;
-              duckBase += loopStep;
-            }
+            duckSpans.push({
+              start: entry.start,
+              end: Math.min(entry.end, entry.start + (writeSamples / 2) / sr)
+            });
           }
         }
       }
-    }
 
-    // Mix independent Audio / SFX layers
-    for (const entry of activeAudioLayers) {
-      if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
-      const l = entry.layer;
-      const vol = l.audioVolume ?? 0.9;
-      if (vol <= 0.001) continue;
-      let resolvedPath = l.audioPath?.trim() || '';
-      if (!resolvedPath || !fs.existsSync(resolvedPath)) {
-        resolvedPath = ensureBuiltinSFXFile(
-          l.builtinSoundPack ?? '清脆金币收银风',
-          l.builtinSFXSlot ?? '到账提示音'
-        );
+      if (smartDucking && duckSpans.length > 0) {
+        applyDucking(baseMix, duckSpans, Math.max(0.15, Math.min(0.95, duckingFloorRatio)), totalFrames);
       }
-      const rate = normalizePlaybackRate(l.playbackRate);
-      const pcm = await decodePCM48kStereo({
-        filePath: resolvedPath,
-        duration: entry.duration,
-        playbackRate: rate,
-        tempFile: path.join(tempDir, `sfx_audio_${audioFileIdx++}.pcm`),
-        signal
-      });
-      if (pcm) {
-        const gain = vol / 32768.0;
-        const startFrame = Math.max(0, Math.round(entry.start * sr));
-        const endFrame = Math.min(totalFrames, Math.round(entry.end * sr));
-        const writeSamples = Math.min(pcm.length, Math.max(0, (endFrame - startFrame) * 2));
-        for (let k = 0; k < writeSamples; k++) {
-          fxMix[startFrame * 2 + k] += pcm[k] * gain;
-        }
-        if (smartDucking) {
-          duckSpans.push({ start: entry.start, end: Math.min(entry.end, entry.start + (writeSamples / 2) / sr) });
-        }
+      for (let i = 0; i < baseMix.length; i++) {
+        baseMix[i] += fxMix[i];
       }
-    }
+      if (dedupRecipe.enabled) {
+        applyDedupToStereoPCM(baseMix, dedupRecipe);
+      }
 
-    if (smartDucking && duckSpans.length > 0) {
-      applyDucking(baseMix, duckSpans, Math.max(0.15, Math.min(0.95, duckingFloorRatio)), totalFrames);
-    }
-    for (let i = 0; i < baseMix.length; i++) {
-      baseMix[i] += fxMix[i];
-    }
-    if (dedupRecipe.enabled) {
-      applyDedupToStereoPCM(baseMix, dedupRecipe);
-    }
-
-    const mixedWAV = path.join(tempDir, 'mixed_v2.wav');
-    writeSoftLimitedWAV(baseMix, totalFrames, mixedWAV);
+      writeSoftLimitedWAV(baseMix, totalFrames, mixedWAV);
+    })();
 
     // 2. Build FFmpeg multi-layer filtergraph
     onProgress?.(0.12, '正在准备多图层合成管线…');
@@ -785,13 +823,14 @@ export async function exportEffectsV2MultiLayer(params: {
 
     const blurW = Math.max(64, Math.floor(width / 6 / 2) * 2);
     const blurH = Math.max(64, Math.floor(height / 6 / 2) * 2);
+    const untrimmedPtsReset = isSingleUntrimmed ? 'setpts=PTS-STARTPTS,' : '';
     if (aspectFit === '居中黑边') {
       filterSteps.push(
-        `${mainSrcLabel}scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=${initialPixFmt}[v0]`
+        `${mainSrcLabel}${untrimmedPtsReset}${buildSafeContainScaleFilter(width, height)},pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=${initialPixFmt}[v0]`
       );
     } else {
       filterSteps.push(
-        `${mainSrcLabel}split=2[mbg][mfg];[mbg]scale=${blurW}:${blurH}:force_original_aspect_ratio=increase,crop=${blurW}:${blurH},gblur=sigma=10,scale=${width}:${height},setsar=1[mbgb];[mfg]scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1[mfgs];[mbgb][mfgs]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30,format=${initialPixFmt}[v0]`
+        `${mainSrcLabel}${untrimmedPtsReset}split=2[mbg][mfg];[mbg]${buildSafeCoverScaleFilter(blurW, blurH)},crop=${blurW}:${blurH},gblur=sigma=10,scale=${width}:${height},setsar=1[mbgb];[mfg]${buildSafeContainScaleFilter(width, height)},setsar=1[mfgs];[mbgb][mfgs]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30,format=${initialPixFmt}[v0]`
       );
     }
 
@@ -809,7 +848,8 @@ export async function exportEffectsV2MultiLayer(params: {
       const t1 = entry.end;
       const enableExpr = `between(t,${t0.toFixed(3)},${t1.toFixed(3)})`;
       const rect = resolveLayerPixelRect(l, width, height);
-      const opacity = Math.max(0.05, Math.min(1, l.opacity ?? 1));
+      const rawOpacity = Number.isFinite(l.opacity) ? l.opacity : 1;
+      const opacity = Math.max(0.05, Math.min(1, rawOpacity));
       const motion = buildLayerFFmpegMotionSpec(l, entry, width, height);
       const nextLabel = `v${++stepIdx}`;
       const style = l.maskStyle ?? 'mosaic';
@@ -998,7 +1038,8 @@ export async function exportEffectsV2MultiLayer(params: {
       const t0 = entry.start;
       const t1 = entry.end;
       const enableExpr = `between(t,${t0.toFixed(3)},${t1.toFixed(3)})`;
-      const opacity = Math.max(0.05, Math.min(1, l.opacity ?? 1));
+      const rawOpacity = Number.isFinite(l.opacity) ? l.opacity : 1;
+      const opacity = Math.max(0.05, Math.min(1, rawOpacity));
       const motion = buildLayerFFmpegMotionSpec(l, entry, width, height);
 
       if (l.kind === 'text' || l.kind === 'dynamicBanner') {
@@ -1054,6 +1095,7 @@ export async function exportEffectsV2MultiLayer(params: {
         const maxScaledH = Math.min(4096, height * 2);
         if (useTransform) {
           const centeredRect = resolveLayerPixelRect(renderLayerForPNG, width, height);
+          const layerScaleMult = Math.max(0.2, Math.min(5, Number.isFinite(l.scale) ? l.scale : 1));
           const padX = Math.round(Math.max(32, width * 0.08));
           const explicitLineCount =
             l.kind === 'text' ? Math.max(1, String(l.text ?? '').split(/\r?\n/).length) : 1;
@@ -1065,19 +1107,24 @@ export async function exportEffectsV2MultiLayer(params: {
                 )
               : 1;
           const lineHFactor = Math.max(1.0, Math.min(2.4, Number(l.lineHeight) || 1.32));
+          // Account for layer.scale when sizing the animated text crop box so enlarged text is never clipped (QA-P2-13)
           const minTextHalfH =
             l.kind === 'text'
               ? Math.round(
                   ((l.fontSize ?? 42) / 1080) *
                     width *
+                    layerScaleMult *
                     Math.max(4.0, (approxWrappedLines * lineHFactor) / 2 + 1.5)
                 )
               : 0;
           const padY = Math.round(Math.max(36, width * 0.08));
-          const halfW = Math.min(Math.floor(width / 2), Math.ceil(centeredRect.width / 2 + padX));
+          const halfW = Math.min(
+            Math.floor(width / 2),
+            Math.ceil((centeredRect.width / 2) * Math.max(1, layerScaleMult) + padX)
+          );
           const halfH = Math.min(
             Math.floor(height / 2),
-            Math.ceil(Math.max(centeredRect.height / 2, minTextHalfH) + padY)
+            Math.ceil(Math.max((centeredRect.height / 2) * Math.max(1, layerScaleMult), minTextHalfH) + padY)
           );
           const sw = Math.max(4, Math.floor((halfW * 2) / 2) * 2);
           const sh = Math.max(4, Math.floor((halfH * 2) / 2) * 2);
@@ -1233,14 +1280,21 @@ export async function exportEffectsV2MultiLayer(params: {
               `图片图层「${l.name || pathBasename(resolvedLayerMediaPath)}」已损坏或无法解码，已中止导出。`
             );
           }
-          if (motion.animated) {
-            inputArgs.push('-loop', '1', '-framerate', '30', '-i', resolvedLayerMediaPath);
+          // Avoid image2-only `-loop 1` which fails on .gif / .heic / animated .webp with "Option loop not found" (QA-P0-03).
+          // Use `-ignore_loop 0` for GIFs and filter-level frame looping/padding (`tpad` / `loop`) universally.
+          const imgExt = path.extname(resolvedLayerMediaPath).slice(1).toLowerCase();
+          const isGifImage = imgExt === 'gif';
+          if (isGifImage) {
+            inputArgs.push('-ignore_loop', '0', '-i', resolvedLayerMediaPath);
           } else {
-            inputArgs.push('-loop', '1', '-i', resolvedLayerMediaPath);
+            inputArgs.push('-i', resolvedLayerMediaPath);
           }
+          const imgLoopStep = isGifImage
+            ? 'tpad=stop_mode=clone:stop=-1,fps=30'
+            : 'tpad=stop_mode=clone:stop=-1,fps=30';
           // Place alphaFadeSuffix (geq + fade) BEFORE dynScaleStep (scale:eval=frame) to avoid FFmpeg SIGSEGV (BUG-021)
           filterSteps.push(
-            `[${inIdx}:v]scale=${drawW}:${drawH}:flags=lanczos,format=rgba,colorchannelmixer=aa=${opacity.toFixed(3)}${alphaFadeSuffix}${dynScaleStep}[${curLabel}_ov];[${curLabel}][${curLabel}_ov]overlay=${ovPosArgs}:shortest=1:enable='${enableExpr}'[${nextLabel}]`
+            `[${inIdx}:v]scale=${drawW}:${drawH}:flags=lanczos,format=rgba,${imgLoopStep},colorchannelmixer=aa=${opacity.toFixed(3)}${alphaFadeSuffix}${dynScaleStep}[${curLabel}_ov];[${curLabel}][${curLabel}_ov]overlay=${ovPosArgs}:shortest=1:enable='${enableExpr}'[${nextLabel}]`
           );
           curLabel = nextLabel;
           continue;
@@ -1381,9 +1435,16 @@ export async function exportEffectsV2MultiLayer(params: {
         let lastFileName = emptyPNGName;
         let cueFileIdx = 0;
         const renderedCueCache = new Map<string, string>();
+        // Track exact cumulative cursor so sub-20ms subtitle gaps (e.g. 15–19ms) never inflate to 20ms and cause cumulative drift (QA-P2-13)
+        let rawCursorSec = 0;
+        let emittedCursorSec = 0;
 
         for (const seg of concatSegs) {
           if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
+          const segDurRaw = Number.isFinite(seg.duration) && seg.duration > 0 ? seg.duration : 0;
+          rawCursorSec += segDurRaw;
+          const exactRemaining = rawCursorSec - emittedCursorSec;
+          if (exactRemaining < 0.001) continue;
           let frameName = emptyPNGName;
           if (seg.kind === 'cue' && seg.cue) {
             const cueCacheKey = JSON.stringify([
@@ -1440,8 +1501,10 @@ export async function exportEffectsV2MultiLayer(params: {
               renderedCueCache.set(cueCacheKey, frameName);
             }
           }
+          const emitDur = Math.max(0.001, Number(exactRemaining.toFixed(3)));
           concatLines.push(`file '${frameName}'`);
-          concatLines.push(`duration ${Math.max(0.02, seg.duration).toFixed(3)}`);
+          concatLines.push(`duration ${emitDur.toFixed(3)}`);
+          emittedCursorSec += emitDur;
           lastFileName = frameName;
         }
         // Write empty transparent PNG matching actual rendered height (cropped band or full frame)
@@ -1490,7 +1553,9 @@ export async function exportEffectsV2MultiLayer(params: {
     fs.mkdirSync(path.dirname(destination), { recursive: true });
     // Keep staging filename short (16 chars vs 41-char UUID) to avoid Windows MAX_PATH overflow (BUG-076 / DESK-006)
     const staging = makeCompactStagingPath(destination);
+    const unregisterStaging = registerActiveExportStaging(staging);
     const hwArgs = await getPreferredHardwareVideoArgs();
+    const filterScriptFlag = await getFFmpegFilterComplexScriptFlag();
 
     const encode = async (useHardware: boolean) => {
       const baseVideoArgs =
@@ -1500,7 +1565,7 @@ export async function exportEffectsV2MultiLayer(params: {
         [
           '-y',
           ...inputArgs,
-          '-/filter_complex',
+          filterScriptFlag,
           filterScriptPath,
           '-map',
           '[vout]',
@@ -1548,13 +1613,13 @@ export async function exportEffectsV2MultiLayer(params: {
         } catch {
           // ignore locked staging file on fallback
         }
-        if (hwArgs) {
+        if (hwArgs && shouldFallbackFromHardwareError(err)) {
           if (isNVENCConcurrencyError(err)) {
             onConcurrencyThrottle?.();
             await encode(false);
           } else {
             await encode(false);
-            invalidateHardwareEncoderCache();
+            invalidateHardwareEncoderCache(getCachedHardwareEncoderName());
           }
         } else {
           throw err;
@@ -1564,6 +1629,7 @@ export async function exportEffectsV2MultiLayer(params: {
       renameFileWithRetrySync(staging, destination);
       moved = true;
     } finally {
+      unregisterStaging();
       if (!moved) {
         try {
           fs.rmSync(staging, { force: true });
@@ -1574,10 +1640,6 @@ export async function exportEffectsV2MultiLayer(params: {
     }
     onProgress?.(1.0, '导出完成');
   } finally {
-    try {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    } catch {
-      // non-fatal cleanup error (e.g. Windows AV / transient EBUSY handle)
-    }
+    cleanupTempWorkDir(tempDir);
   }
 }

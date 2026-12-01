@@ -41,7 +41,6 @@ export interface EffectsRuntimeLocal {
   compareOriginal: boolean;
   isPreparingProxy: boolean;
   activeItemID: string | null;
-  proxyBasePath: string | null;
   proxyOverlayKey: string | null;
   proxyOverlayPath: string | null;
 }
@@ -216,6 +215,26 @@ export function getCheckedSourceIDs(project: Project | null, checkedMap: Record<
     .map((s) => s.id);
 }
 
+/**
+ * Pauses all active workbench playback loops (Montage / Stitch / Effects) whenever
+ * an overlapping player or trim/effects modal opens so audio never plays in parallel (QA-P1-22).
+ */
+function pauseAllPlaybackPatch(
+  state: Pick<StudioUIState, 'montagePlayback' | 'stitchPlayback' | 'effectsRuntime'>
+): Partial<Pick<StudioUIState, 'montagePlayback' | 'stitchPlayback' | 'effectsRuntime'>> {
+  return {
+    montagePlayback: state.montagePlayback.isPlaying
+      ? { ...state.montagePlayback, isPlaying: false }
+      : state.montagePlayback,
+    stitchPlayback: state.stitchPlayback.isPlaying
+      ? { ...state.stitchPlayback, isPlaying: false }
+      : state.stitchPlayback,
+    effectsRuntime: state.effectsRuntime.isPlaying
+      ? { ...state.effectsRuntime, isPlaying: false }
+      : state.effectsRuntime
+  };
+}
+
 export const useStudioStore = create<StudioUIState>((set) => ({
   snapshot: null,
   liveJobProgress: null,
@@ -254,7 +273,6 @@ export const useStudioStore = create<StudioUIState>((set) => ({
     compareOriginal: false,
     isPreparingProxy: false,
     activeItemID: null,
-    proxyBasePath: null,
     proxyOverlayKey: null,
     proxyOverlayPath: null
   },
@@ -563,7 +581,6 @@ export const useStudioStore = create<StudioUIState>((set) => ({
               isPlaying: false,
               ...(projectChanged
                 ? {
-                    proxyBasePath: null,
                     proxyOverlayKey: null,
                     proxyOverlayPath: null,
                     isPreparingProxy: false
@@ -733,25 +750,41 @@ export const useStudioStore = create<StudioUIState>((set) => ({
       if (!trimTarget) return { trimTarget: null };
       return {
         trimTarget,
-        montagePlayback: state.montagePlayback.isPlaying
-          ? { ...state.montagePlayback, isPlaying: false }
-          : state.montagePlayback,
-        stitchPlayback: state.stitchPlayback.isPlaying
-          ? { ...state.stitchPlayback, isPlaying: false }
-          : state.stitchPlayback
+        ...pauseAllPlaybackPatch(state)
       };
     }),
   setEditEpisodeSourceID: (editEpisodeSourceID) => set({ editEpisodeSourceID }),
-  setExportPlayerRecord: (exportPlayerRecord) => set({ exportPlayerRecord }),
+  setExportPlayerRecord: (exportPlayerRecord) =>
+    set((state) => {
+      if (!exportPlayerRecord) return { exportPlayerRecord: null };
+      return {
+        exportPlayerRecord,
+        ...pauseAllPlaybackPatch(state)
+      };
+    }),
 
-  setStitchTrimTarget: (stitchTrimTarget) => set({ stitchTrimTarget }),
+  setStitchTrimTarget: (stitchTrimTarget) =>
+    set((state) => {
+      if (!stitchTrimTarget) return { stitchTrimTarget: null };
+      return {
+        stitchTrimTarget,
+        ...pauseAllPlaybackPatch(state)
+      };
+    }),
   setStitchMontagePickerSlotID: (stitchMontagePickerSlotID) => set({ stitchMontagePickerSlotID }),
   setStitchLibraryPickerSlotID: (stitchLibraryPickerSlotID) => set({ stitchLibraryPickerSlotID }),
   setStitchExportPickerSlotID: (stitchExportPickerSlotID) => set({ stitchExportPickerSlotID }),
   setStitchSaveToPoolTarget: (stitchSaveToPoolTarget) => set({ stitchSaveToPoolTarget }),
   setStitchSharedPoolImportOpen: (stitchSharedPoolImportOpen) => set({ stitchSharedPoolImportOpen }),
 
-  setEffectsModal: (effectsModal) => set({ effectsModal }),
+  setEffectsModal: (effectsModal) =>
+    set((state) => {
+      if (!effectsModal) return { effectsModal: null };
+      return {
+        effectsModal,
+        ...pauseAllPlaybackPatch(state)
+      };
+    }),
   openConfirmDialog: (confirmDialog) =>
     set((state) => {
       // Settle any previous pending confirm dialog asynchronously as cancelled before opening a new one

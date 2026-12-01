@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { isComposingEvent } from '@shared/shortcuts';
 import {
   AlertCircle,
   ArrowDown,
@@ -372,6 +373,7 @@ export const StitchWorkbench: React.FC = () => {
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isComposingEvent(e)) return;
       if (e.key === 'Escape') setTemplateMenuOpen(false);
     };
     window.addEventListener('mousedown', onMouseDown);
@@ -1314,7 +1316,11 @@ export const StitchWorkbench: React.FC = () => {
               }}
             >
               <CheckCircle2 size={11} />
-              可拼 {readiness.totalCombinations} 条
+              可拼{' '}
+              {readiness.totalCombinations >= 999_999
+                ? '999,999+'
+                : readiness.totalCombinations.toLocaleString()}{' '}
+              条
             </span>
           ) : (
             <span style={{ fontSize: 11, fontWeight: 500, color: 'var(--warning)', whiteSpace: 'nowrap', flexShrink: 0 }}>
@@ -2229,7 +2235,10 @@ export const StitchWorkbench: React.FC = () => {
               <CheckCircle2 size={12} style={{ flexShrink: 0 }} />
               <span className="truncate">
                 全部 {readiness.totalSlots} 槽就绪 · {readiness.factorCounts.join(' × ')} ={' '}
-                {readiness.totalCombinations} 条组合
+                {readiness.totalCombinations >= 999_999
+                  ? '999,999+'
+                  : readiness.totalCombinations.toLocaleString()}{' '}
+                条组合
               </span>
             </div>
           ) : (

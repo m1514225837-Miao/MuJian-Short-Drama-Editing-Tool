@@ -707,8 +707,10 @@ describe('QA P0 & P1 Production Regression Suite', () => {
 
     const staleOsWorkDir = path.join(fakeOsTmp, 'dramacut-fxv2-Ab12Cd');
     fs.mkdirSync(staleOsWorkDir, { recursive: true });
-    fs.writeFileSync(path.join(staleOsWorkDir, 'temp.pcm'), Buffer.alloc(1024));
+    const staleInnerFile = path.join(staleOsWorkDir, 'temp.pcm');
+    fs.writeFileSync(staleInnerFile, Buffer.alloc(1024));
     const oldDay = new Date(Date.now() - 48 * 60 * 60 * 1000);
+    fs.utimesSync(staleInnerFile, oldDay, oldDay);
     fs.utimesSync(staleOsWorkDir, oldDay, oldDay);
 
     const summary = inspectStorageCache(cacheStorage);

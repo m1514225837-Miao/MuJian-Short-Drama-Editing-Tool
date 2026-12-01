@@ -217,15 +217,23 @@ export function isSameFilePath(a: string, b: string): boolean {
   return false;
 }
 
+function makeCompactAtomicTmpPath(filePath: string): string {
+  const dir = path.dirname(filePath);
+  const base = path.basename(filePath);
+  // Keep temp filename compact (<= ~82 bytes) so near-255B/MAX_PATH targets never fail with ENAMETOOLONG (QA-P3-06)
+  const shortBase = Array.from(base).slice(0, 16).join('').replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_');
+  const tag = crypto.randomBytes(6).toString('hex');
+  return path.join(dir, `.${shortBase || 'dc'}.${tag}.tmp`);
+}
+
 export function writeFileAtomicSync(
   filePath: string,
   content: string | Buffer,
   options?: { mode?: number }
 ): void {
   const dir = path.dirname(filePath);
-  const base = path.basename(filePath);
   fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = path.join(dir, `.${base}.${makeUUID()}.tmp`);
+  const tmpPath = makeCompactAtomicTmpPath(filePath);
   let fd: number | null = null;
   try {
     fd = fs.openSync(tmpPath, 'wx', options?.mode ?? 0o644);
@@ -252,15 +260,48 @@ export function writeFileAtomicSync(
   }
 }
 
+function isBackupableJsonFile(filePath: string, requireProjectsArray = false): Buffer | null {
+  try {
+    const rawBytes = fs.readFileSync(filePath);
+    if (rawBytes.length === 0) return null;
+    const text = rawBytes.toString('utf8').replace(/^\uFEFF/, '');
+    const parsed: unknown = JSON.parse(text);
+    if (!isPlainObject(parsed)) return null;
+    if (requireProjectsArray && !Array.isArray(parsed.projects)) return null;
+    return rawBytes;
+  } catch {
+    return null;
+  }
+}
+
+export function refreshValidatedBackupSync(
+  filePath: string,
+  backupPath: string,
+  options?: { requireProjectsArray?: boolean; mode?: number }
+): void {
+  if (!fs.existsSync(filePath)) return;
+  const validBytes = isBackupableJsonFile(filePath, options?.requireProjectsArray === true);
+  if (!validBytes) return;
+  try {
+    writeFileAtomicSync(backupPath, validBytes, options?.mode !== undefined ? { mode: options.mode } : undefined);
+  } catch {
+    // non-fatal backup failure; never corrupt existing valid .bak
+  }
+}
+
 export async function writeFileAtomicAsync(
   filePath: string,
   content: string | Buffer,
-  options?: { mode?: number; shouldCommit?: () => boolean; backupPath?: string }
+  options?: {
+    mode?: number;
+    shouldCommit?: () => boolean;
+    backupPath?: string;
+    validateBackupProjectsArray?: boolean;
+  }
 ): Promise<boolean> {
   const dir = path.dirname(filePath);
-  const base = path.basename(filePath);
   await fs.promises.mkdir(dir, { recursive: true });
-  const tmpPath = path.join(dir, `.${base}.${makeUUID()}.tmp`);
+  const tmpPath = makeCompactAtomicTmpPath(filePath);
   let fh: fs.promises.FileHandle | null = null;
   try {
     if (options?.shouldCommit && !options.shouldCommit()) {
@@ -284,11 +325,10 @@ export async function writeFileAtomicAsync(
     }
 
     if (options?.backupPath && fs.existsSync(filePath)) {
-      try {
-        fs.copyFileSync(filePath, options.backupPath);
-      } catch {
-        // non-fatal backup failure
-      }
+      refreshValidatedBackupSync(filePath, options.backupPath, {
+        requireProjectsArray: options.validateBackupProjectsArray === true,
+        mode: options.mode
+      });
     }
 
     renameFileWithRetrySync(tmpPath, filePath, 4);
@@ -1222,13 +1262,7 @@ export function saveLibraryToDisk(
   const filePath = path.join(storageRoot, 'library.json');
   const json = preSerializedJson ?? serializeLibraryForDisk(library);
 
-  if (fs.existsSync(filePath)) {
-    try {
-      fs.copyFileSync(filePath, `${filePath}.bak`);
-    } catch {
-      // non-fatal backup failure
-    }
-  }
+  refreshValidatedBackupSync(filePath, `${filePath}.bak`, { requireProjectsArray: true });
   writeFileAtomicSync(filePath, json);
 }
 
@@ -1247,17 +1281,60 @@ export async function saveLibraryJsonToDiskAsync(
   const filePath = path.join(storageRoot, 'library.json');
   return await writeFileAtomicAsync(filePath, json, {
     shouldCommit: options?.shouldCommit,
-    backupPath: `${filePath}.bak`
+    backupPath: `${filePath}.bak`,
+    validateBackupProjectsArray: true
   });
 }
 
+const activeTempWorkDirs = new Set<string>();
+
+function normalizeTempDirKey(dirPath: string): string {
+  try {
+    const real = fs.realpathSync(dirPath);
+    return process.platform === 'win32' || process.platform === 'darwin' ? real.toLowerCase() : real;
+  } catch {
+    const resolved = path.resolve(dirPath);
+    return process.platform === 'win32' || process.platform === 'darwin' ? resolved.toLowerCase() : resolved;
+  }
+}
+
+export function registerActiveTempWorkDir(dirPath: string): void {
+  if (!dirPath) return;
+  activeTempWorkDirs.add(normalizeTempDirKey(dirPath));
+}
+
+export function unregisterActiveTempWorkDir(dirPath: string): void {
+  if (!dirPath) return;
+  activeTempWorkDirs.delete(normalizeTempDirKey(dirPath));
+}
+
+export function isActiveTempWorkDir(dirPath: string): boolean {
+  if (!dirPath || activeTempWorkDirs.size === 0) return false;
+  return activeTempWorkDirs.has(normalizeTempDirKey(dirPath));
+}
+
+export function cleanupTempWorkDir(dirPath: string): void {
+  unregisterActiveTempWorkDir(dirPath);
+  try {
+    fs.rmSync(dirPath, { recursive: true, force: true });
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
 export function createTempWorkDir(prefix = 'dramacut-'): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  registerActiveTempWorkDir(dir);
+  return dir;
 }
 
 export function thumbnailPath(sourceHash: string, second: number, storageRoot = getStorageRoot()): string {
-  const safeHash = sourceHash.replace(/[/:]/g, '_');
-  const centi = Math.trunc(Math.max(0, second) * 100);
+  const safeHash =
+    String(sourceHash ?? '')
+      .replace(/[^A-Za-z0-9._-]/g, '_')
+      .replace(/\.{2,}/g, '_')
+      .replace(/^\.+/, '_') || 'thumb';
+  const centi = Math.trunc(Math.max(0, Number.isFinite(second) ? second : 0) * 100);
   return path.join(storageRoot, 'Cache', `${safeHash}-${centi}.jpg`);
 }
 
@@ -1543,17 +1620,7 @@ export function savePreferences(prefs: PersistedPreferences, storageRoot = getSt
     schemaVersion: CURRENT_PREFERENCES_SCHEMA_VERSION,
     mediaImportOperation: '复制（保留原件）'
   };
-  if (fs.existsSync(filePath)) {
-    try {
-      // Only refresh .bak when existing preferences.json is valid JSON
-      const existing: unknown = readJsonFileStripBom(filePath);
-      if (isPlainObject(existing)) {
-        fs.copyFileSync(filePath, `${filePath}.bak`);
-      }
-    } catch {
-      // non-fatal backup failure
-    }
-  }
+  refreshValidatedBackupSync(filePath, `${filePath}.bak`);
   writeFileAtomicSync(filePath, JSON.stringify(normalized, null, 2));
 }
 
@@ -1643,7 +1710,18 @@ export class SecretsStore {
     if (!isPlainObject(parsed)) {
       throw new Error('secrets.json 结构损坏');
     }
-    return parsed as Record<string, StoredSecretEntry>;
+    const validated: Record<string, StoredSecretEntry> = {};
+    for (const [k, rawEntry] of Object.entries(parsed)) {
+      if (
+        !isPlainObject(rawEntry) ||
+        (rawEntry.enc !== 'safeStorage' && rawEntry.enc !== 'plain' && rawEntry.enc !== 'deleted') ||
+        typeof rawEntry.val !== 'string'
+      ) {
+        throw new Error(`secrets.json 条目「${k}」格式损坏`);
+      }
+      validated[k] = { enc: rawEntry.enc, val: rawEntry.val };
+    }
+    return validated;
   }
 
   private readMap(strict = false): Record<string, StoredSecretEntry> {
@@ -1683,14 +1761,8 @@ export class SecretsStore {
     if (fs.existsSync(this.filePath)) {
       try {
         this.parseSecretsFileStrict(this.filePath);
-        fs.copyFileSync(this.filePath, this.backupPath);
-        if (process.platform !== 'win32') {
-          try {
-            fs.chmodSync(this.backupPath, 0o600);
-          } catch {
-            // ignore chmod failure on unsupported filesystems
-          }
-        }
+        const existingBytes = fs.readFileSync(this.filePath);
+        writeFileAtomicSync(this.backupPath, existingBytes, { mode: 0o600 });
       } catch {
         // Never overwrite a good .bak with a corrupted secrets.json
       }
@@ -1728,14 +1800,8 @@ export class SecretsStore {
     } catch {
       const corruptPath = `${this.filePath}.corrupt-${Date.now()}`;
       try {
-        fs.copyFileSync(this.filePath, corruptPath);
-        if (process.platform !== 'win32') {
-          try {
-            fs.chmodSync(corruptPath, 0o600);
-          } catch {
-            // ignore chmod failure
-          }
-        }
+        const corruptBytes = fs.readFileSync(this.filePath);
+        writeFileAtomicSync(corruptPath, corruptBytes, { mode: 0o600 });
       } catch {
         // best-effort forensic backup
       }
@@ -1771,7 +1837,7 @@ export class SecretsStore {
     }
     const map = this.readMap(false);
     const entry = map[account];
-    if (entry) {
+    if (entry && isPlainObject(entry) && typeof entry.val === 'string') {
       if (entry.enc === 'deleted') {
         this.cache.set(account, '');
         return '';
@@ -1790,20 +1856,22 @@ export class SecretsStore {
           return '';
         }
       }
-      const decoded = Buffer.from(entry.val, 'base64').toString('utf8');
-      // Transparently upgrade legacy/fallback plain Base64 entry when safeStorage becomes available (BUG-067)
-      const el = getElectronModule();
-      if (decoded && el?.safeStorage?.isEncryptionAvailable()) {
-        try {
-          const encrypted = el.safeStorage.encryptString(decoded).toString('base64');
-          map[account] = { enc: 'safeStorage', val: encrypted };
-          this.writeMap(map);
-        } catch {
-          // non-fatal upgrade failure
+      if (entry.enc === 'plain') {
+        const decoded = Buffer.from(entry.val, 'base64').toString('utf8');
+        // Transparently upgrade legacy/fallback plain Base64 entry when safeStorage becomes available (BUG-067)
+        const el = getElectronModule();
+        if (decoded && el?.safeStorage?.isEncryptionAvailable()) {
+          try {
+            const encrypted = el.safeStorage.encryptString(decoded).toString('base64');
+            map[account] = { enc: 'safeStorage', val: encrypted };
+            this.writeMap(map);
+          } catch {
+            // non-fatal upgrade failure
+          }
         }
+        this.cache.set(account, decoded);
+        return decoded;
       }
-      this.cache.set(account, decoded);
-      return decoded;
     }
 
     // One-time read-only migration from macOS Keychain if user already saved keys in legacy Mac app.
@@ -1834,12 +1902,22 @@ export class SecretsStore {
         this.cache.set(account, out);
         return out;
       } catch (err) {
-        const code = (err as NodeJS.ErrnoException | undefined)?.code;
-        if (code === 'ENOENT' || code === 'ETIMEDOUT' || code === 'EACCES') {
-          this.keychainUnavailable = true;
-        } else {
-          // Exit code 44 (not found in Keychain): persist marker so we never re-probe on future cold starts
+        const execErr = err as (NodeJS.ErrnoException & { status?: number }) | undefined;
+        const code = execErr?.code;
+        const status = execErr?.status;
+        if (status === 44) {
+          // Exit code 44 (errSecItemNotFound): persist marker so we never re-probe on future cold starts
           this.markKeychainAccountChecked(account);
+        } else if (
+          code === 'ENOENT' ||
+          code === 'ETIMEDOUT' ||
+          code === 'EACCES' ||
+          status === 128 || // errSecUserCanceled (user clicked Deny on Keychain dialog — QA-P2-06)
+          status === 36 || // errSecAuthFailed
+          status !== undefined
+        ) {
+          // Temporary refusal / unavailable Keychain: stop probing for THIS session only, do NOT permanently mark migrated
+          this.keychainUnavailable = true;
         }
       }
     }

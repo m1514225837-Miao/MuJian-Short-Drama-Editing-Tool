@@ -272,7 +272,8 @@ export class AnalysisRunner {
     const deadline = performance.now() + 300_000;
     while (true) {
       if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
-      await allow(0);
+      // Do NOT call allow(0) here: polling an already-submitted, already-billed Bailian task has $0 marginal cost
+      // and must never be aborted when a parallel episode exhausts project budget (QA-P2-04).
       const res = await client.pollASRResult(taskID, signal);
       if (res) return res;
       if (performance.now() >= deadline) break;
@@ -779,16 +780,34 @@ export class AnalysisRunner {
                 outputTok += subJ.output;
                 totalCost += subJ.cost;
               } catch (subErr) {
+                // Persist any already-spent cost & tokens from earlier halves before propagating failure (QA-P2-04)
+                const flushPartialHalfUsage = async (extraCost = 0, extraIn = 0, extraOut = 0, note: string) => {
+                  const combinedCost = totalCost + extraCost;
+                  const combinedIn = inputTok + extraIn;
+                  const combinedOut = outputTok + extraOut;
+                  if (combinedCost > 0 || combinedIn > 0 || combinedOut > 0) {
+                    source.aiCost += combinedCost;
+                    source.inputTokens += combinedIn;
+                    source.outputTokens += combinedOut;
+                    totalCost = 0;
+                    inputTok = 0;
+                    outputTok = 0;
+                    await save(source, note);
+                  }
+                };
                 if (subErr instanceof TruncatedUsageError) {
-                  source.aiCost += subErr.cost;
-                  source.inputTokens += subErr.inputTokens;
-                  source.outputTokens += subErr.outputTokens;
-                  await save(source, `模型输出截断，已记录本次计费并保留上一阶段`);
+                  await flushPartialHalfUsage(
+                    subErr.cost,
+                    subErr.inputTokens,
+                    subErr.outputTokens,
+                    '模型输出截断，已记录本次计费并保留上一阶段'
+                  );
                   throw subErr;
                 }
                 if (subErr instanceof ContentInspectionError) {
                   params.releaseReserve?.(subEst);
                 } else {
+                  await flushPartialHalfUsage(0, 0, 0, '分段重试失败，已记录前序已产生的 API 计费');
                   throw subErr;
                 }
               }

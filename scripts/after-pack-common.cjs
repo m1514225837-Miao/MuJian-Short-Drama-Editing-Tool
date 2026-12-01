@@ -23,7 +23,12 @@ module.exports = async function afterPackCommon(context) {
   const allowMissingRuntime = process.env.DRAMACUT_ALLOW_MISSING_RUNTIME === '1';
   const binDir = path.join(resourcesDir, 'runtime', 'bin');
   const exeSuffix = platformName === 'win32' ? '.exe' : '';
-  const requiredBins = [`ffmpeg${exeSuffix}`, `ffprobe${exeSuffix}`, `whisper-cli${exeSuffix}`];
+  const requiredBins = [
+    `ffmpeg${exeSuffix}`,
+    `ffprobe${exeSuffix}`,
+    `whisper-cli${exeSuffix}`,
+    ...(platformName === 'win32' ? ['whisper.dll', 'ggml.dll', 'ggml-base.dll'] : [])
+  ];
   const missingOrEmpty = [];
 
   for (const name of requiredBins) {
@@ -79,42 +84,82 @@ module.exports = async function afterPackCommon(context) {
     await winResedit(context);
   }
 
-  // 5. Ad-hoc sign macOS app inside-out without deprecated `--deep` or `--identifier` override (BUG-080)
+  // 5. Sign macOS app cleanly inside-out without deprecated `--deep` or `--identifier` override (BUG-080, QA-P1-18)
   if (platformName === 'darwin' && process.platform === 'darwin') {
     const appPath = path.join(appOutDir, `${productFilename}.app`);
-    if (fs.existsSync(appPath) && !process.env.CSC_LINK) {
-      const signTarget = (target) => {
-        execFileSync('codesign', ['--force', '--sign', '-', target], { stdio: 'pipe' });
-      };
-      try {
-        // Sign bundled runtime dylibs & binaries first
-        for (const sub of ['lib', 'bin']) {
-          const dir = path.join(resourcesDir, 'runtime', sub);
-          if (!fs.existsSync(dir)) continue;
-          for (const entry of fs.readdirSync(dir)) {
-            if (entry.startsWith('.')) continue;
-            const full = path.join(dir, entry);
-            const lst = fs.lstatSync(full);
-            if (lst.isFile() && !lst.isSymbolicLink()) {
-              signTarget(full);
+    if (fs.existsSync(appPath)) {
+      const configuredIdentity =
+        context?.packager?.platformSpecificBuildOptions?.identity;
+      const hasOfficialCertEnv = Boolean(process.env.CSC_LINK || process.env.CSC_NAME);
+
+      if (hasOfficialCertEnv && configuredIdentity === null) {
+        throw new Error(
+          '[afterPack] 检测到正式签名环境变量（CSC_LINK / CSC_NAME），但 electron-builder.yml 中 mac.identity 为 null 会导致跳过签名并产出未签名包。正式签名构建请传入 -c.mac.identity="<证书名>" 覆盖。'
+        );
+      }
+
+      if (!hasOfficialCertEnv) {
+        const signTarget = (target) => {
+          execFileSync('codesign', ['--force', '--sign', '-', target], { stdio: 'pipe' });
+        };
+        try {
+          // Clear Finder/macOS extended attributes so codesign never fails with resource fork / detritus errors (QA-P1-18)
+          execFileSync('xattr', ['-cr', appPath], { stdio: 'pipe' });
+          // 1) Sign bundled runtime dylibs & binaries first
+          for (const sub of ['lib', 'bin']) {
+            const dir = path.join(resourcesDir, 'runtime', sub);
+            if (!fs.existsSync(dir)) continue;
+            for (const entry of fs.readdirSync(dir).sort()) {
+              if (entry.startsWith('.')) continue;
+              const full = path.join(dir, entry);
+              const lst = fs.lstatSync(full);
+              if (lst.isFile() && !lst.isSymbolicLink()) {
+                signTarget(full);
+              }
             }
           }
-        }
-        // Sign nested Frameworks & Helper apps before the outer .app bundle
-        const frameworksDir = path.join(appPath, 'Contents', 'Frameworks');
-        if (fs.existsSync(frameworksDir)) {
-          const fwEntries = fs.readdirSync(frameworksDir);
-          for (const entry of fwEntries) {
-            if (entry.endsWith('.framework') || entry.endsWith('.dylib') || entry.endsWith('.app')) {
-              signTarget(path.join(frameworksDir, entry));
+          // 2) Sign inner nested libraries & helper executables before outer Frameworks/Apps
+          const frameworksDir = path.join(appPath, 'Contents', 'Frameworks');
+          if (fs.existsSync(frameworksDir)) {
+            const innerTargets = [
+              path.join(frameworksDir, 'Electron Framework.framework', 'Versions', 'A', 'Libraries'),
+              path.join(frameworksDir, 'Electron Framework.framework', 'Versions', 'A', 'Helpers'),
+              path.join(frameworksDir, 'Squirrel.framework', 'Versions', 'A', 'Resources', 'ShipIt')
+            ];
+            for (const inner of innerTargets) {
+              if (!fs.existsSync(inner)) continue;
+              const st = fs.lstatSync(inner);
+              if (st.isFile() && !st.isSymbolicLink()) {
+                signTarget(inner);
+              } else if (st.isDirectory()) {
+                for (const subEntry of fs.readdirSync(inner).sort()) {
+                  if (subEntry.startsWith('.')) continue;
+                  const subFull = path.join(inner, subEntry);
+                  const subSt = fs.lstatSync(subFull);
+                  if (subSt.isFile() && !subSt.isSymbolicLink()) {
+                    signTarget(subFull);
+                  }
+                }
+              }
+            }
+            const fwEntries = fs.readdirSync(frameworksDir).sort();
+            for (const entry of fwEntries) {
+              if (entry.endsWith('.dylib')) {
+                signTarget(path.join(frameworksDir, entry));
+              }
+            }
+            for (const entry of fwEntries) {
+              if (entry.endsWith('.framework') || entry.endsWith('.app')) {
+                signTarget(path.join(frameworksDir, entry));
+              }
             }
           }
+          // 3) Finally sign the outer .app so macOS binds Contents/Info.plist CFBundleIdentifier cleanly
+          signTarget(appPath);
+        } catch (err) {
+          const detail = err && err.stderr ? String(err.stderr) : String(err?.message || err);
+          throw new Error(`[afterPack] macOS ad-hoc codesign 失败，已阻断打包避免产出坏签名包：${detail.trim()}`);
         }
-        // Finally sign the outer .app so macOS binds Contents/Info.plist CFBundleIdentifier cleanly
-        signTarget(appPath);
-      } catch (err) {
-        const detail = err && err.stderr ? String(err.stderr) : String(err?.message || err);
-        console.warn(`[afterPack] macOS ad-hoc codesign warning: ${detail.trim()}`);
       }
     }
   }

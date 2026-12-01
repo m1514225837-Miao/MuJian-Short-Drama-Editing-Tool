@@ -1159,6 +1159,14 @@ export function fontCssFamilyForId(fontId: string): string {
   return `DCFont_${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
 }
 
+/**
+ * Canonical Unicode-NFC + case-insensitive lookup key for portable font IDs so
+ * macOS NFD filenames (`Cafe\u0301Font.ttf`) match NFC/Windows references cleanly (QA-P2-14).
+ */
+export function normalizeFontIdKey(fontId?: string | null): string {
+  return (fontId ?? '').trim().normalize('NFC').toLowerCase();
+}
+
 export function resolveTextFontStack(
   layer: Pick<EffectsLayer, 'fontId'>,
   availableFonts?: ReadonlyArray<Pick<EffectsFontItem, 'id' | 'cssFamily'>>
@@ -1167,8 +1175,9 @@ export function resolveTextFontStack(
   if (!id) {
     return { cssStack: DEFAULT_TEXT_FONT_STACK, isMissing: false, matchedCssFamily: null };
   }
+  const targetKey = normalizeFontIdKey(id);
   if (availableFonts) {
-    const matched = availableFonts.find((f) => f.id === id);
+    const matched = availableFonts.find((f) => normalizeFontIdKey(f.id) === targetKey);
     if (!matched) {
       return { cssStack: DEFAULT_TEXT_FONT_STACK, isMissing: true, matchedCssFamily: null };
     }
@@ -1191,9 +1200,9 @@ export function isLayerFontMissing(
   availableFonts: ReadonlyArray<Pick<EffectsFontItem, 'id'>>
 ): boolean {
   if (layer.kind !== 'text') return false;
-  const id = (layer.fontId ?? '').trim();
-  if (!id) return false;
-  return !availableFonts.some((f) => f.id === id);
+  const targetKey = normalizeFontIdKey(layer.fontId);
+  if (!targetKey) return false;
+  return !availableFonts.some((f) => normalizeFontIdKey(f.id) === targetKey);
 }
 
 export interface MissingFontReference {
@@ -1209,12 +1218,13 @@ export function findMissingFontsInLayers(
   targetVideoIDs?: string[],
   subtitleConfig?: EffectsSubtitleConfig | null
 ): MissingFontReference[] {
-  const installed = new Set(availableFonts.map((f) => f.id));
+  const installed = new Set(availableFonts.map((f) => normalizeFontIdKey(f.id)));
   const missingMap = new Map<string, { fontLabel: string; layerNames: Set<string> }>();
 
   const record = (fontId: string, fontLabel: string | undefined, layerName: string) => {
     const cleanId = fontId.trim();
-    if (!cleanId || installed.has(cleanId)) return;
+    const normKey = normalizeFontIdKey(cleanId);
+    if (!normKey || installed.has(normKey)) return;
     let entry = missingMap.get(cleanId);
     if (!entry) {
       const fallbackName = cleanId.split('/').pop()?.replace(/\.[^.]+$/, '') || cleanId;
@@ -3333,38 +3343,44 @@ export function evaluateLayerTransformAtTime(
   range: Pick<ResolvedLayerTimeRange, 'start' | 'end' | 'duration'>,
   timelineTime: number
 ): EvaluatedLayerTransform {
-  const localT = Math.max(0, timelineTime - range.start);
-  let x = layer.x;
-  let y = layer.y;
-  let width = layer.width;
-  let height = layer.height;
-  let scale = layer.scale ?? 1;
-  let opacity = layer.opacity ?? 1;
+  const safeStart = Number.isFinite(range?.start) ? range.start : 0;
+  const safeEnd = Number.isFinite(range?.end) ? range.end : safeStart;
+  const safeDuration = Number.isFinite(range?.duration) ? Math.max(0, range.duration) : Math.max(0, safeEnd - safeStart);
+  const safeTime = Number.isFinite(timelineTime) ? timelineTime : safeStart;
+  const localT = Math.max(0, safeTime - safeStart);
+  const finiteOr = (v: unknown, fallback: number) =>
+    typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+  let x = finiteOr(layer?.x, 50);
+  let y = finiteOr(layer?.y, 50);
+  let width = finiteOr(layer?.width, 40);
+  let height = finiteOr(layer?.height, 40);
+  let scale = finiteOr(layer?.scale, 1);
+  let opacity = finiteOr(layer?.opacity, 1);
 
-  const kfs = sortLayerKeyframes(layer.keyframes);
+  const kfs = sortLayerKeyframes(layer?.keyframes);
   if (kfs.length === 1) {
-    x = kfs[0].x;
-    y = kfs[0].y;
-    width = kfs[0].width;
-    height = kfs[0].height;
-    scale = kfs[0].scale;
-    opacity = kfs[0].opacity;
+    x = finiteOr(kfs[0].x, x);
+    y = finiteOr(kfs[0].y, y);
+    width = finiteOr(kfs[0].width, width);
+    height = finiteOr(kfs[0].height, height);
+    scale = finiteOr(kfs[0].scale, scale);
+    opacity = finiteOr(kfs[0].opacity, opacity);
   } else if (kfs.length >= 2) {
     if (localT <= kfs[0].time) {
-      x = kfs[0].x;
-      y = kfs[0].y;
-      width = kfs[0].width;
-      height = kfs[0].height;
-      scale = kfs[0].scale;
-      opacity = kfs[0].opacity;
+      x = finiteOr(kfs[0].x, x);
+      y = finiteOr(kfs[0].y, y);
+      width = finiteOr(kfs[0].width, width);
+      height = finiteOr(kfs[0].height, height);
+      scale = finiteOr(kfs[0].scale, scale);
+      opacity = finiteOr(kfs[0].opacity, opacity);
     } else if (localT >= kfs[kfs.length - 1].time) {
       const last = kfs[kfs.length - 1];
-      x = last.x;
-      y = last.y;
-      width = last.width;
-      height = last.height;
-      scale = last.scale;
-      opacity = last.opacity;
+      x = finiteOr(last.x, x);
+      y = finiteOr(last.y, y);
+      width = finiteOr(last.width, width);
+      height = finiteOr(last.height, height);
+      scale = finiteOr(last.scale, scale);
+      opacity = finiteOr(last.opacity, opacity);
     } else {
       for (let i = 0; i < kfs.length - 1; i++) {
         const a = kfs[i];
@@ -3372,12 +3388,18 @@ export function evaluateLayerTransformAtTime(
         if (localT >= a.time && localT <= b.time) {
           const span = Math.max(0.001, b.time - a.time);
           const f = Math.max(0, Math.min(1, (localT - a.time) / span));
-          x = a.x + (b.x - a.x) * f;
-          y = a.y + (b.y - a.y) * f;
-          width = a.width + (b.width - a.width) * f;
-          height = a.height + (b.height - a.height) * f;
-          scale = a.scale + (b.scale - a.scale) * f;
-          opacity = a.opacity + (b.opacity - a.opacity) * f;
+          const ax = finiteOr(a.x, x);
+          const ay = finiteOr(a.y, y);
+          const aw = finiteOr(a.width, width);
+          const ah = finiteOr(a.height, height);
+          const as = finiteOr(a.scale, scale);
+          const ao = finiteOr(a.opacity, opacity);
+          x = ax + (finiteOr(b.x, ax) - ax) * f;
+          y = ay + (finiteOr(b.y, ay) - ay) * f;
+          width = aw + (finiteOr(b.width, aw) - aw) * f;
+          height = ah + (finiteOr(b.height, ah) - ah) * f;
+          scale = as + (finiteOr(b.scale, as) - as) * f;
+          opacity = ao + (finiteOr(b.opacity, ao) - ao) * f;
           break;
         }
       }
@@ -3385,10 +3407,10 @@ export function evaluateLayerTransformAtTime(
   }
 
   const { enterDur, exitDur } = clampMotionDuration(
-    range.duration,
-    layer.enterAnim,
-    layer.exitAnim,
-    layer.animDuration
+    safeDuration,
+    layer?.enterAnim,
+    layer?.exitAnim,
+    layer?.animDuration
   );
 
   const applyMotion = (preset: EffectsMotionPreset | undefined, progress: number) => {
@@ -3410,11 +3432,11 @@ export function evaluateLayerTransformAtTime(
   };
 
   if (enterDur > 0 && localT < enterDur) {
-    applyMotion(layer.enterAnim, localT / enterDur);
+    applyMotion(layer?.enterAnim, localT / enterDur);
   }
-  const remT = Math.max(0, range.end - timelineTime);
+  const remT = Math.max(0, safeEnd - safeTime);
   if (exitDur > 0 && remT < exitDur) {
-    applyMotion(layer.exitAnim, remT / exitDur);
+    applyMotion(layer?.exitAnim, remT / exitDur);
   }
 
   return {
@@ -3433,8 +3455,11 @@ export function buildPiecewiseLinearFFmpegExpr(
   if (points.length === 0) return '0';
   if (points.length === 1) return points[0].v.toFixed(2);
   const sorted = [...points].sort((a, b) => a.t - b.t);
-  let expr = sorted[sorted.length - 1].v.toFixed(2);
-  for (let i = sorted.length - 2; i >= 0; i--) {
+  // Build balanced binary tree (depth O(log2 N)) instead of right-recursive O(N) chain
+  // so >= 98 keyframes never overflow FFmpeg eval.c parser recursion stack (QA-P1-16).
+  const segExprs: string[] = [];
+  const segStarts: number[] = [];
+  for (let i = 0; i < sorted.length - 1; i++) {
     const a = sorted[i];
     const b = sorted[i + 1];
     const dt = Math.max(0.001, b.t - a.t);
@@ -3443,10 +3468,21 @@ export function buildPiecewiseLinearFFmpegExpr(
       Math.abs(dv) < 0.005
         ? a.v.toFixed(2)
         : `(${a.v.toFixed(2)}+(${dv.toFixed(3)})*(t-${a.t.toFixed(3)})/${dt.toFixed(3)})`;
-    expr = `if(lte(t,${b.t.toFixed(3)}),${segExpr},${expr})`;
+    segExprs.push(segExpr);
+    segStarts.push(a.t);
   }
-  expr = `if(lte(t,${sorted[0].t.toFixed(3)}),${sorted[0].v.toFixed(2)},${expr})`;
-  return expr;
+  const last = sorted[sorted.length - 1];
+  segExprs.push(last.v.toFixed(2));
+  segStarts.push(last.t);
+
+  const buildBalanced = (lo: number, hi: number): string => {
+    if (lo === hi) return segExprs[lo];
+    const mid = Math.floor((lo + hi) / 2);
+    const splitT = segStarts[mid + 1];
+    return `if(lt(t,${splitT.toFixed(3)}),${buildBalanced(lo, mid)},${buildBalanced(mid + 1, hi)})`;
+  };
+
+  return `if(lte(t,${sorted[0].t.toFixed(3)}),${sorted[0].v.toFixed(2)},${buildBalanced(0, segExprs.length - 1)})`;
 }
 
 export interface LayerFFmpegMotionSpec {
@@ -4208,7 +4244,7 @@ function wrapTextLines(
   letterSpacingPx = 0
 ): string[] {
   const capped = splitGraphemes(text, MAX_RENDER_TEXT_GRAPHEMES).join('');
-  const paragraphs = capped.split('\n');
+  const paragraphs = capped.replace(/\r\n?/g, '\n').split('\n');
   const lines: string[] = [];
   const hasSpacing = Math.abs(letterSpacingPx) >= 0.05;
   const MAX_LINES = 48;

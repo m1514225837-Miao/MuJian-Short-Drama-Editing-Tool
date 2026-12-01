@@ -15,10 +15,12 @@ import { StitchFilenameHelper } from '../shared/stitch-combiner';
 import { pathBasename } from '../shared/theme';
 import { computeFastHash, renameFileWithRetrySync } from './disk-and-secrets';
 import {
+  getCachedHardwareEncoderName,
   getPreferredHardwareVideoArgs,
   inspectEffectOverlay,
   invalidateHardwareEncoderCache,
   runFFmpeg,
+  shouldFallbackFromHardwareError,
   softwareVideoArgs
 } from './media-engine';
 import { getStorageRoot } from './paths';
@@ -167,16 +169,24 @@ export async function detectActiveSoundSpans(
   duration: number,
   signal?: AbortSignal
 ): Promise<Array<{ start: number; end: number }>> {
-  if (audioTrackOrdinal == null || duration < 0.08 || !fs.existsSync(filePath)) {
+  const safeStart = Number.isFinite(start) && start > 0 ? start : 0;
+  const safeDuration = Number.isFinite(duration) ? duration : 0;
+  if (
+    audioTrackOrdinal == null ||
+    !Number.isInteger(audioTrackOrdinal) ||
+    audioTrackOrdinal < 0 ||
+    safeDuration < 0.08 ||
+    !fs.existsSync(filePath)
+  ) {
     return [];
   }
   try {
     const res = await runFFmpeg(
       [
         '-ss',
-        Math.max(0, start).toFixed(3),
+        safeStart.toFixed(3),
         '-t',
-        Math.max(0.08, duration).toFixed(3),
+        Math.max(0.08, safeDuration).toFixed(3),
         '-i',
         filePath,
         '-map',
@@ -237,35 +247,73 @@ interface SharedProxyTaskEntry {
 const inFlightProxyTasks = new Map<string, SharedProxyTaskEntry>();
 const MAX_CONCURRENT_PROXY_TRANSCODES = 2;
 let activeProxyTranscodes = 0;
-const proxyWaitQueue: Array<() => void> = [];
+interface ProxyWaiter {
+  resolve: () => void;
+  reject: (err: Error) => void;
+}
+const proxyWaitQueue: ProxyWaiter[] = [];
+let proxyShutdownEpoch = 0;
+
+/**
+ * Cancels all in-flight and queued overlay proxy transcode tasks immediately so
+ * queued items never spawn fresh FFmpeg processes after app shutdown / bulk cancel (QA-P0-04).
+ */
+export function cancelAllProxyTranscodes(): void {
+  proxyShutdownEpoch += 1;
+  while (proxyWaitQueue.length > 0) {
+    const waiter = proxyWaitQueue.shift();
+    try {
+      waiter?.reject(new DOMException('已取消', 'AbortError'));
+    } catch {
+      // ignore
+    }
+  }
+  for (const [key, entry] of Array.from(inFlightProxyTasks.entries())) {
+    inFlightProxyTasks.delete(key);
+    try {
+      entry.controller.abort(new DOMException('已取消', 'AbortError'));
+    } catch {
+      // ignore
+    }
+  }
+}
 
 async function withProxyTranscodeSlot<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
+  const startEpoch = proxyShutdownEpoch;
   if (activeProxyTranscodes >= MAX_CONCURRENT_PROXY_TRANSCODES) {
     await new Promise<void>((resolve, reject) => {
-      const onAcquire = () => {
-        signal?.removeEventListener('abort', onAbort);
-        resolve();
+      const waiter: ProxyWaiter = {
+        resolve: () => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve();
+        },
+        reject: (err: Error) => {
+          signal?.removeEventListener('abort', onAbort);
+          reject(err);
+        }
       };
       const onAbort = () => {
-        const idx = proxyWaitQueue.indexOf(onAcquire);
+        const idx = proxyWaitQueue.indexOf(waiter);
         if (idx >= 0) proxyWaitQueue.splice(idx, 1);
         reject(new DOMException('已取消', 'AbortError'));
       };
-      proxyWaitQueue.push(onAcquire);
+      proxyWaitQueue.push(waiter);
       signal?.addEventListener('abort', onAbort, { once: true });
     });
   } else {
     activeProxyTranscodes += 1;
   }
   try {
-    if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
+    if (signal?.aborted || proxyShutdownEpoch !== startEpoch) {
+      throw new DOMException('已取消', 'AbortError');
+    }
     return await fn();
   } finally {
     // Transfer slot ownership atomically to next queued waiter to prevent microtask-gap overflow
     const next = proxyWaitQueue.shift();
     if (next) {
-      next();
+      next.resolve();
     } else {
       activeProxyTranscodes = Math.max(0, activeProxyTranscodes - 1);
     }
@@ -339,7 +387,10 @@ export async function resolvePlayableOverlayProxy(
   }
 
   const dir = writableDir(cacheDir, 'DramaCutEffectsOverlayProxyCache');
-  const hash = computeFastHash(resolved).replace(/[/:]/g, '_');
+  const hash =
+    computeFastHash(resolved)
+      .replace(/[^A-Za-z0-9._-]/g, '_')
+      .replace(/\.{2,}/g, '_') || 'proxy';
   const proxyExt = hasAlpha ? 'webm' : 'mp4';
   const proxyPath = path.join(dir, `proxy_${hash}_v1.${proxyExt}`);
   if (fs.existsSync(proxyPath)) {
@@ -437,7 +488,7 @@ export async function resolvePlayableOverlayProxy(
           await runMP4(Boolean(hwArgs));
         } catch (err) {
           if ((err as Error)?.name === 'AbortError' || sharedSignal.aborted) throw err;
-          if (hwArgs) {
+          if (hwArgs && shouldFallbackFromHardwareError(err)) {
             try {
               fs.rmSync(tmpOut, { force: true });
             } catch {
@@ -445,7 +496,7 @@ export async function resolvePlayableOverlayProxy(
             }
             await runMP4(false);
             if (!isNVENCConcurrencyError(err)) {
-              invalidateHardwareEncoderCache();
+              invalidateHardwareEncoderCache(getCachedHardwareEncoderName());
             }
           } else {
             throw err;

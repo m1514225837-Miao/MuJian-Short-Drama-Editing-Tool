@@ -54,8 +54,18 @@ export function redactSensitiveText(text: string): string {
     text
       // URL embedded credentials https://user:pass@host (CHAOS-12)
       .replace(/(https?:\/\/[^/\s:@]+:)([^@\s/]+)(@)/gi, '$1***$3')
-      // Authorization / Bearer headers
-      .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, '$1***')
+      // Authorization headers with optional auth scheme (Bearer / Basic / Token / Digest / ApiKey / AWS4-HMAC-SHA256)
+      .replace(
+        /(["']?authorization["']?\s*[:=]\s*["']?(?:(?:Bearer|Basic|Token|Digest|ApiKey|AWS4-HMAC-SHA256)\s+)?)([^"'\s&;,\r\n]{4,})/gi,
+        '$1***'
+      )
+      // Standalone Bearer / Basic / Token prefixes outside Authorization headers
+      .replace(/\b((?:Bearer|Basic|Token)\s+)[A-Za-z0-9._~+/=-]{6,}/gi, '$1***')
+      // Error messages like "Invalid API key provided: <secret>"
+      .replace(
+        /((?:invalid\s+)?api[\s_-]?key(?:\s+provided)?\s*[:=]\s*["']?)([^"'\s&;,\r\n]{4,})/gi,
+        '$1***'
+      )
       // OpenAI / Anthropic / Bailian DashScope / Groq / Aliyun / Google Gemini API keys
       .replace(/\b(sk-[A-Za-z0-9_-]{6,})/g, 'sk-***')
       .replace(/\b(gsk_[A-Za-z0-9_-]{6,})/g, 'gsk_***')
@@ -63,9 +73,9 @@ export function redactSensitiveText(text: string): string {
       .replace(/\b(AIza[0-9A-Za-z_-]{16,})/g, 'AIza***')
       // URL query parameters ?key=... / &token=... / &api_key=...
       .replace(/([?&](?:key|api[_-]?key|token|access[_-]?token|secret|signature)=)([^&#\s]{4,})/gi, '$1***')
-      // JSON / query / header key-value credentials (OSS, API keys, tokens, signatures)
+      // JSON / query / header key-value credentials (OSS, API keys, app secret fields, tokens, signatures — QA-P2-07)
       .replace(
-        /(["']?(?:api[_-]?key|x-api-key|authorization|access[_-]?token|security[_-]?token|x-oss-security-token|x-oss-signature|ossaccesskeyid|signature|secret|password|token)["']?\s*[:=]\s*["']?)([^"'\s&;,\r\n]{4,})/gi,
+        /(["']?(?:api[_-]?key|x-api-key|openAIKey|openai[_-]?key|groqKey|groq[_-]?key|magpieKey|magpie[_-]?key|bailianKey|bailian[_-]?key|dashscope[_-]?api[_-]?key|access[_-]?token|security[_-]?token|x-oss-security-token|x-oss-signature|ossaccesskeyid|signature|secret[_-]?key|private[_-]?key|secret|password|token)["']?\s*[:=]\s*["']?)([^"'\s&;,\r\n]{4,})/gi,
         '$1***'
       )
   );

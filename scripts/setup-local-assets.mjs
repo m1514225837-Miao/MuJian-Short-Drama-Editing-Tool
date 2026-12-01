@@ -112,7 +112,7 @@ function setup() {
   // 6. Verify bundled darwin-arm64 binaries if on darwin arm64
   if (process.platform === 'darwin' && process.arch === 'arm64' && fs.existsSync(path.join(darwinBinDst, 'ffmpeg'))) {
     const ffOut = execFileSync(path.join(darwinBinDst, 'ffmpeg'), ['-version'], { encoding: 'utf8' });
-    console.log('Verified ffmpeg:', ffOut.split('\n')[0]);
+    console.log('Verified ffmpeg:', ffOut.split(/\r?\n/)[0]);
     const whisperBin = path.join(darwinBinDst, 'whisper-cli');
     if (fs.existsSync(whisperBin)) {
       try {

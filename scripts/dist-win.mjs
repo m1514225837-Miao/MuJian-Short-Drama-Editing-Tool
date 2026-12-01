@@ -77,9 +77,22 @@ function prepareArm64NsisDir(brewNsis) {
   return { mergedDir, hasElevate };
 }
 
+function hasWine() {
+  if (process.platform === 'win32') return true;
+  for (const bin of ['wine64', 'wine']) {
+    try {
+      const res = spawnSync(bin, ['--version'], { stdio: 'ignore', shell: false });
+      if (!res.error && res.status === 0) return true;
+    } catch {
+      // ignore
+    }
+  }
+  return false;
+}
+
 function checkWinRuntime(allowMissing = false) {
   const binDir = path.join(ROOT, 'resources', 'runtime', 'win32-x64', 'bin');
-  const required = ['ffmpeg.exe', 'ffprobe.exe', 'whisper-cli.exe'];
+  const required = ['ffmpeg.exe', 'ffprobe.exe', 'whisper-cli.exe', 'whisper.dll', 'ggml.dll', 'ggml-base.dll'];
   const missing = required.filter((name) => {
     const full = path.join(binDir, name);
     try {
@@ -127,9 +140,10 @@ function main() {
     ...(allowMissingRuntime ? { DRAMACUT_ALLOW_MISSING_RUNTIME: '1' } : {})
   };
 
-  // On Apple Silicon macOS without Rosetta 2 (or when Homebrew ARM64 makensis is present),
-  // bypass Intel x86_64 wine64/makensis by using pure-JS resedit + native ARM64 makensis.
+  // On non-Windows hosts without Wine (including ARM64 macOS with or without Rosetta 2, Intel macOS, or Linux),
+  // bypass wine64/rcedit by using pure-JS resedit (QA-P2-12); also attach ARM64 native makensis when Rosetta 2 is absent.
   let tempNsisDir = null;
+  const needResedit = process.platform !== 'win32' && (!hasWine() || (process.platform === 'darwin' && process.arch === 'arm64' && !hasRosetta2()));
   if (process.platform === 'darwin' && process.arch === 'arm64' && !hasRosetta2()) {
     const brewNsis = findHomebrewNsis();
     if (!brewNsis) {
@@ -142,14 +156,19 @@ function main() {
     const { mergedDir, hasElevate } = prepareArm64NsisDir(brewNsis);
     tempNsisDir = mergedDir;
     env.ELECTRON_BUILDER_NSIS_DIR = mergedDir;
-    env.DRAMACUT_USE_RESEDIT = '1';
-    args.push('-c.win.signAndEditExecutable=false');
     args.push('-c.nsis.warningsAsErrors=false');
     args.push('-c.portable.warningsAsErrors=false');
     if (!hasElevate) {
       args.push('-c.nsis.packElevateHelper=false');
     }
     console.log(`[dist:win] 检测到 Apple Silicon Mac（无 Rosetta 2），自动启用 ARM64 原生 makensis + resedit 方案。`);
+  }
+  if (needResedit) {
+    env.DRAMACUT_USE_RESEDIT = '1';
+    args.push('-c.win.signAndEditExecutable=false');
+    if (!(process.platform === 'darwin' && process.arch === 'arm64' && !hasRosetta2())) {
+      console.log(`[dist:win] 未检测到 Wine，自动启用纯 JS resedit 图标/版本信息补丁方案。`);
+    }
   }
 
   try {

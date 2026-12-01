@@ -141,6 +141,9 @@ export function createZipBuffer(entries: ZipInputEntry[]): Buffer {
     seenNames.add(cleanName);
 
     const nameBuf = Buffer.from(cleanName, 'utf8');
+    if (nameBuf.length > 0xffff) {
+      throw new Error(`ZIP 条目路径过长（超过 65535 字节）：${cleanName.slice(0, 80)}…`);
+    }
     const rawData = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data);
     if (rawData.length > ZIP32_LIMIT) {
       throw new Error(`单个文件超过 ZIP32 大小限制：${cleanName}`);
@@ -225,6 +228,32 @@ export function createZipBuffer(entries: ZipInputEntry[]): Buffer {
   return Buffer.concat([...localParts, centralDirBuf, eocd]);
 }
 
+function decodeZipEntryName(nameBytes: Buffer, flags: number): string {
+  if ((flags & FLAG_UTF8) !== 0) {
+    return nameBytes.toString('utf8');
+  }
+  let hasHighBit = false;
+  for (let i = 0; i < nameBytes.length; i++) {
+    if (nameBytes[i] >= 0x80) {
+      hasHighBit = true;
+      break;
+    }
+  }
+  if (!hasHighBit) {
+    return nameBytes.toString('utf8');
+  }
+  // EFS UTF-8 flag is unset with non-ASCII bytes: try strict UTF-8 first, then legacy GB18030/Latin1 (QA-P3-06)
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(nameBytes);
+  } catch {
+    try {
+      return new TextDecoder('gb18030', { fatal: true }).decode(nameBytes);
+    } catch {
+      return nameBytes.toString('latin1');
+    }
+  }
+}
+
 function findEOCDOffset(buf: Buffer): number {
   const minOffset = Math.max(0, buf.length - 22 - 0xffff);
   for (let pos = buf.length - 22; pos >= minOffset; pos--) {
@@ -269,9 +298,11 @@ export function readZipEntries(buf: Buffer, options?: ZipReadOptions): ZipReadEn
     throw new Error(`ZIP 模板包条目数超出安全上限（${totalEntries} > ${maxEntries}）。`);
   }
   let totalExtractedBytes = 0;
+  let totalCompressedBytes = 0;
 
   const results: ZipReadEntry[] = [];
   const seenNames = new Set<string>();
+  const claimedRanges: Array<[number, number]> = [];
   let cursor = cdOffset;
 
   for (let i = 0; i < totalEntries; i++) {
@@ -303,7 +334,7 @@ export function readZipEntries(buf: Buffer, options?: ZipReadOptions): ZipReadEn
     if (nameEnd + extraLen + commentLen > cdOffset + cdSize) {
       throw new Error('ZIP 模板包结构已损坏（条目元数据越界）。');
     }
-    const rawName = buf.subarray(cursor + 46, nameEnd).toString('utf8');
+    const rawName = decodeZipEntryName(buf.subarray(cursor + 46, nameEnd), flags);
     cursor = nameEnd + extraLen + commentLen;
 
     // Skip directory entries
@@ -323,9 +354,10 @@ export function readZipEntries(buf: Buffer, options?: ZipReadOptions): ZipReadEn
     if (uncompSize > maxEntryBytes) {
       throw new Error(`ZIP 条目体积超出安全上限：${cleanName}`);
     }
+    const ratioCheckMinBytes = 64 * 1024;
     if (
       method === METHOD_DEFLATE &&
-      uncompSize > 1024 * 1024 &&
+      uncompSize >= ratioCheckMinBytes &&
       (compSize === 0 || uncompSize / compSize > maxCompressionRatio)
     ) {
       throw new Error(`ZIP 条目压缩比异常（疑似压缩炸弹）：${cleanName}`);
@@ -345,9 +377,18 @@ export function readZipEntries(buf: Buffer, options?: ZipReadOptions): ZipReadEn
     const localExtraLen = buf.readUInt16LE(localHeaderOffset + 28);
     const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
     const dataEnd = dataStart + compSize;
-    if (dataEnd > buf.length) {
+    if (dataEnd > buf.length || dataEnd > cdOffset) {
       throw new Error(`ZIP 文件数据截断：${cleanName}`);
     }
+    // Reject overlapping Central Directory entries pointing to shared compressed payload (ZIP bomb vector, QA-P1-03)
+    const entryRangeStart = localHeaderOffset;
+    const entryRangeEnd = dataEnd;
+    for (const [prevStart, prevEnd] of claimedRanges) {
+      if (entryRangeStart < prevEnd && prevStart < entryRangeEnd) {
+        throw new Error(`ZIP 模板包包含重叠条目数据区间（疑似压缩炸弹或篡改）：${cleanName}`);
+      }
+    }
+    claimedRanges.push([entryRangeStart, entryRangeEnd]);
 
     const compressed = buf.subarray(dataStart, dataEnd);
     let data: Buffer;
@@ -358,7 +399,9 @@ export function readZipEntries(buf: Buffer, options?: ZipReadOptions): ZipReadEn
       data = Buffer.from(compressed);
     } else if (method === METHOD_DEFLATE) {
       // Never trust CD uncompSize alone: bound actual inflate allocation tightly by declared uncompSize AND remaining total budget (BUG-007)
-      const strictMaxOut = Math.min(uncompSize, maxEntryBytes, remainingBudget);
+      // For valid 0-byte DEFLATE entries, Node.js requires maxOutputLength >= 1 (QA-P1-03)
+      const strictMaxOut =
+        uncompSize === 0 ? 1 : Math.max(1, Math.min(uncompSize, maxEntryBytes, remainingBudget));
       try {
         data = zlib.inflateRawSync(compressed, { maxOutputLength: strictMaxOut });
       } catch (err) {
@@ -368,8 +411,11 @@ export function readZipEntries(buf: Buffer, options?: ZipReadOptions): ZipReadEn
         }
         throw err;
       }
+      if (uncompSize === 0 && data.length !== 0) {
+        throw new Error(`ZIP 条目实际解压体积超出声明或安全上限（疑似压缩炸弹）：${cleanName}`);
+      }
       if (
-        data.length > 1024 * 1024 &&
+        data.length >= ratioCheckMinBytes &&
         (compSize === 0 || data.length / compSize > maxCompressionRatio)
       ) {
         throw new Error(`ZIP 条目实际压缩比异常（疑似压缩炸弹）：${cleanName}`);
@@ -382,8 +428,15 @@ export function readZipEntries(buf: Buffer, options?: ZipReadOptions): ZipReadEn
       throw new Error(`ZIP 条目解压长度校验失败：${cleanName}`);
     }
     totalExtractedBytes += data.length;
+    totalCompressedBytes += Math.max(1, compSize);
     if (totalExtractedBytes > maxTotalBytes) {
       throw new Error('ZIP 模板包总解压体积超出安全上限。');
+    }
+    if (
+      totalExtractedBytes >= 1024 * 1024 &&
+      totalExtractedBytes / Math.max(1, Math.min(totalCompressedBytes, buf.length)) > maxCompressionRatio
+    ) {
+      throw new Error(`ZIP 模板包总体压缩比异常（疑似压缩炸弹）：${cleanName}`);
     }
     const actualCrc = crc32(data);
     if (actualCrc !== expectedCrc) {

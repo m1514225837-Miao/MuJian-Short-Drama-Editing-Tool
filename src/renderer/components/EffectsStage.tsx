@@ -9,7 +9,7 @@ import type {
   SubtitleCoverBox,
   SubtitleCue
 } from '@shared/types';
-import { toMediaURL } from '@shared/theme';
+import { resolveContrastingTextEditorBg, toMediaURL } from '@shared/theme';
 import {
   EFFECTS_DRAG_MIME,
   type EffectsDragPayload,
@@ -166,6 +166,7 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
   const lastDrawErrorRef = useRef<string>('');
   const imageCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const inFlightProxyPathsRef = useRef<Set<string>>(new Set());
+  const proxyCacheGenRef = useRef(0);
   const audioTriggersPlayedRef = useRef<Set<string>>(new Set());
   const activeAudioMapRef = useRef<Map<string, { audio: HTMLAudioElement; end: number }>>(new Map());
   const audioSessionTokenRef = useRef(0);
@@ -214,6 +215,7 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
   useEffect(
     () =>
       subscribeRendererMediaCacheCleared(() => {
+        proxyCacheGenRef.current += 1;
         lastOverlaySeekTargetRef.current.clear();
         imageCacheRef.current.clear();
         inFlightProxyPathsRef.current.clear();
@@ -368,25 +370,28 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
     }
     if (deduped.size === 0) return;
 
+    const proxyGen = proxyCacheGenRef.current;
     for (const [p, hasAlpha] of deduped.entries()) {
       inFlightProxyPathsRef.current.add(p);
       setPreparingCount(inFlightProxyPathsRef.current.size);
       void window.dramacut
         .resolvePlayableOverlayProxy(p, hasAlpha)
         .then((resolved) => {
-          if (mountedRef.current) {
+          if (mountedRef.current && proxyGen === proxyCacheGenRef.current) {
             setProxyMap((prev) => putProxy(prev, p, resolved));
           }
         })
         .catch(() => {
-          if (mountedRef.current) {
+          if (mountedRef.current && proxyGen === proxyCacheGenRef.current) {
             setProxyMap((prev) => putProxy(prev, p, toMediaURL(p)));
           }
         })
         .finally(() => {
-          inFlightProxyPathsRef.current.delete(p);
-          if (mountedRef.current) {
-            setPreparingCount(inFlightProxyPathsRef.current.size);
+          if (proxyGen === proxyCacheGenRef.current) {
+            inFlightProxyPathsRef.current.delete(p);
+            if (mountedRef.current) {
+              setPreparingCount(inFlightProxyPathsRef.current.size);
+            }
           }
         });
     }
@@ -578,6 +583,7 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
   const triggerAudioLayerPreview = useCallback(
     async (layer: EffectsLayer, startOffsetSec: number, endTime: number) => {
       const session = audioSessionTokenRef.current;
+      let createdAudio: HTMLAudioElement | null = null;
       try {
         let srcUrl = '';
         if (layer.audioPath) {
@@ -603,6 +609,7 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
           return;
         }
         const audio = new Audio(srcUrl);
+        createdAudio = audio;
         audio.volume = Math.max(0, Math.min(1, layer.audioVolume ?? 0.9));
         const rate = normalizePlaybackRate(layer.playbackRate);
         const shuttleMult = Math.max(
@@ -657,7 +664,13 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
         };
         await audio.play();
       } catch {
-        // ignore audio preview error
+        // Release leaked HTMLAudioElement & map slot when audio.play() rejects (QA-P1-22)
+        if (createdAudio) {
+          releaseStageAudio(createdAudio);
+          if (activeAudioMapRef.current.get(layer.id)?.audio === createdAudio) {
+            activeAudioMapRef.current.delete(layer.id);
+          }
+        }
       }
     },
     [releaseStageAudio]
@@ -1239,19 +1252,32 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
                     ctx.imageSmoothingEnabled = true;
                   }
                 } else {
-                  if (sc.width !== bw || sc.height !== bh) {
-                    sc.width = bw;
-                    sc.height = bh;
+                  const blurPx = Math.max(3, Math.round(intensity * 0.6));
+                  // Expand scratch sample by 2x blur radius with edge clamping so blur never darkens mask borders (QA-P3-09)
+                  const pad = Math.min(48, Math.ceil(blurPx * 2));
+                  const paddedW = bw + pad * 2;
+                  const paddedH = bh + pad * 2;
+                  if (sc.width !== paddedW || sc.height !== paddedH) {
+                    sc.width = paddedW;
+                    sc.height = paddedH;
                   }
                   const sctx = sc.getContext('2d');
                   if (sctx) {
-                    sctx.clearRect(0, 0, bw, bh);
-                    sctx.drawImage(canvas, bx, by, bw, bh, 0, 0, bw, bh);
+                    sctx.clearRect(0, 0, paddedW, paddedH);
+                    // Base fill stretched from the mask rect covers out-of-canvas margins cleanly without transparent black bleed
+                    sctx.drawImage(canvas, bx, by, bw, bh, 0, 0, paddedW, paddedH);
+                    const sx = Math.max(0, bx - pad);
+                    const sy = Math.max(0, by - pad);
+                    const sx1 = Math.min(CANVAS_W, bx + bw + pad);
+                    const sy1 = Math.min(CANVAS_H, by + bh + pad);
+                    const sw = Math.max(1, sx1 - sx);
+                    const sh = Math.max(1, sy1 - sy);
+                    sctx.drawImage(canvas, sx, sy, sw, sh, pad - (bx - sx), pad - (by - sy), sw, sh);
                     ctx.beginPath();
                     ctx.rect(bx, by, bw, bh);
                     ctx.clip();
-                    ctx.filter = `blur(${Math.max(3, Math.round(intensity * 0.6))}px)`;
-                    ctx.drawImage(sc, bx, by, bw, bh);
+                    ctx.filter = `blur(${blurPx}px)`;
+                    ctx.drawImage(sc, bx - pad, by - pad, paddedW, paddedH);
                     ctx.filter = 'none';
                   }
                 }
@@ -2503,14 +2529,14 @@ export const EffectsStage: React.FC<EffectsStageProps> = ({
                 commitInlineTextEdit();
               }
             }}
-            rows={Math.max(2, Math.min(5, editingTextDraft.split('\n').length + 1))}
+            rows={Math.max(2, Math.min(5, editingTextDraft.replace(/\r\n?/g, '\n').split('\n').length + 1))}
             style={{
               width: '100%',
               minHeight: 44,
               padding: '6px 8px',
               borderRadius: 6,
               border: '2px solid var(--accent)',
-              background: 'rgba(11, 16, 26, 0.86)',
+              background: resolveContrastingTextEditorBg(editingTextOverlay.layer.textColor),
               color: editingTextOverlay.layer.textColor || '#FFFFFF',
               fontFamily: editingTextOverlay.cssStack,
               fontWeight: editingTextOverlay.layer.fontBold ? 800 : 500,

@@ -8,6 +8,7 @@ import type {
   StorageCacheSummary
 } from '../shared/types';
 import { getStorageRoot } from './paths';
+import { isActiveTempWorkDir } from './disk-and-secrets';
 
 export const ALL_CACHE_CATEGORIES: readonly CacheCategoryKey[] = [
   'previews',
@@ -364,7 +365,8 @@ export function pruneStalePreviewCache(options?: {
 
   for (let i = 0; i < previewVideos.length; i++) {
     const file = previewVideos[i];
-    const ageMs = nowMs - file.mtimeMs;
+    // Use clock-jump-resilient tmpNowMs so a sudden forward wall-clock jump never purges live cache (QA-P2-10)
+    const ageMs = tmpNowMs - file.mtimeMs;
     const isExpired = ageMs > maxAgeMs;
     const isOverCap = i >= maxPreviewFiles && ageMs >= minAgeForCapMs;
     if (isExpired || isOverCap) {
@@ -393,7 +395,7 @@ export function pruneStalePreviewCache(options?: {
     }
   }
 
-  // 2B. Bounded TTL + LRU size-cap eviction for EffectsOverlayProxyCache, media-thumbs, and Cache/*.jpg (BUG-055)
+  // 2B. Bounded TTL + LRU size-cap eviction for EffectsOverlayProxyCache, media-thumbs, and Cache/*.jpg (BUG-055, QA-P2-10)
   const pruneDirectoryByTtlAndCap = (
     dirPath: string,
     ttlMs: number,
@@ -401,11 +403,16 @@ export function pruneStalePreviewCache(options?: {
     predicate?: (f: WalkedFile) => boolean
   ): void => {
     const files = walkFilesSafe(dirPath)
-      .filter((f) => !CACHE_TMP_FILE_RE.test(f.name) && (!predicate || predicate(f)))
+      .filter(
+        (f) =>
+          !CACHE_TMP_FILE_RE.test(f.name) &&
+          !HIDDEN_PROXY_TMP_RE.test(f.name) &&
+          (!predicate || predicate(f))
+      )
       .sort((a, b) => b.mtimeMs - a.mtimeMs);
     let keptBytes = 0;
     for (const file of files) {
-      const ageMs = nowMs - file.mtimeMs;
+      const ageMs = tmpNowMs - file.mtimeMs;
       if (ageMs > ttlMs || (keptBytes + file.size > maxBytes && ageMs >= minAgeForCapMs)) {
         tryDelete(file);
       } else {
@@ -459,11 +466,19 @@ export function pruneStalePreviewCache(options?: {
       for (const entry of entries) {
         if (!OS_TMP_WORK_DIR_RE.test(entry.name)) continue;
         const fullDir = path.join(tmpBase, entry.name);
+        // Never delete temp work dirs owned by active in-process Whisper / FFmpeg / export jobs (QA-P1-06)
+        if (isActiveTempWorkDir(fullDir)) continue;
         try {
           const st = fs.lstatSync(fullDir);
           if (!st.isDirectory() || st.isSymbolicLink()) continue;
           if (tmpNowMs - st.mtimeMs <= staleOsTmpMaxAgeMs) continue;
           const innerFiles = walkFilesSafe(fullDir);
+          // Protect active render/export temp dirs whose inner output files are still being written (parent dir mtime does not update on file content writes)
+          let latestMtimeMs = st.mtimeMs;
+          for (const inner of innerFiles) {
+            if (inner.mtimeMs > latestMtimeMs) latestMtimeMs = inner.mtimeMs;
+          }
+          if (tmpNowMs - latestMtimeMs <= staleOsTmpMaxAgeMs) continue;
           const dirBytes = sumBytes(innerFiles);
           fs.rmSync(fullDir, { recursive: true, force: true });
           freedBytes += dirBytes;
@@ -472,10 +487,20 @@ export function pruneStalePreviewCache(options?: {
           // ignore active/protected temp dir
         }
       }
-      // Also prune stale files inside OS-temp fallback caches (legacy + per-user isolated dir)
+      // Also prune stale files inside OS-temp fallback caches (verify parent dir is NOT a symlink & UID-owned — QA-P2-10)
       const uidTag = typeof process.getuid === 'function' ? String(process.getuid()) : 'user';
       const userTmpRoot = path.join(tmpBase, `dramacut-${uidTag}`);
-      for (const base of [tmpBase, userTmpRoot]) {
+      const safeFallbackBases: string[] = [tmpBase];
+      try {
+        const uStat = fs.lstatSync(userTmpRoot);
+        const ownerOk = typeof process.getuid !== 'function' || uStat.uid === process.getuid();
+        if (uStat.isDirectory() && !uStat.isSymbolicLink() && ownerOk) {
+          safeFallbackBases.push(userTmpRoot);
+        }
+      } catch {
+        // userTmpRoot does not exist or unreadable
+      }
+      for (const base of safeFallbackBases) {
         for (const fbName of ['DramaCutEffectsOverlayProxyCache', 'DramaCutEffectsSFXCache']) {
           const fbDir = path.join(base, fbName);
           for (const f of walkFilesSafe(fbDir)) {
@@ -515,13 +540,14 @@ export function pruneOrphanEffectsAssets(params: {
   const assetsDir = path.join(storageRoot, 'EffectsAssets');
   if (!fs.existsSync(assetsDir)) return { freedBytes: 0, deletedFiles: 0 };
 
+  const isCaseInsensitivePlatform = process.platform === 'win32' || process.platform === 'darwin';
   const norm = (p: string): string => {
     try {
       const real = fs.realpathSync(path.resolve(p));
-      return process.platform === 'win32' ? real.toLowerCase() : real;
+      return isCaseInsensitivePlatform ? real.toLowerCase() : real;
     } catch {
       const res = path.resolve(p);
-      return process.platform === 'win32' ? res.toLowerCase() : res;
+      return isCaseInsensitivePlatform ? res.toLowerCase() : res;
     }
   };
   const referenced = new Set<string>();

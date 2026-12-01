@@ -348,16 +348,21 @@ export function stitchItemEffectiveRange(item: StitchItem): {
 }
 
 export function stitchItemDimensions(item: StitchItem): { width: number; height: number } {
+  const safeDim = (v: unknown, fallback: number) =>
+    typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.max(2, v) : fallback;
   if (item.payload.kind === 'videoFile') {
     return {
-      width: Math.max(2, item.payload.width),
-      height: Math.max(2, item.payload.height)
+      width: safeDim(item.payload.width, 720),
+      height: safeDim(item.payload.height, 1280)
     };
   }
   const firstClip = item.payload.clips[0];
   const ref = firstClip ? item.payload.sourceRefs.find((r) => r.id === firstClip.source) : item.payload.sourceRefs[0];
   if (ref) {
-    return { width: Math.max(2, ref.width), height: Math.max(2, ref.height) };
+    return {
+      width: safeDim(ref.width, 720),
+      height: safeDim(ref.height, 1280)
+    };
   }
   return { width: 720, height: 1280 };
 }

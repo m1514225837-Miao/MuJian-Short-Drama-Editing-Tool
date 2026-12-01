@@ -158,6 +158,11 @@ export function resolveBinaryPath(tool: BundledToolName): string {
     if (isExecutableFile(packagedBin)) return packagedBin;
   }
 
+  // In packaged production apps, never fall back to arbitrary cwd or PATH binaries (QA-P3-03)
+  if (isPackaged) {
+    throw new Error(`找不到内置视频处理组件：${exeName}。请重新安装应用以恢复安装包完整性。`);
+  }
+
   const projectRoot = findProjectRoot();
   const devPlatformBin = path.join(
     projectRoot,

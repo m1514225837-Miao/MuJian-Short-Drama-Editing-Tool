@@ -352,11 +352,19 @@ export function formatEffectsCurrency(config: EffectsTemplateConfig, amount: num
   const rawPlaces = Number.isFinite(config.decimalPlaces) ? Math.floor(config.decimalPlaces) : 2;
   const places = Math.max(0, Math.min(2, rawPlaces));
   const factor = Math.pow(10, places);
-  const scaledInt = Math.round(clamped * factor);
-  const intPart = Math.floor(scaledInt / factor);
-  const fracPart = scaledInt % factor;
 
-  const digits = String(intPart);
+  // Avoid scientific-notation strings ("1e+22" -> "1e,+22.00") for huge finite floats (QA-P2-18)
+  let digits: string;
+  let fracPart = 0;
+  if (clamped > 9_007_199_254_740) {
+    digits = BigInt(Math.trunc(clamped)).toString();
+    fracPart = 0;
+  } else {
+    const scaledInt = Math.round(clamped * factor);
+    const intPart = Math.floor(scaledInt / factor);
+    fracPart = scaledInt % factor;
+    digits = String(intPart);
+  }
   let grouped = '';
   for (let i = 0; i < digits.length; i++) {
     const revIdx = digits.length - i;

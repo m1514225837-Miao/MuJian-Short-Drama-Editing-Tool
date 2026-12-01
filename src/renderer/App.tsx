@@ -35,7 +35,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 const MODULE_LABELS: Record<string, string> = {
   montage: '混剪台',
   effects: '特效台',
-  stitch: '串联工作台',
+  stitch: '拼接台',
   mediaLibrary: '素材库',
   projects: '我的项目'
 };
@@ -237,7 +237,7 @@ export const App: React.FC = () => {
     const offLayerPNG =
       typeof window.dramacut?.onRenderEffectsLayerPNGRequest === 'function'
         ? window.dramacut.onRenderEffectsLayerPNGRequest(async (req) => {
-            if (cancelledRenderIds.delete(req.requestId)) return;
+            if (!mounted || cancelledRenderIds.delete(req.requestId)) return;
             window.dramacut.sendOffscreenRenderHeartbeat?.(req.requestId);
             let canvas: HTMLCanvasElement | null = null;
             try {
@@ -260,18 +260,19 @@ export const App: React.FC = () => {
               ctx.clearRect(0, 0, w, h);
               const fonts = useStudioStore.getState().snapshot?.effectsFontsSnapshot?.fonts ?? [];
               await ensureFontLoadedForLayer(req.layer, fonts);
-              if (cancelledRenderIds.delete(req.requestId)) return;
+              if (!mounted || cancelledRenderIds.delete(req.requestId)) return;
               window.dramacut.sendOffscreenRenderHeartbeat?.(req.requestId);
               drawLayerOverlayToCanvas(ctx, w, h, req.layer, { availableFonts: fonts });
               const blob = await new Promise<Blob | null>((resolve) =>
                 canvas!.toBlob((b) => resolve(b), 'image/png')
               );
-              if (cancelledRenderIds.delete(req.requestId)) return;
+              if (!mounted || cancelledRenderIds.delete(req.requestId)) return;
               if (!blob) {
                 window.dramacut.sendRenderedEffectsLayerPNG(req.requestId, null);
                 return;
               }
               const buf = new Uint8Array(await blob.arrayBuffer());
+              if (!mounted) return;
               window.dramacut.sendRenderedEffectsLayerPNG(req.requestId, buf);
             } catch {
               window.dramacut.sendRenderedEffectsLayerPNG(req.requestId, null);
@@ -292,77 +293,89 @@ export const App: React.FC = () => {
     const offSubtitlePNG =
       typeof window.dramacut?.onRenderEffectsSubtitlePNGRequest === 'function'
         ? window.dramacut.onRenderEffectsSubtitlePNGRequest((req) => {
-            window.dramacut.sendOffscreenRenderHeartbeat?.(req.requestId);
-            subCanvasQueue = subCanvasQueue.then(async () => {
-              if (cancelledRenderIds.delete(req.requestId)) return;
-              // Yield a macrotask between queued subtitle renders so UI stays responsive during 500+ cue exports (BUG-051)
-              await new Promise<void>((r) => setTimeout(r, 0));
-              if (cancelledRenderIds.delete(req.requestId)) return;
+            try {
               window.dramacut.sendOffscreenRenderHeartbeat?.(req.requestId);
-              try {
-                const rawW = Number(req.width);
-                const rawH = Number(req.height);
-                if (!Number.isFinite(rawW) || !Number.isFinite(rawH) || rawW <= 0 || rawH <= 0) {
-                  window.dramacut.sendRenderedEffectsSubtitlePNG(req.requestId, null);
-                  return;
-                }
-                const w = Math.max(2, Math.min(4096, Math.round(rawW)));
-                const h = Math.max(2, Math.min(4096, Math.round(rawH)));
-                if (!sharedSubCanvas) {
-                  sharedSubCanvas = document.createElement('canvas');
-                }
-                if (sharedSubCanvas.width !== w) sharedSubCanvas.width = w;
-                if (sharedSubCanvas.height !== h) sharedSubCanvas.height = h;
-                const ctx = sharedSubCanvas.getContext('2d');
-                if (!ctx) {
-                  window.dramacut.sendRenderedEffectsSubtitlePNG(req.requestId, null);
-                  return;
-                }
-                ctx.clearRect(0, 0, w, h);
-                const fonts = useStudioStore.getState().snapshot?.effectsFontsSnapshot?.fonts ?? [];
-                await ensureFontLoadedForLayer({ kind: 'text', fontId: req.config.fontId }, fonts);
-                if (cancelledRenderIds.delete(req.requestId)) return;
-                window.dramacut.sendOffscreenRenderHeartbeat?.(req.requestId);
-                drawSubtitleCueOnCanvas(ctx, w, h, req.cue, req.config, { availableFonts: fonts });
-
-                let encodeTarget: HTMLCanvasElement = sharedSubCanvas;
-                const band = req.cropBand;
-                if (
-                  band &&
-                  Number.isFinite(band.y) &&
-                  Number.isFinite(band.height) &&
-                  band.height >= 2 &&
-                  band.height < h
-                ) {
-                  const cropY = Math.max(0, Math.min(h - 2, Math.round(band.y)));
-                  const cropH = Math.max(2, Math.min(h - cropY, Math.round(band.height)));
-                  if (!sharedSubCropCanvas) {
-                    sharedSubCropCanvas = document.createElement('canvas');
+            } catch {
+              // ignore heartbeat ipc error
+            }
+            subCanvasQueue = subCanvasQueue
+              .then(async () => {
+                try {
+                  if (!mounted || cancelledRenderIds.delete(req.requestId)) return;
+                  // Yield a macrotask between queued subtitle renders so UI stays responsive during 500+ cue exports (BUG-051)
+                  await new Promise<void>((r) => setTimeout(r, 0));
+                  if (!mounted || cancelledRenderIds.delete(req.requestId)) return;
+                  window.dramacut.sendOffscreenRenderHeartbeat?.(req.requestId);
+                  const rawW = Number(req.width);
+                  const rawH = Number(req.height);
+                  if (!Number.isFinite(rawW) || !Number.isFinite(rawH) || rawW <= 0 || rawH <= 0) {
+                    window.dramacut.sendRenderedEffectsSubtitlePNG(req.requestId, null);
+                    return;
                   }
-                  if (sharedSubCropCanvas.width !== w) sharedSubCropCanvas.width = w;
-                  if (sharedSubCropCanvas.height !== cropH) sharedSubCropCanvas.height = cropH;
-                  const cropCtx = sharedSubCropCanvas.getContext('2d');
-                  if (cropCtx) {
-                    cropCtx.clearRect(0, 0, w, cropH);
-                    cropCtx.drawImage(sharedSubCanvas, 0, cropY, w, cropH, 0, 0, w, cropH);
-                    encodeTarget = sharedSubCropCanvas;
+                  const w = Math.max(2, Math.min(4096, Math.round(rawW)));
+                  const h = Math.max(2, Math.min(4096, Math.round(rawH)));
+                  if (!sharedSubCanvas) {
+                    sharedSubCanvas = document.createElement('canvas');
+                  }
+                  if (sharedSubCanvas.width !== w) sharedSubCanvas.width = w;
+                  if (sharedSubCanvas.height !== h) sharedSubCanvas.height = h;
+                  const ctx = sharedSubCanvas.getContext('2d');
+                  if (!ctx) {
+                    window.dramacut.sendRenderedEffectsSubtitlePNG(req.requestId, null);
+                    return;
+                  }
+                  ctx.clearRect(0, 0, w, h);
+                  const fonts = useStudioStore.getState().snapshot?.effectsFontsSnapshot?.fonts ?? [];
+                  await ensureFontLoadedForLayer({ kind: 'text', fontId: req.config.fontId }, fonts);
+                  if (!mounted || cancelledRenderIds.delete(req.requestId)) return;
+                  window.dramacut.sendOffscreenRenderHeartbeat?.(req.requestId);
+                  drawSubtitleCueOnCanvas(ctx, w, h, req.cue, req.config, { availableFonts: fonts });
+
+                  let encodeTarget: HTMLCanvasElement = sharedSubCanvas;
+                  const band = req.cropBand;
+                  if (
+                    band &&
+                    Number.isFinite(band.y) &&
+                    Number.isFinite(band.height) &&
+                    band.height >= 2 &&
+                    band.height < h
+                  ) {
+                    const cropY = Math.max(0, Math.min(h - 2, Math.round(band.y)));
+                    const cropH = Math.max(2, Math.min(h - cropY, Math.round(band.height)));
+                    if (!sharedSubCropCanvas) {
+                      sharedSubCropCanvas = document.createElement('canvas');
+                    }
+                    if (sharedSubCropCanvas.width !== w) sharedSubCropCanvas.width = w;
+                    if (sharedSubCropCanvas.height !== cropH) sharedSubCropCanvas.height = cropH;
+                    const cropCtx = sharedSubCropCanvas.getContext('2d');
+                    if (cropCtx) {
+                      cropCtx.clearRect(0, 0, w, cropH);
+                      cropCtx.drawImage(sharedSubCanvas, 0, cropY, w, cropH, 0, 0, w, cropH);
+                      encodeTarget = sharedSubCropCanvas;
+                    }
+                  }
+
+                  const blob = await new Promise<Blob | null>((resolve) =>
+                    encodeTarget.toBlob((b) => resolve(b), 'image/png')
+                  );
+                  if (!mounted || cancelledRenderIds.delete(req.requestId)) return;
+                  if (!blob) {
+                    window.dramacut.sendRenderedEffectsSubtitlePNG(req.requestId, null);
+                    return;
+                  }
+                  const buf = new Uint8Array(await blob.arrayBuffer());
+                  window.dramacut.sendRenderedEffectsSubtitlePNG(req.requestId, buf);
+                } catch {
+                  try {
+                    window.dramacut.sendRenderedEffectsSubtitlePNG(req.requestId, null);
+                  } catch {
+                    // ignore response send error
                   }
                 }
-
-                const blob = await new Promise<Blob | null>((resolve) =>
-                  encodeTarget.toBlob((b) => resolve(b), 'image/png')
-                );
-                if (cancelledRenderIds.delete(req.requestId)) return;
-                if (!blob) {
-                  window.dramacut.sendRenderedEffectsSubtitlePNG(req.requestId, null);
-                  return;
-                }
-                const buf = new Uint8Array(await blob.arrayBuffer());
-                window.dramacut.sendRenderedEffectsSubtitlePNG(req.requestId, buf);
-              } catch {
-                window.dramacut.sendRenderedEffectsSubtitlePNG(req.requestId, null);
-              }
-            });
+              })
+              .catch(() => {
+                // Keep subtitle render queue permanently healthy even if an unexpected rejection occurs
+              });
           })
         : (missingPreloadAPIs.push('onRenderEffectsSubtitlePNGRequest'), undefined);
 
@@ -581,7 +594,14 @@ export const App: React.FC = () => {
     dragDepthRef.current = 0;
     setIsDraggingExternal(false);
     const state = useStudioStore.getState();
-    if (!state.snapshot || hasBlockingGlobalModal(state)) return;
+    if (
+      !state.snapshot ||
+      state.snapshot.locked ||
+      Boolean(state.snapshot.importPhase) ||
+      hasBlockingGlobalModal(state)
+    ) {
+      return;
+    }
     const droppedFiles = Array.from(e.dataTransfer.files);
     if (droppedFiles.length === 0) return;
 
@@ -658,7 +678,15 @@ export const App: React.FC = () => {
   return (
     <div
       onDragEnter={(e) => {
-        if (hasBlockingGlobalModal(useStudioStore.getState())) return;
+        const uiState = useStudioStore.getState();
+        if (
+          !uiState.snapshot ||
+          uiState.snapshot.locked ||
+          Boolean(uiState.snapshot.importPhase) ||
+          hasBlockingGlobalModal(uiState)
+        ) {
+          return;
+        }
         if (e.dataTransfer.types.includes('Files')) {
           dragDepthRef.current += 1;
           if (activeModule !== 'mediaLibrary' && activeModule !== 'projects') {
@@ -667,7 +695,15 @@ export const App: React.FC = () => {
         }
       }}
       onDragOver={(e) => {
-        if (hasBlockingGlobalModal(useStudioStore.getState())) return;
+        const uiState = useStudioStore.getState();
+        if (
+          !uiState.snapshot ||
+          uiState.snapshot.locked ||
+          Boolean(uiState.snapshot.importPhase) ||
+          hasBlockingGlobalModal(uiState)
+        ) {
+          return;
+        }
         if (e.dataTransfer.types.includes('Files')) {
           e.preventDefault();
           if (activeModule !== 'mediaLibrary' && activeModule !== 'projects') {

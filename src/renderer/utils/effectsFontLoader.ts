@@ -1,4 +1,5 @@
 import type { EffectsFontItem, EffectsLayer } from '@shared/types';
+import { normalizeFontIdKey } from '@shared/effects-v2';
 import { toMediaURL } from '@shared/theme';
 
 export type LoadedFontStatus = 'loading' | 'loaded' | 'error';
@@ -278,12 +279,13 @@ export async function ensureFontLoadedForLayer(
   availableFonts: ReadonlyArray<EffectsFontItem>
 ): Promise<void> {
   if (layer.kind !== 'text') return;
-  const id = (layer.fontId ?? '').trim();
-  if (!id) return;
-  const font = availableFonts.find((f) => f.id === id);
+  const targetKey = normalizeFontIdKey(layer.fontId);
+  if (!targetKey) return;
+  const font = availableFonts.find((f) => normalizeFontIdKey(f.id) === targetKey);
   if (!font) return;
   try {
-    await loadSingleEffectsFont(font, { urgent: true });
+    // Allow forceRetry during export so a transient preview load error does not poison exported text (QA-P2-14)
+    await loadSingleEffectsFont(font, { urgent: true, forceRetry: true });
     if (typeof document !== 'undefined' && document.fonts?.ready) {
       await document.fonts.ready;
     }

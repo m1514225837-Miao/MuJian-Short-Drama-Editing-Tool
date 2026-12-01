@@ -359,7 +359,12 @@ const api: DramaCutAPI = {
 
   getPathForDroppedFile: (file) => {
     try {
-      return webUtils.getPathForFile(file);
+      const filePath = webUtils.getPathForFile(file);
+      if (filePath) {
+        // Preload-only trust boundary: register user-dropped OS file/folder with main process
+        ipcRenderer.sendSync('studio:authorizeDroppedPath', filePath);
+      }
+      return filePath;
     } catch {
       return '';
     }

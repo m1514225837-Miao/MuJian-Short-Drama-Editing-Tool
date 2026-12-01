@@ -8,6 +8,34 @@ export const DEFAULT_WINDOW_HEIGHT = 840;
 export const MIN_WINDOW_WIDTH = 920;
 export const MIN_WINDOW_HEIGHT = 600;
 
+/**
+ * Computes effective minimum window size clamped to the available display work areas
+ * so high-DPI small screens (e.g. 1920x1080 @ 200% -> 960x500 workArea) never get forced
+ * taller than the screen and clip bottom controls off-screen (QA-P2-09).
+ */
+export function resolveEffectiveMinWindowSize(
+  displays: DisplayWorkArea[],
+  preferredMinWidth = MIN_WINDOW_WIDTH,
+  preferredMinHeight = MIN_WINDOW_HEIGHT
+): { minWidth: number; minHeight: number } {
+  const valid = displays.filter(
+    (d) =>
+      Number.isFinite(d.width) &&
+      Number.isFinite(d.height) &&
+      d.width > 0 &&
+      d.height > 0
+  );
+  if (valid.length === 0) {
+    return { minWidth: preferredMinWidth, minHeight: preferredMinHeight };
+  }
+  const smallestW = Math.min(...valid.map((d) => Math.floor(d.width)));
+  const smallestH = Math.min(...valid.map((d) => Math.floor(d.height)));
+  return {
+    minWidth: Math.max(320, Math.min(preferredMinWidth, smallestW)),
+    minHeight: Math.max(320, Math.min(preferredMinHeight, smallestH))
+  };
+}
+
 export interface DisplayWorkArea {
   x: number;
   y: number;
