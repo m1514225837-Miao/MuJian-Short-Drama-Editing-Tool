@@ -68,3 +68,58 @@ export function clampMenuToViewport(
     maxHeight: Math.round(maxHeight)
   };
 }
+
+export interface BackdropPointerEventLike {
+  isSelfTarget: boolean;
+  button?: number;
+  isPrimary?: boolean;
+}
+
+export interface BackdropClickEventLike {
+  isSelfTarget: boolean;
+}
+
+export interface BackdropDismissTracker {
+  onPointerDown(evt: BackdropPointerEventLike): void;
+  onPointerUp(evt: BackdropPointerEventLike): void;
+  shouldDismissOnClick(evt: BackdropClickEventLike): boolean;
+  reset(): void;
+}
+
+/**
+ * Tracks pointer down/up targets on a modal backdrop so that only an intentional
+ * primary-button click starting AND ending directly on the backdrop dismisses
+ * the modal. Prevents accidental closes when dragging text selections, sliders,
+ * or scrollbars from inside a modal past its boundary.
+ */
+export function createBackdropDismissTracker(): BackdropDismissTracker {
+  let downOnBackdrop = false;
+  let upOnBackdrop = false;
+
+  const reset = (): void => {
+    downOnBackdrop = false;
+    upOnBackdrop = false;
+  };
+
+  return {
+    onPointerDown(evt) {
+      const isPrimaryLeft = (evt.button ?? 0) === 0 && evt.isPrimary !== false;
+      downOnBackdrop = Boolean(evt.isSelfTarget && isPrimaryLeft);
+      upOnBackdrop = false;
+    },
+    onPointerUp(evt) {
+      const isPrimaryLeft = (evt.button ?? 0) === 0 && evt.isPrimary !== false;
+      if (downOnBackdrop && evt.isSelfTarget && isPrimaryLeft) {
+        upOnBackdrop = true;
+      } else {
+        reset();
+      }
+    },
+    shouldDismissOnClick(evt) {
+      const shouldDismiss = Boolean(downOnBackdrop && upOnBackdrop && evt.isSelfTarget);
+      reset();
+      return shouldDismiss;
+    },
+    reset
+  };
+}

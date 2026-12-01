@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ModalBackdrop } from './ModalBackdrop';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -4800,7 +4801,7 @@ const EffectsExportPickerModal: React.FC<{ exports: ExportRecord[]; onClose: () 
 
   const selected = exports.filter((e) => picked[e.id]);
   return (
-    <div className="dc-modal-backdrop" onClick={() => { if (!submitting) onClose(); }}>
+    <ModalBackdrop onDismiss={() => { if (!submitting) onClose(); }}>
       <div className="dc-modal" onClick={(e) => e.stopPropagation()} style={{ width: 460, padding: 16, gap: 12 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <strong style={{ fontSize: 14 }}>从本剧导出成品导入待处理视频池</strong>
@@ -4857,7 +4858,7 @@ const EffectsExportPickerModal: React.FC<{ exports: ExportRecord[]; onClose: () 
           </button>
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 };
 
@@ -4876,7 +4877,7 @@ const ImportStitchComboModal: React.FC<{
   }, [busyID, onClose]);
 
   return (
-    <div className="dc-modal-backdrop" onClick={() => { if (busyID === null) onClose(); }}>
+    <ModalBackdrop onDismiss={() => { if (busyID === null) onClose(); }}>
       <div className="dc-modal" onClick={(e) => e.stopPropagation()} style={{ width: 480, padding: 16, gap: 12 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <strong style={{ fontSize: 14 }}>从拼接台导入多段组合（保留槽位边界）</strong>
@@ -4928,7 +4929,7 @@ const ImportStitchComboModal: React.FC<{
           ))}
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 };
 
@@ -4973,7 +4974,7 @@ const SendToStitchModal: React.FC<{
   }, [mode, baseItem, checked, items, layers, availableFonts, subtitleConfig]);
 
   return (
-    <div className="dc-modal-backdrop" onClick={() => { if (!submitting) onClose(); }}>
+    <ModalBackdrop onDismiss={() => { if (!submitting) onClose(); }}>
       <div className="dc-modal" onClick={(e) => e.stopPropagation()} style={{ width: 420, padding: 16, gap: 12 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <strong style={{ fontSize: 14 }}>导出并一键送入拼接台槽位</strong>
@@ -5070,7 +5071,7 @@ const SendToStitchModal: React.FC<{
           </button>
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 };
 
@@ -5108,7 +5109,7 @@ const SaveTemplateV2Modal: React.FC<{ onClose: () => void }> = ({ onClose }) => 
   };
 
   return (
-    <div className="dc-modal-backdrop" onClick={() => { if (!submitting) onClose(); }}>
+    <ModalBackdrop onDismiss={() => { if (!submitting) onClose(); }}>
       <div className="dc-modal" onClick={(e) => e.stopPropagation()} style={{ width: 390, padding: 16, gap: 12 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <strong style={{ fontSize: 14 }}>保存为跨项目多层特效模板</strong>
@@ -5154,7 +5155,7 @@ const SaveTemplateV2Modal: React.FC<{ onClose: () => void }> = ({ onClose }) => 
           </button>
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 };
 
@@ -5183,7 +5184,7 @@ const TagPresetsModal: React.FC<{
   }
 
   return (
-    <div className="dc-modal-backdrop" onClick={onClose}>
+    <ModalBackdrop onDismiss={onClose}>
       <div className="dc-modal" onClick={(e) => e.stopPropagation()} style={{ width: 520, padding: 16, gap: 12 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <strong style={{ fontSize: 14 }}>分类/标签默认落点位置配置</strong>
@@ -5245,6 +5246,6 @@ const TagPresetsModal: React.FC<{
           <button className="dc-btn dc-btn-primary" onClick={onClose}>完成</button>
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 };

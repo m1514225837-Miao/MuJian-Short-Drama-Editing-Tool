@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { createBackdropDismissTracker } from '@shared/desktop-ui-utils';
 import { LayoutMetrics } from '@shared/episode-parser';
 import {
   buildMontageCandidates,
@@ -367,6 +368,66 @@ describe('Settings modal mode separation', () => {
     const cssSrc = fs.readFileSync(path.resolve('src/renderer/styles/global.css'), 'utf8');
     expect(cssSrc).toContain('.dc-modal-backdrop::before');
     expect(cssSrc).toContain('.dc-modal-backdrop > .dc-modal');
+  });
+
+  it('prevents modal backdrop dismiss when dragging text selection across modal boundaries', () => {
+    const tracker = createBackdropDismissTracker();
+
+    // 1. Drag starting inside modal (e.g. selecting text in input) and releasing on backdrop -> MUST NOT close
+    tracker.onPointerDown({ isSelfTarget: false, button: 0, isPrimary: true });
+    tracker.onPointerUp({ isSelfTarget: true, button: 0, isPrimary: true });
+    expect(tracker.shouldDismissOnClick({ isSelfTarget: true })).toBe(false);
+
+    // 2. Drag starting on backdrop and releasing inside modal -> MUST NOT close
+    tracker.onPointerDown({ isSelfTarget: true, button: 0, isPrimary: true });
+    tracker.onPointerUp({ isSelfTarget: false, button: 0, isPrimary: true });
+    expect(tracker.shouldDismissOnClick({ isSelfTarget: true })).toBe(false);
+
+    // 3. Secondary / middle button clicks on backdrop -> MUST NOT close
+    tracker.onPointerDown({ isSelfTarget: true, button: 2, isPrimary: true });
+    tracker.onPointerUp({ isSelfTarget: true, button: 2, isPrimary: true });
+    expect(tracker.shouldDismissOnClick({ isSelfTarget: true })).toBe(false);
+
+    tracker.onPointerDown({ isSelfTarget: true, button: 1, isPrimary: true });
+    tracker.onPointerUp({ isSelfTarget: true, button: 1, isPrimary: true });
+    expect(tracker.shouldDismissOnClick({ isSelfTarget: true })).toBe(false);
+
+    // 4. Non-primary pointer -> MUST NOT close
+    tracker.onPointerDown({ isSelfTarget: true, button: 0, isPrimary: false });
+    tracker.onPointerUp({ isSelfTarget: true, button: 0, isPrimary: false });
+    expect(tracker.shouldDismissOnClick({ isSelfTarget: true })).toBe(false);
+
+    // 5. Pointer cancel after down on backdrop -> MUST NOT close
+    tracker.onPointerDown({ isSelfTarget: true, button: 0, isPrimary: true });
+    tracker.reset();
+    expect(tracker.shouldDismissOnClick({ isSelfTarget: true })).toBe(false);
+
+    // 6. Direct primary click starting AND ending on backdrop -> MUST close, then reset cleanly
+    tracker.onPointerDown({ isSelfTarget: true, button: 0, isPrimary: true });
+    tracker.onPointerUp({ isSelfTarget: true, button: 0, isPrimary: true });
+    expect(tracker.shouldDismissOnClick({ isSelfTarget: true })).toBe(true);
+    expect(tracker.shouldDismissOnClick({ isSelfTarget: true })).toBe(false);
+
+    // 7. Regression guard: all renderer modals must use ModalBackdrop instead of raw dc-modal-backdrop with onClick
+    const componentsDir = path.resolve('src/renderer/components');
+    const componentFiles = fs
+      .readdirSync(componentsDir)
+      .filter((f) => f.endsWith('.tsx') && f !== 'ModalBackdrop.tsx');
+    for (const file of componentFiles) {
+      const src = fs.readFileSync(path.join(componentsDir, file), 'utf8');
+      expect(src, `${file} should use ModalBackdrop instead of raw dc-modal-backdrop`).not.toContain(
+        'dc-modal-backdrop'
+      );
+    }
+
+    const settingsSrc = fs.readFileSync(path.join(componentsDir, 'SettingsModal.tsx'), 'utf8');
+    expect(settingsSrc).toContain('<ModalBackdrop');
+    expect(settingsSrc).toContain('onDismiss=');
+
+    const backdropSrc = fs.readFileSync(path.join(componentsDir, 'ModalBackdrop.tsx'), 'utf8');
+    expect(backdropSrc).toContain('onPointerDownCapture=');
+    expect(backdropSrc).toContain('onPointerUpCapture=');
+    expect(backdropSrc).toContain('createBackdropDismissTracker');
   });
 });
 

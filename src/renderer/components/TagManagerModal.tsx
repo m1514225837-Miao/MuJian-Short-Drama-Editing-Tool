@@ -11,6 +11,7 @@ import {
   normalizeEffectsPoolMeta
 } from '@shared/effects-v2';
 import { formatIPCError, runStudioAction, useStudioStore } from '../store/useStudioStore';
+import { ModalBackdrop } from './ModalBackdrop';
 
 // ============================================================================
 // 1. Tag Catalog Manager Modal (Built-in + Custom Tag Rename / Recolor / CRUD)
@@ -113,7 +114,7 @@ export const TagCatalogManagerModal: React.FC<{
   };
 
   return (
-    <div className="dc-modal-backdrop" onClick={() => { if (!busy) onClose(); }}>
+    <ModalBackdrop onDismiss={() => { if (!busy) onClose(); }}>
       <div
         className="dc-modal"
         onClick={(e) => e.stopPropagation()}
@@ -451,7 +452,7 @@ export const TagCatalogManagerModal: React.FC<{
           </button>
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 };
 
@@ -502,7 +503,7 @@ export const BatchTagAssetsModal: React.FC<{
   };
 
   return (
-    <div className="dc-modal-backdrop" onClick={() => { if (!saving) onClose(); }}>
+    <ModalBackdrop onDismiss={() => { if (!saving) onClose(); }}>
       <div
         className="dc-modal"
         onClick={(e) => e.stopPropagation()}
@@ -639,7 +640,7 @@ export const BatchTagAssetsModal: React.FC<{
           </button>
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 };
 
@@ -687,7 +688,7 @@ export const SingleAssetTagModal: React.FC<{
   };
 
   return (
-    <div className="dc-modal-backdrop" onClick={() => { if (!saving) onClose(); }}>
+    <ModalBackdrop onDismiss={() => { if (!saving) onClose(); }}>
       <div
         className="dc-modal"
         onClick={(e) => e.stopPropagation()}
@@ -878,6 +879,6 @@ export const SingleAssetTagModal: React.FC<{
           </button>
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 };

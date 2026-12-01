@@ -28,6 +28,7 @@ import type {
   EffectsLayerOverride,
   EffectsTextStylePreset
 } from '@shared/types';
+import { ModalBackdrop } from './ModalBackdrop';
 import {
   BUILTIN_TEXT_STYLE_PRESETS,
   DEFAULT_TEXT_FONT_STACK,
@@ -1277,9 +1278,8 @@ export const EffectsFontManagerModal: React.FC<EffectsFontManagerModalProps> = (
   };
 
   return (
-    <div
-      className="dc-modal-backdrop"
-      onClick={() => {
+    <ModalBackdrop
+      onDismiss={() => {
         if (!modalBusy) onClose();
       }}
     >
@@ -1702,7 +1702,7 @@ export const EffectsFontManagerModal: React.FC<EffectsFontManagerModalProps> = (
           </button>
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 };
 
@@ -1734,7 +1734,7 @@ export const MissingFontExportConfirmModal: React.FC<MissingFontExportConfirmMod
   }, [onClose]);
 
   return (
-    <div className="dc-modal-backdrop" onClick={onClose}>
+    <ModalBackdrop onDismiss={onClose}>
       <div
         className="dc-modal"
         onClick={(e) => e.stopPropagation()}
@@ -1814,6 +1814,6 @@ export const MissingFontExportConfirmModal: React.FC<MissingFontExportConfirmMod
           </button>
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 };

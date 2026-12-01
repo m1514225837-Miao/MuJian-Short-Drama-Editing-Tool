@@ -56,6 +56,7 @@ import {
   matchPhysicalKey
 } from '@shared/shortcuts';
 import { LayoutMetrics } from '@shared/episode-parser';
+import { ModalBackdrop } from './ModalBackdrop';
 import {
   formatIPCError,
   getCurrentProject,
@@ -3780,7 +3781,7 @@ export const MediaLibraryView: React.FC = () => {
 
       {/* CENTERED LIGHTBOX BIG PREVIEW MODAL (Spacebar / Double Click) */}
       {lightboxEntry && (
-        <div className="dc-modal-backdrop" onClick={() => setLightboxPath(null)}>
+        <ModalBackdrop onDismiss={() => setLightboxPath(null)}>
           <div
             className="dc-modal"
             onClick={(e) => e.stopPropagation()}
@@ -3856,7 +3857,7 @@ export const MediaLibraryView: React.FC = () => {
               {renderInspectorPanel(lightboxEntry, true)}
             </div>
           </div>
-        </div>
+        </ModalBackdrop>
       )}
 
       {/* RENAME FILE MODAL */}
@@ -3895,9 +3896,8 @@ export const MediaLibraryView: React.FC = () => {
         };
 
         return (
-        <div
-          className="dc-modal-backdrop"
-          onClick={() => {
+        <ModalBackdrop
+          onDismiss={() => {
             if (!renamingFileSubmitting) setRenameFileTarget(null);
           }}
         >
@@ -3956,7 +3956,7 @@ export const MediaLibraryView: React.FC = () => {
               </button>
             </div>
           </div>
-        </div>
+        </ModalBackdrop>
         );
       })()}
 

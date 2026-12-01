@@ -22,6 +22,7 @@ import type {
 import { fileManagerLabel, formatFileSize, formatShortDate } from '@shared/theme';
 import { isComposingEvent } from '@shared/shortcuts';
 import { formatIPCError, useStudioStore } from '../store/useStudioStore';
+import { ModalBackdrop } from './ModalBackdrop';
 
 export interface TemplateBundleModalProps {
   initialTab?: 'export' | 'import';
@@ -227,7 +228,7 @@ export const TemplateBundleModal: React.FC<TemplateBundleModalProps> = ({
   };
 
   return (
-    <div className="dc-modal-backdrop" onClick={() => { if (!busy) onClose(); }}>
+    <ModalBackdrop onDismiss={() => { if (!busy) onClose(); }}>
       <div
         className="dc-modal"
         style={{ width: 640, maxWidth: '94vw', maxHeight: '86vh', display: 'flex', flexDirection: 'column' }}
@@ -731,6 +732,6 @@ export const TemplateBundleModal: React.FC<TemplateBundleModalProps> = ({
           )}
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 };

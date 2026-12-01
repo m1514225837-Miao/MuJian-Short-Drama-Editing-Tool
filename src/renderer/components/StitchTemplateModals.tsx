@@ -27,6 +27,7 @@ import {
 } from '@shared/stitch-combiner';
 import { slotColor, type StudioPalette } from '@shared/theme';
 import { runStudioAction } from '../store/useStudioStore';
+import { ModalBackdrop } from './ModalBackdrop';
 
 interface DraftSlotRow {
   uid: string;
@@ -211,7 +212,7 @@ export const StitchTemplateEditorModal: React.FC<StitchTemplateEditorModalProps>
         : '创建自定义槽位模版';
 
   return (
-    <div className="dc-modal-backdrop" onClick={() => { if (!saving) onClose(); }}>
+    <ModalBackdrop onDismiss={() => { if (!saving) onClose(); }}>
       <div
         className="dc-modal"
         onClick={(e) => e.stopPropagation()}
@@ -538,7 +539,7 @@ export const StitchTemplateEditorModal: React.FC<StitchTemplateEditorModalProps>
           </div>
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 };
 
@@ -571,7 +572,7 @@ export const StitchSwitchTemplateConfirmModal: React.FC<StitchSwitchTemplateConf
   }, [onClose]);
 
   return (
-    <div className="dc-modal-backdrop" onClick={onClose}>
+    <ModalBackdrop onDismiss={onClose}>
       <div
         className="dc-modal"
         onClick={(e) => e.stopPropagation()}
@@ -655,6 +656,6 @@ export const StitchSwitchTemplateConfirmModal: React.FC<StitchSwitchTemplateConf
           )}
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 };

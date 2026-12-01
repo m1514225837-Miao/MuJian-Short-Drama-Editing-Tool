@@ -30,6 +30,7 @@ import {
   type MissingFontReference
 } from '@shared/effects-v2';
 import { formatIPCError, getCurrentProject, runStudioAction, useStudioStore } from '../store/useStudioStore';
+import { ModalBackdrop } from './ModalBackdrop';
 
 export interface BatchExportV2ModalProps {
   items: EffectsVideoItem[];
@@ -271,9 +272,8 @@ export const BatchExportV2Modal: React.FC<BatchExportV2ModalProps> = ({
   };
 
   return (
-    <div
-      className="dc-modal-backdrop"
-      onClick={() => {
+    <ModalBackdrop
+      onDismiss={() => {
         if (!submitting) onClose();
       }}
     >
@@ -815,6 +815,6 @@ export const BatchExportV2Modal: React.FC<BatchExportV2ModalProps> = ({
           </button>
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 };

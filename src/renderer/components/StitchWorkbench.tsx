@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { isComposingEvent } from '@shared/shortcuts';
+import { ModalBackdrop } from './ModalBackdrop';
 import {
   AlertCircle,
   ArrowDown,
@@ -2711,7 +2712,7 @@ const StitchTrimModal: React.FC<{ slotID: string; itemID: string; onClose: () =>
   };
 
   return (
-    <div className="dc-modal-backdrop" onClick={() => { if (!submitting) onClose(); }}>
+    <ModalBackdrop onDismiss={() => { if (!submitting) onClose(); }}>
       <div className="dc-modal" onClick={(e) => e.stopPropagation()} style={{ width: 520, padding: 16, gap: 12 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <strong style={{ fontSize: 14 }}>槽位片段裁剪 · {item.name}</strong>
@@ -2821,7 +2822,7 @@ const StitchTrimModal: React.FC<{ slotID: string; itemID: string; onClose: () =>
           </div>
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 };
 
@@ -2854,7 +2855,7 @@ const StitchMontagePickerModal: React.FC<{ slotID: string; onClose: () => void }
   const selected = entries.filter((e) => picked[e.id]);
 
   return (
-    <div className="dc-modal-backdrop" onClick={() => { if (!submitting) onClose(); }}>
+    <ModalBackdrop onDismiss={() => { if (!submitting) onClose(); }}>
       <div className="dc-modal" onClick={(e) => e.stopPropagation()} style={{ width: 460, padding: 16, gap: 12 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <strong style={{ fontSize: 14 }}>从混剪台导入方案（免重复渲染）</strong>
@@ -2929,7 +2930,7 @@ const StitchMontagePickerModal: React.FC<{ slotID: string; onClose: () => void }
           </button>
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 };
 
@@ -2951,7 +2952,7 @@ const StitchExportPickerModal: React.FC<{ slotID: string; exports: ExportRecord[
 
   const selected = exports.filter((e) => picked[e.id]);
   return (
-    <div className="dc-modal-backdrop" onClick={() => { if (!submitting) onClose(); }}>
+    <ModalBackdrop onDismiss={() => { if (!submitting) onClose(); }}>
       <div className="dc-modal" onClick={(e) => e.stopPropagation()} style={{ width: 460, padding: 16, gap: 12 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <strong style={{ fontSize: 14 }}>导入本剧已导出成品</strong>
@@ -3006,7 +3007,7 @@ const StitchExportPickerModal: React.FC<{ slotID: string; exports: ExportRecord[
           </button>
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 };
 
@@ -3081,7 +3082,7 @@ const StitchAssetPickerModal: React.FC<{
   const totalSelected = selectedPool.length + selectedFiles.length;
 
   return (
-    <div className="dc-modal-backdrop" onClick={() => { if (!submitting) onClose(); }}>
+    <ModalBackdrop onDismiss={() => { if (!submitting) onClose(); }}>
       <div
         className="dc-modal"
         onClick={(e) => e.stopPropagation()}
@@ -3356,7 +3357,7 @@ const StitchAssetPickerModal: React.FC<{
           </div>
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 };
 
@@ -3387,7 +3388,7 @@ const StitchSaveToPoolModal: React.FC<{ slotID: string; itemID: string; onClose:
   if (!item) return null;
 
   return (
-    <div className="dc-modal-backdrop" onClick={() => { if (!submitting) onClose(); }}>
+    <ModalBackdrop onDismiss={() => { if (!submitting) onClose(); }}>
       <div className="dc-modal" onClick={(e) => e.stopPropagation()} style={{ width: 400, padding: 16, gap: 12 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <strong style={{ fontSize: 14 }}>保存到跨项目公共素材池</strong>
@@ -3422,7 +3423,7 @@ const StitchSaveToPoolModal: React.FC<{ slotID: string; itemID: string; onClose:
           </button>
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 };
 
@@ -3443,7 +3444,7 @@ const StitchSharedPoolImportModal: React.FC<{
   }, [submitting, onClose]);
 
   return (
-    <div className="dc-modal-backdrop" style={{ zIndex: 1050 }} onClick={() => { if (!submitting) onClose(); }}>
+    <ModalBackdrop style={{ zIndex: 1050 }} onDismiss={() => { if (!submitting) onClose(); }}>
       <div className="dc-modal" onClick={(e) => e.stopPropagation()} style={{ width: 400, padding: 16, gap: 12 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <strong style={{ fontSize: 14 }}>批量入库到公共素材池</strong>
@@ -3488,6 +3489,6 @@ const StitchSharedPoolImportModal: React.FC<{
           </button>
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 };

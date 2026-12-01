@@ -33,6 +33,7 @@ import {
   togglePromptSnippet
 } from '@shared/analysis-config';
 import { clock, toMediaURL } from '@shared/theme';
+import { ModalBackdrop } from './ModalBackdrop';
 import {
   DEFAULT_PROJECT_NAME,
   getProjectExportDirPreview,
@@ -110,7 +111,7 @@ const NewProjectModal: React.FC = () => {
   };
 
   return (
-    <div className="dc-modal-backdrop" onClick={() => { if (!submitting) setOpen(false); }}>
+    <ModalBackdrop onDismiss={() => { if (!submitting) setOpen(false); }}>
       <div className="dc-modal" onClick={(e) => e.stopPropagation()} style={{ width: 410, padding: 16, gap: 12 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <strong style={{ fontSize: 14 }}>新建短剧项目</strong>
@@ -139,7 +140,7 @@ const NewProjectModal: React.FC = () => {
           </button>
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 };
 
@@ -212,7 +213,7 @@ const RenameProjectModal: React.FC = () => {
   };
 
   return (
-    <div className="dc-modal-backdrop" onClick={() => { if (!submitting) setTarget(null); }}>
+    <ModalBackdrop onDismiss={() => { if (!submitting) setTarget(null); }}>
       <div className="dc-modal" onClick={(e) => e.stopPropagation()} style={{ width: 420, padding: 16, gap: 12 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <strong style={{ fontSize: 14 }}>重命名项目</strong>
@@ -272,7 +273,7 @@ const RenameProjectModal: React.FC = () => {
           </button>
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 };
 
@@ -575,7 +576,7 @@ const AnalysisModal: React.FC = () => {
           : '内置精准单价';
 
   return (
-    <div className="dc-modal-backdrop" onClick={() => { if (!submitting && !polishing) setOpen(false); }}>
+    <ModalBackdrop onDismiss={() => { if (!submitting && !polishing) setOpen(false); }}>
       <div
         className="dc-modal"
         onClick={(e) => e.stopPropagation()}
@@ -1213,7 +1214,7 @@ const AnalysisModal: React.FC = () => {
           </div>
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 };
 
@@ -1261,7 +1262,7 @@ const ImportConflictModal: React.FC = () => {
   };
 
   return (
-    <div className="dc-modal-backdrop">
+    <ModalBackdrop>
       <div className="dc-modal" style={{ width: 680, padding: 16, gap: 12 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -1383,7 +1384,7 @@ const ImportConflictModal: React.FC = () => {
           </button>
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 };
 
@@ -1429,7 +1430,7 @@ const ExportPlayerModal: React.FC = () => {
   const { record, projectID } = target;
 
   return (
-    <div className="dc-modal-backdrop" onClick={() => { if (!sending) setTarget(null); }}>
+    <ModalBackdrop onDismiss={() => { if (!sending) setTarget(null); }}>
       <div className="dc-modal" onClick={(e) => e.stopPropagation()} style={{ width: 520, padding: 14, gap: 10 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexShrink: 0 }}>
           <strong className="truncate" style={{ fontSize: 13.5 }}>{record.title}</strong>
@@ -1507,7 +1508,7 @@ const ExportPlayerModal: React.FC = () => {
           </div>
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 };
 
@@ -1550,12 +1551,11 @@ const IssueAlertModal: React.FC = () => {
   };
 
   return (
-    <div
-      className="dc-modal-backdrop"
+    <ModalBackdrop
       role="dialog"
       aria-modal="true"
       style={{ zIndex: 1200 }}
-      onClick={dismiss}
+      onDismiss={dismiss}
     >
       <div
         className="dc-modal"
@@ -1628,7 +1628,7 @@ const IssueAlertModal: React.FC = () => {
           </div>
         )}
       </div>
-    </div>
+    </ModalBackdrop>
   );
 };
 
@@ -1685,12 +1685,11 @@ const GlobalConfirmModal: React.FC = () => {
   if (!dialog) return null;
 
   return (
-    <div
-      className="dc-modal-backdrop"
+    <ModalBackdrop
       role="dialog"
       aria-modal="true"
       style={{ zIndex: 1300 }}
-      onClick={() => resolveConfirmDialog(false)}
+      onDismiss={() => resolveConfirmDialog(false)}
     >
       <div
         className="dc-modal"
@@ -1744,6 +1743,6 @@ const GlobalConfirmModal: React.FC = () => {
           </button>
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 };

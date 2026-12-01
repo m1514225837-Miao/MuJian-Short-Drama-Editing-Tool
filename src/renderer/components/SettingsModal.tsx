@@ -35,6 +35,7 @@ import {
   useStudioStore
 } from '../store/useStudioStore';
 import { clearRendererMediaCaches } from './MediaCover';
+import { ModalBackdrop } from './ModalBackdrop';
 
 function pickPulledModel(list: string[], currentModel: string): string {
   const cur = currentModel.trim();
@@ -473,11 +474,10 @@ export const SettingsModal: React.FC = () => {
   );
 
   return (
-    <div
+    <ModalBackdrop
       ref={backdropRef}
-      className="dc-modal-backdrop"
       style={{ zIndex: 1100 }}
-      onClick={() => {
+      onDismiss={() => {
         if (!saving) closeSettings();
       }}
     >
@@ -1819,6 +1819,6 @@ export const SettingsModal: React.FC = () => {
           </div>
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 };

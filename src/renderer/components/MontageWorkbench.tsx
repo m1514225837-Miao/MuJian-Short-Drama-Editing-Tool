@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { isComposingEvent } from '@shared/shortcuts';
+import { ModalBackdrop } from './ModalBackdrop';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -2869,7 +2870,7 @@ const BatchExportModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
       : '';
 
   return (
-    <div className="dc-modal-backdrop" onClick={() => { if (!submitting) onClose(); }}>
+    <ModalBackdrop onDismiss={() => { if (!submitting) onClose(); }}>
       <div className="dc-modal" onClick={(e) => e.stopPropagation()} style={{ width: 520, padding: 16, gap: 12 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <strong style={{ fontSize: 14 }}>批量导出候选成片</strong>
@@ -3012,7 +3013,7 @@ const BatchExportModal: React.FC<{ onClose: () => void }> = ({ onClose }) => {
           </button>
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 };
 
@@ -3029,7 +3030,7 @@ const EditEpisodeModal: React.FC<{ sourceID: string; onClose: () => void }> = ({
   if (!source) return null;
 
   return (
-    <div className="dc-modal-backdrop" onClick={() => { if (!submitting) onClose(); }}>
+    <ModalBackdrop onDismiss={() => { if (!submitting) onClose(); }}>
       <div className="dc-modal" onClick={(e) => e.stopPropagation()} style={{ width: 420, padding: 16, gap: 12 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <strong style={{ fontSize: 14 }}>编辑素材信息</strong>
@@ -3133,7 +3134,7 @@ const EditEpisodeModal: React.FC<{ sourceID: string; onClose: () => void }> = ({
           </button>
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 };
 
@@ -3172,7 +3173,7 @@ const ConfirmRemoveSourcesModal: React.FC<{
   };
 
   return (
-    <div className="dc-modal-backdrop" onClick={onClose}>
+    <ModalBackdrop onDismiss={onClose}>
       <div
         className="dc-modal"
         onClick={(e) => e.stopPropagation()}
@@ -3312,6 +3313,6 @@ const ConfirmRemoveSourcesModal: React.FC<{
           </button>
         </div>
       </div>
-    </div>
+    </ModalBackdrop>
   );
 };

@@ -18,6 +18,7 @@ import { NARRATIVE_ROLE_LABELS } from '@shared/types';
 import type { DetailedAudioWaveform } from '@shared/ipc';
 import { getPalette, resolveIsDark, roleColor, toMediaURL } from '@shared/theme';
 import { subscribeRendererMediaCacheCleared } from './MediaCover';
+import { ModalBackdrop } from './ModalBackdrop';
 import { SourceLanguageHelper } from '@shared/episode-parser';
 import {
   TRIM_BREATH_PAD,
@@ -1257,7 +1258,7 @@ export const TrimModal: React.FC = () => {
   const showNextSaveBtn = isTimelineClipMode && Boolean(continuity?.nextClip);
 
   return (
-    <div className="dc-modal-backdrop" onClick={requestClose}>
+    <ModalBackdrop onDismiss={requestClose}>
       <div
         className="dc-modal"
         onClick={(e) => e.stopPropagation()}
@@ -2690,6 +2691,6 @@ export const TrimModal: React.FC = () => {
           </div>
         )}
       </div>
-    </div>
+    </ModalBackdrop>
   );
 };
