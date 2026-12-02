@@ -1,7 +1,7 @@
 {
   "name": "dramacut-studio",
   "productName": "幕剪",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "幕剪 · 跨平台竖屏短剧剪辑台（混剪台 · 特效台 · 拼接台 · 素材库 · 我的项目）",
   "main": "./out/main/index.js",
   "author": "DramaCut Studio",
